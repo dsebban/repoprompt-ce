@@ -4,6 +4,8 @@ import JSONSchema
 import MCP
 import Ontology
 import RepoPromptDomainRuntime
+import RepoPromptMCPServer
+import RepoPromptSettingsCore
 
 @MainActor
 final class MCPAskUserToolProvider: MCPAppToolProviding {
@@ -24,14 +26,16 @@ final class MCPAskUserToolProvider: MCPAppToolProviding {
         let resolveAgentModeTabID = execution.resolveAgentModeTabID
         return DomainLongRunningInteractionAdapter(
             isAvailable: { request in
-                guard let connectionID = request.clientID,
+                guard let invocationContext = try? MCPInvocationContextBridge.require(toolName: MCPWindowToolName.askUser),
+                      let connectionID = invocationContext.connectionID,
+                      request.clientID == connectionID,
                       let targetWindow = await MainActor.run(body: {
                           try? requireTargetWindow()
                       })
                 else {
                     return false
                 }
-                switch await ServerNetworkManager.shared.runPurpose(for: connectionID) {
+                switch await execution.liveRunPurpose(connectionID) {
                 case .discoverRun:
                     guard let tabContext = try? await requireCurrentTabContext(
                         MCPWindowToolName.askUser
@@ -60,11 +64,14 @@ final class MCPAskUserToolProvider: MCPAppToolProviding {
                 }
             },
             resolveDefaultTimeoutSeconds: { request in
-                guard let connectionID = request.clientID else {
+                let invocationContext = try MCPInvocationContextBridge.require(toolName: MCPWindowToolName.askUser)
+                guard let connectionID = invocationContext.connectionID,
+                      request.clientID == connectionID
+                else {
                     throw MCPError.invalidParams("ask_user requires an active MCP connection")
                 }
                 return try await Self.resolveDefaultTimeoutSeconds(
-                    connectionID: connectionID,
+                    invocationContext: invocationContext,
                     dependencies: execution
                 )
             },
@@ -151,29 +158,34 @@ final class MCPAskUserToolProvider: MCPAppToolProviding {
                 ],
                 required: ["questions"]
             )
-        ) { [dependencies] _, args in
-            try await Self.executeAskUser(args: args, dependencies: dependencies)
+        ) { [dependencies] invocation, args in
+            try await Self.executeAskUser(args: args, invocationContext: invocation.context, dependencies: dependencies)
         }
     }
 
     /// Execute the ask_user tool - routes to appropriate UI based on run purpose.
     private static func executeAskUser(
         args: [String: Value],
+        invocationContext: ToolInvocationContext,
         dependencies: MCPAppPhysicalCapabilityAdapters.Execution
     ) async throws -> Value {
         // Get connection ID and determine run purpose for routing.
-        guard let connectionID = ServerNetworkManager.currentConnectionID else {
+        guard let connectionID = invocationContext.connectionID else {
             throw MCPError.invalidParams("ask_user requires an active MCP connection")
         }
-        let purpose = await ServerNetworkManager.shared.runPurpose(for: connectionID)
+        let purpose = await dependencies.liveRunPurpose(connectionID)
 
         // Get target window.
         let targetWindow = try dependencies.requireTargetWindow()
 
-        let defaultTimeout = try await resolveDefaultTimeoutSeconds(
-            connectionID: connectionID,
-            dependencies: dependencies
-        )
+        let defaultTimeout: TimeInterval = if let resolvedTimeout = DomainInteractionPresentationContext.deadline?.originalTimeoutSeconds {
+            resolvedTimeout
+        } else {
+            try await resolveDefaultTimeoutSeconds(
+                invocationContext: invocationContext,
+                dependencies: dependencies
+            )
+        }
         let parsed = try parseAskUserInteraction(args: args, defaultTimeout: defaultTimeout)
 
         // Route based on run purpose.
@@ -225,19 +237,8 @@ final class MCPAskUserToolProvider: MCPAppToolProviding {
                     surface: .agentQuestion
                 )
             }
-            let requestID = DomainInteractionPresentationContext.requestID
-            let requireTargetWindow = dependencies.requireTargetWindow
-            response = try await withPresentationRegistration(
-                requestID: requestID,
-                cancellation: {
-                    await MainActor.run {
-                        guard let window = try? requireTargetWindow() else { return }
-                        window.agentModeViewModel.cancelAskUserInteraction(
-                            tabID: tabID,
-                            interactionID: parsed.interaction.id
-                        )
-                    }
-                }
+            response = try await withAgentQuestionPresentation(
+                requestID: DomainInteractionPresentationContext.requestID
             ) {
                 try await targetWindow.agentModeViewModel.askUserInteraction(
                     target: target,
@@ -253,11 +254,14 @@ final class MCPAskUserToolProvider: MCPAppToolProviding {
     }
 
     private static func resolveDefaultTimeoutSeconds(
-        connectionID: UUID,
+        invocationContext: ToolInvocationContext,
         dependencies: MCPAppPhysicalCapabilityAdapters.Execution
     ) async throws -> TimeInterval {
+        guard let connectionID = invocationContext.connectionID else {
+            throw MCPError.invalidParams("ask_user requires an active MCP connection")
+        }
         let targetWindow = try dependencies.requireTargetWindow()
-        switch await ServerNetworkManager.shared.runPurpose(for: connectionID) {
+        switch await dependencies.liveRunPurpose(connectionID) {
         case .discoverRun:
             let tabContext = try await dependencies.requireCurrentTabContext(MCPWindowToolName.askUser)
             guard let runID = tabContext.runID else {
@@ -274,6 +278,48 @@ final class MCPAskUserToolProvider: MCPAppToolProviding {
             return targetWindow.contextBuilderAgentViewModel.questionTimeoutSeconds
         case .unknown:
             throw MCPError.invalidParams("ask_user is only available during Context Builder or agent mode runs")
+        }
+    }
+
+    /// Own the exact Agent question invocation, including its preparation awaits. Cancellation
+    /// joins that invocation; it never resolves today's window/tab or a reused interaction ID.
+    /// The start gate prevents publication before the external coordinator accepts registration.
+    static func withAgentQuestionPresentation(
+        requestID: UUID?,
+        coordinator: MCPAskUserPresentationCoordinator = .shared,
+        operation: @escaping @MainActor () async throws -> AgentAskUserResponse
+    ) async throws -> AgentAskUserResponse {
+        guard let requestID else { return try await operation() }
+        let gate = AsyncStream<Void>.makeStream()
+        let question = Task { @MainActor in
+            for await _ in gate.stream {
+                break
+            }
+            try Task.checkCancellation()
+            return try await operation()
+        }
+        defer { gate.continuation.finish() }
+        return try await withTaskCancellationHandler {
+            guard await coordinator.register(requestID: requestID, cancellation: {
+                question.cancel()
+                _ = await question.result
+            }) else {
+                question.cancel()
+                _ = await question.result
+                throw CancellationError()
+            }
+            gate.continuation.yield(())
+            do {
+                let response = try await question.value
+                await coordinator.unregister(requestID: requestID)
+                return response
+            } catch {
+                await coordinator.unregister(requestID: requestID)
+                throw error
+            }
+        } onCancel: {
+            question.cancel()
+            Task { await coordinator.cancel(requestID: requestID) }
         }
     }
 

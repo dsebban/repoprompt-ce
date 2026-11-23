@@ -52,15 +52,23 @@ For N=1, the adapter calls the existing `tool_chatSend` implementation. It does 
 
 For N>1, the adapter allocates identities and calls `OracleGroupRuntime.execute`. The runtime owns claim lifetime, post-claim reload, interrupted-turn recovery, durable prepare, lane coordination, cancellation settlement, and exact terminal publication. The adapter's callbacks restore `ChatSession` projections by canonical `memberID`, reject conflicting group metadata, invoke the existing per-lane provider path, and forward coordinator progress. A projection that claims a group ID cannot fall back to N=1 when the canonical document is missing.
 
-A named single-chat continuation is never promoted into a group. App continuations use the persisted single-session model and Chat Preset identity or the durable group roster and per-lane session metadata. Editing Model Presets or Agent Models does not change existing app conversations; the runtime still compares the durable roster against the canonical reread around claim acquisition.
+A named single-chat continuation is never promoted into a group. App continuations use the persisted single-session model and Chat Preset identity or the durable group roster and per-lane session metadata. Editing Model Presets or Agent Models does not change existing app conversation roster/prompt authority; the runtime still compares the durable roster against the canonical reread around claim acquisition.
 
 `ContextBuilderAgentViewModel` captures MCP generated-response authority before discovery and carries the resulting `ResolvedOracleExecution` through the physical capability adapter and server closure. The discovery agent and discovery model remain independent. After discovery, availability is rechecked against the captured lane models without selecting a replacement. UI-originated generation adapts the existing UI model roster and default Chat Preset into the same execution type without consulting MCP preset exposure gates.
 
 For grouped follow-ups, `ContextBuilderOracleGroupState` fences callbacks by generation, group, turn, lane, and sequence. Bind is one-shot inside a generation, and the prepared callback records that fence before awaiting progress. One provider-visible message is packaged from the captured prompt configuration and frozen evidence, then shared by every lane. The plan or review preview shows primary-lane progress, while the final reply and export retain every lane result.
 
+### Caller-facing reconciliation guidance
+
+`OracleGroupDeliveryContract` owns the exact default behavioral bullets and the noneditable count, continuation/retrieval instructions, lane manifest, and end marker. App Settings stores an optional whole-profile `oracleReconciliationGuidance` override. Missing/null/blank uses the built-in default; nonblank text is preserved verbatim. Workspace-custom profiles do not inherit individual global fields. Any nonblank persisted override requires global settings schema 11, including retained inactive workspace overrides.
+
+`ResolvedOracleExecution.reconciliationGuidance` carries a captured optional scoped override independently of Model Preset roster authority. Context Builder MCP captures that override before provider-validation awaits and retains execution before discovery; discovery model/effort and Oracle roster resolution keep their existing post-validation timing. UI follow-up generation reads the profile and resolves models/presets after review-context capture, preserving predecessor timing. The app configured-roster dispatcher uses start execution authority when present (including nil), otherwise the request's captured profile for continuations, while retaining conversation roster/prompt authority. Nil/blank resolves to built-in text only at editor display and delivery preamble rendering.
+
+`ContextBuilderOracleGroupReply` owns optional `oracle_reconciliation_guidance` transport metadata for custom grouped delivery. App replies, CB nested plan/review replies, and ACP cancellation settlement repair carry that captured text. `ToolOutputFormatter` reads only reply metadata; `MCPOracleToolService` copies it separately into `OracleExportRequest` because canonical result decoding intentionally omits delivery policy. CB exports format the exact nested reply. No canonical group/history schema, frozen evidence digest, lane prompt, or provider request changes. Absent/blank override metadata is omitted; explicit nonblank overrides, even text equal to the built-in default, remain metadata. Legacy payloads use the exact default, and N=1 output is unchanged. Direct headless settings do not expose this app-only override and retain default delivery.
+
 ## Direct headless execution
 
-`DirectHeadlessOracleRosterResolver` reads `models.planning_model` and `models.additional_oracle_models` from direct settings. A start-only model override replaces the primary model. Continuations reject model overrides.
+`DirectHeadlessOracleRosterResolver` reads `models.planning_model` and `models.additional_oracle_models` from direct settings. A start-only model override replaces the primary model; `additional_oracles` selects a subset of the configured additional lanes at start, preserving configured order, and the effective roster is persisted with the group. Continuations reject model overrides and subset selections; they validate the persisted roster rather than the configured one, so settings edits do not refuse existing conversations.
 
 `DirectHeadlessOracleAdapter` resolves an immutable child launch plan before provider dispatch.
 
@@ -68,7 +76,7 @@ For grouped follow-ups, `ContextBuilderOracleGroupState` fences callbacks by gen
 - N>1 creates or continues a durable group through `OracleGroupRuntime` after the frozen carrier bundle validates. The adapter keeps routing, invocation-plan storage, child launch planning, provider execution, and log projection.
 - A continuation may use any member chat ID. The returned root chat ID is the primary member.
 - A named chat ID that is not a canonical group member stays on the one-lane direct path even when additional models are configured; the direct conversation backend remains authoritative for validating that ID.
-- A roster mismatch fails before provider dispatch.
+- A mismatch between the persisted group roster and the expected roster fails before provider dispatch; the configured roster is not re-compared.
 - A carrier mismatch fails before claim acquisition or group history mutation.
 - `resolveChildLaunchPlan` rechecks shutdown after planning returns, so a cleared plan cache cannot be reinserted. Partial carrier preparation revokes launch tokens and credential envelopes.
 
@@ -126,7 +134,7 @@ Context Builder tool cards show the primary preview and ordered lane summaries. 
 
 `OracleLaneMarkdownFormatter` and `AgentOracleExport` write one section per lane in roster order. `MCPOracleToolService` decodes the canonical group result for export. The export does not modify lane text. Context Builder reports the captured execution's one model or ordered model names as `planning_model`, separately from the discovery `agent` and `model`.
 
-When Model Presets are exposed, `oracle_utils op=models` lists presets in automatic-selection priority order with stable UUIDs, names, primary/additional lane labels, supported modes, effective Chat Preset mapping names, and lane-specific availability. When exposure is disabled or temporarily hidden, it reports the configured current model behavior.
+When Model Presets are exposed, `oracle_utils op=models` lists presets in automatic-selection priority order with stable UUIDs, names, primary/additional lane labels, supported modes, effective Chat Preset mapping names, and lane-specific availability. When exposure is disabled or temporarily hidden, it reports the configured current model behavior. It always lists the configured settings roster (primary plus additional identifiers with availability) so callers can discover `additional_oracles` selectors.
 
 ## Validation
 

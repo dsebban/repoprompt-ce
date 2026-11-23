@@ -1,5 +1,8 @@
 import CoreGraphics
 import Foundation
+import RepoPromptAIContracts
+import RepoPromptDomainRuntime
+import RepoPromptFileSystem
 
 public enum AgentTranscriptRetentionTier: String, Codable, Sendable, CaseIterable {
     case full
@@ -85,7 +88,7 @@ public struct AgentTranscriptActivity: Codable, Identifiable, Sendable, Equatabl
     public var role: AgentTranscriptActivityRole
     public var itemKind: AgentChatItemKind
     public var text: String
-    public var attachments: [AgentImageAttachment]
+    public var attachments: [AgentFileAttachment]
     public var taggedFileAttachments: [AgentTaggedFileAttachment]
     public var workflow: AgentWorkflowDefinition?
     public var codexGoalMode: AgentCodexGoalModeMetadata?
@@ -97,6 +100,8 @@ public struct AgentTranscriptActivity: Codable, Identifiable, Sendable, Equatabl
     public var sealsAssistantBoundary: Bool
     /// Defensive: canonical user rows travel as request anchors, but this carrier reconstructs any
     /// `itemKind` field-by-field, so a user row routed through it must not lose its provenance.
+    public var userInputOrigin: AgentUserInputOrigin?
+    public var delegationDecisionBatch: AgentDelegationDecisionBatch?
     public var crossSessionAttribution: AgentCrossSessionAttribution?
     /// Local-display lane labels for an accepted `.system` lane-update row.
     ///
@@ -106,6 +111,11 @@ public struct AgentTranscriptActivity: Codable, Identifiable, Sendable, Equatabl
     /// carrying it here does not put it on the wire.
     public var laneUpdateDisplayAttribution: AgentLaneUpdateDisplayAttribution?
 
+    /// Typed recovery record for a `.system` notice row. Same retention rationale as the
+    /// fields above: the summary extraction reads it before the activity is trimmed.
+    public var recoveryDiagnostic: AgentTranscriptRecoveryDiagnostic?
+    public var quietCheckInWakeID: UUID?
+
     public init(
         id: UUID,
         timestamp: Date,
@@ -113,7 +123,7 @@ public struct AgentTranscriptActivity: Codable, Identifiable, Sendable, Equatabl
         role: AgentTranscriptActivityRole,
         itemKind: AgentChatItemKind,
         text: String,
-        attachments: [AgentImageAttachment] = [],
+        attachments: [AgentFileAttachment] = [],
         taggedFileAttachments: [AgentTaggedFileAttachment] = [],
         workflow: AgentWorkflowDefinition? = nil,
         codexGoalMode: AgentCodexGoalModeMetadata? = nil,
@@ -123,8 +133,12 @@ public struct AgentTranscriptActivity: Codable, Identifiable, Sendable, Equatabl
         reasoning: String? = nil,
         isSubstantiveAssistant: Bool = false,
         sealsAssistantBoundary: Bool = false,
+        userInputOrigin: AgentUserInputOrigin? = nil,
+        delegationDecisionBatch: AgentDelegationDecisionBatch? = nil,
         crossSessionAttribution: AgentCrossSessionAttribution? = nil,
-        laneUpdateDisplayAttribution: AgentLaneUpdateDisplayAttribution? = nil
+        laneUpdateDisplayAttribution: AgentLaneUpdateDisplayAttribution? = nil,
+        recoveryDiagnostic: AgentTranscriptRecoveryDiagnostic? = nil,
+        quietCheckInWakeID: UUID? = nil
     ) {
         self.id = id
         self.timestamp = timestamp
@@ -142,8 +156,12 @@ public struct AgentTranscriptActivity: Codable, Identifiable, Sendable, Equatabl
         self.reasoning = reasoning
         self.isSubstantiveAssistant = isSubstantiveAssistant
         self.sealsAssistantBoundary = sealsAssistantBoundary
+        self.userInputOrigin = userInputOrigin
+        self.delegationDecisionBatch = delegationDecisionBatch
         self.crossSessionAttribution = crossSessionAttribution
         self.laneUpdateDisplayAttribution = laneUpdateDisplayAttribution?.validated
+        self.recoveryDiagnostic = recoveryDiagnostic
+        self.quietCheckInWakeID = quietCheckInWakeID
     }
 
     public init(from item: AgentChatItem, toolExecution: AgentTranscriptToolExecution? = nil, role: AgentTranscriptActivityRole? = nil, sealsAssistantBoundary: Bool = false) {
@@ -163,8 +181,15 @@ public struct AgentTranscriptActivity: Codable, Identifiable, Sendable, Equatabl
         reasoning = item.reasoning
         isSubstantiveAssistant = Self.defaultIsSubstantiveAssistant(for: item)
         self.sealsAssistantBoundary = sealsAssistantBoundary
+        userInputOrigin = item.userInputOrigin
+        delegationDecisionBatch = item.delegationDecisionBatch
         crossSessionAttribution = item.crossSessionAttribution
         laneUpdateDisplayAttribution = item.laneUpdateDisplayAttribution?.validated
+        recoveryDiagnostic = item.recoveryDiagnostic
+        quietCheckInWakeID = item.quietCheckInWakeID
+        // The activity is the authoritative carrier once inside a turn: re-key the record
+        // to this activity so sequence rewrites at append time cannot desync it.
+        recoveryDiagnostic?.align(to: id, timestamp: timestamp, sequenceIndex: sequenceIndex)
     }
 
     public func toItem(text overrideText: String? = nil, isStreaming overrideStreaming: Bool? = nil) -> AgentChatItem {
@@ -186,14 +211,51 @@ public struct AgentTranscriptActivity: Codable, Identifiable, Sendable, Equatabl
             workflow: workflow,
             codexGoalMode: codexGoalMode,
             isLocalControlPlaneEcho: isLocalControlPlaneEcho ?? false,
+            userInputOrigin: userInputOrigin,
+            delegationDecisionBatch: delegationDecisionBatch,
             crossSessionAttribution: crossSessionAttribution,
             // Synthesized decoding cannot reject a malformed nested value without failing the whole
             // activity, so the drop happens here instead.
-            laneUpdateDisplayAttribution: laneUpdateDisplayAttribution?.validated
+            laneUpdateDisplayAttribution: laneUpdateDisplayAttribution?.validated,
+            recoveryDiagnostic: recoveryDiagnostic,
+            quietCheckInWakeID: quietCheckInWakeID
         )
     }
 
-    private static func defaultRole(for item: AgentChatItem) -> AgentTranscriptActivityRole {
+    private enum CodingKeys: String, CodingKey {
+        case id, timestamp, sequenceIndex, role, itemKind, text, attachments, taggedFileAttachments
+        case workflow, codexGoalMode, isLocalControlPlaneEcho, isStreaming, toolExecution, reasoning
+        case isSubstantiveAssistant, sealsAssistantBoundary, userInputOrigin, delegationDecisionBatch, crossSessionAttribution
+        case laneUpdateDisplayAttribution, recoveryDiagnostic, quietCheckInWakeID
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        timestamp = try c.decode(Date.self, forKey: .timestamp)
+        sequenceIndex = try c.decode(Int.self, forKey: .sequenceIndex)
+        role = try c.decode(AgentTranscriptActivityRole.self, forKey: .role)
+        itemKind = try c.decode(AgentChatItemKind.self, forKey: .itemKind)
+        text = try c.decode(String.self, forKey: .text)
+        attachments = try c.decode([AgentFileAttachment].self, forKey: .attachments)
+        taggedFileAttachments = try c.decode([AgentTaggedFileAttachment].self, forKey: .taggedFileAttachments)
+        workflow = try c.decodeIfPresent(AgentWorkflowDefinition.self, forKey: .workflow)
+        codexGoalMode = try c.decodeIfPresent(AgentCodexGoalModeMetadata.self, forKey: .codexGoalMode)
+        isLocalControlPlaneEcho = try c.decodeIfPresent(Bool.self, forKey: .isLocalControlPlaneEcho)
+        isStreaming = try c.decode(Bool.self, forKey: .isStreaming)
+        toolExecution = try c.decodeIfPresent(AgentTranscriptToolExecution.self, forKey: .toolExecution)
+        reasoning = try c.decodeIfPresent(String.self, forKey: .reasoning)
+        isSubstantiveAssistant = try c.decode(Bool.self, forKey: .isSubstantiveAssistant)
+        sealsAssistantBoundary = try c.decode(Bool.self, forKey: .sealsAssistantBoundary)
+        userInputOrigin = AgentUserInputOrigin(rawValue: (try? c.decode(String.self, forKey: .userInputOrigin)) ?? "")
+        delegationDecisionBatch = try? c.decodeIfPresent(AgentDelegationDecisionBatch.self, forKey: .delegationDecisionBatch)
+        crossSessionAttribution = try c.decodeIfPresent(AgentCrossSessionAttribution.self, forKey: .crossSessionAttribution)
+        laneUpdateDisplayAttribution = try c.decodeIfPresent(AgentLaneUpdateDisplayAttribution.self, forKey: .laneUpdateDisplayAttribution)?.validated
+        recoveryDiagnostic = try c.decodeIfPresent(AgentTranscriptRecoveryDiagnostic.self, forKey: .recoveryDiagnostic)
+        quietCheckInWakeID = try? c.decodeIfPresent(UUID.self, forKey: .quietCheckInWakeID)
+    }
+
+    static func defaultRole(for item: AgentChatItem) -> AgentTranscriptActivityRole {
         switch item.kind {
         case .assistant, .assistantInline:
             .assistant
@@ -249,7 +311,7 @@ public struct AgentTranscriptRequestAnchor: Codable, Identifiable, Sendable, Equ
     public var timestamp: Date
     public var sequenceIndex: Int
     public var text: String
-    public var attachments: [AgentImageAttachment]
+    public var attachments: [AgentFileAttachment]
     public var taggedFileAttachments: [AgentTaggedFileAttachment]
     public var workflow: AgentWorkflowDefinition?
     public var codexGoalMode: AgentCodexGoalModeMetadata?
@@ -259,6 +321,8 @@ public struct AgentTranscriptRequestAnchor: Codable, Identifiable, Sendable, Equ
     /// Archived, condensed, and summary projections rebuild their user row from this anchor rather
     /// than retaining the original `AgentChatItem`, so omitting it here would silently drop the
     /// attribution badge as soon as a turn left the full retention tier.
+    public var userInputOrigin: AgentUserInputOrigin?
+    public var delegationDecisionBatch: AgentDelegationDecisionBatch?
     public var crossSessionAttribution: AgentCrossSessionAttribution?
 
     public init(from item: AgentChatItem) {
@@ -271,6 +335,8 @@ public struct AgentTranscriptRequestAnchor: Codable, Identifiable, Sendable, Equ
         workflow = item.workflow
         codexGoalMode = item.codexGoalMode
         isLocalControlPlaneEcho = item.isLocalControlPlaneEcho ? true : nil
+        userInputOrigin = item.userInputOrigin
+        delegationDecisionBatch = item.delegationDecisionBatch
         crossSessionAttribution = item.crossSessionAttribution
     }
 
@@ -286,8 +352,166 @@ public struct AgentTranscriptRequestAnchor: Codable, Identifiable, Sendable, Equ
             workflow: workflow,
             codexGoalMode: codexGoalMode,
             isLocalControlPlaneEcho: isLocalControlPlaneEcho ?? false,
+            userInputOrigin: userInputOrigin,
+            delegationDecisionBatch: delegationDecisionBatch,
             crossSessionAttribution: crossSessionAttribution
         )
+    }
+}
+
+extension AgentTranscriptRequestAnchor {
+    private enum CodingKeys: String, CodingKey {
+        case id, timestamp, sequenceIndex, text, attachments, taggedFileAttachments
+        case workflow, codexGoalMode, isLocalControlPlaneEcho, userInputOrigin, delegationDecisionBatch, crossSessionAttribution
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        timestamp = try c.decode(Date.self, forKey: .timestamp)
+        sequenceIndex = try c.decode(Int.self, forKey: .sequenceIndex)
+        text = try c.decode(String.self, forKey: .text)
+        attachments = try c.decode([AgentFileAttachment].self, forKey: .attachments)
+        taggedFileAttachments = try c.decode([AgentTaggedFileAttachment].self, forKey: .taggedFileAttachments)
+        workflow = try c.decodeIfPresent(AgentWorkflowDefinition.self, forKey: .workflow)
+        codexGoalMode = try c.decodeIfPresent(AgentCodexGoalModeMetadata.self, forKey: .codexGoalMode)
+        isLocalControlPlaneEcho = try c.decodeIfPresent(Bool.self, forKey: .isLocalControlPlaneEcho)
+        userInputOrigin = AgentUserInputOrigin(rawValue: (try? c.decode(String.self, forKey: .userInputOrigin)) ?? "")
+        delegationDecisionBatch = try? c.decodeIfPresent(AgentDelegationDecisionBatch.self, forKey: .delegationDecisionBatch)
+        crossSessionAttribution = try c.decodeIfPresent(AgentCrossSessionAttribution.self, forKey: .crossSessionAttribution)
+    }
+}
+
+/// A bounded, typed record of an automatic provider-thread recovery transition — e.g. Codex
+/// could not resume the previous thread and a fresh thread was started in its place.
+///
+/// Ordinary `.system` rows are dropped by retention demotion and cannot be rebuilt by
+/// compacted projections, so a recovery notice stored only as row text is non-durable.
+/// Carrying a payload-free diagnostic through the turn summary keeps the transition
+/// inspectable — in compacted projections, `get_log`, and history — after the row is gone.
+public struct AgentTranscriptRecoveryDiagnostic: Codable, Sendable, Equatable {
+    /// Upper bound for the retained display text. Reuses the smallest per-entry
+    /// budget `get_session` applies to comparable single-line entries (tool
+    /// summaries and error rows clip at this bound). Recovery guidance must fit
+    /// this budget, including the stopped-resume Handoff instructions.
+    public static let maximumTextLength = 500
+    /// Upper bound for retained provider conversation identifiers. Codex thread
+    /// IDs (`thread.id` on the app-server wire) are UUID strings (36 characters);
+    /// the bound covers a UUID plus a short provider prefix — anything longer is
+    /// a payload, not an identifier.
+    public static let maximumIdentifierLength = 64
+    /// Upper bound for the machine-stable reason/outcome tokens. Tokens are wire
+    /// identifiers and share the identifier budget, including recovery reasons
+    /// retained from older app versions.
+    public static let maximumTokenLength = maximumIdentifierLength
+    /// Upper bound for diagnostics carried by a single turn summary. This is a
+    /// malformed-payload guard, not a producer bound: a turn can emit multiple
+    /// reconnect recovery records, including stopped oversized resumes, with no
+    /// fixed producer limit. The value mirrors the per-turn entry
+    /// budget the consumers enforce — `get_session` renders ≤20 entries per
+    /// turn — so a corrupt persisted list can displace at most one turn's
+    /// rendered entries, and read-time dedupe keeps distinct records intact.
+    public static let maximumPerTurn = 20
+
+    /// Stable outcome token for "the previous thread could not be resumed and a fresh
+    /// thread was started in its place".
+    public static let freshThreadStartedOutcome = "freshThreadStarted"
+    public static let resumeStoppedOutcome = "resumeStopped"
+    public static let resumeFrameTooLargeReason = "resumeFrameTooLarge"
+    public static let resumeTimedOutReason = "resumeTimedOut"
+
+    /// Identity of the originating recovery row. Compacted projections reuse it as the
+    /// rebuilt row's ID so dedup and `up_to_item_id` cutoff handling stay stable.
+    public var id: UUID
+    /// When the transition was recorded (mirrors the originating row).
+    public var timestamp: Date
+    /// Ordering of the originating row, so compacted projections re-seat the notice at
+    /// its original position.
+    public var sequenceIndex: Int
+    /// Machine-stable reason token (e.g. `resumeFrameTooLarge`), never a rendered sentence.
+    public var reason: String
+    /// Machine-stable outcome token (e.g. `freshThreadStarted`).
+    public var outcome: String
+    /// Provider conversation bound before the transition, if any.
+    public var previousConversationID: String?
+    /// Provider conversation bound after the transition, if any.
+    public var replacementConversationID: String?
+    /// The bounded display line the live row showed, retained verbatim.
+    public var text: String
+    /// Only system/error notices are allowed; old persisted diagnostics default to system.
+    public var itemKind: AgentChatItemKind
+
+    public init(
+        id: UUID = UUID(),
+        timestamp: Date = Date(),
+        sequenceIndex: Int = 0,
+        reason: String,
+        outcome: String,
+        previousConversationID: String? = nil,
+        replacementConversationID: String? = nil,
+        text: String,
+        itemKind: AgentChatItemKind = .system
+    ) {
+        self.id = id
+        self.timestamp = timestamp
+        self.sequenceIndex = sequenceIndex
+        self.reason = Self.clamped(reason, limit: Self.maximumTokenLength)
+        self.outcome = Self.clamped(outcome, limit: Self.maximumTokenLength)
+        self.previousConversationID = previousConversationID.map {
+            Self.clamped($0, limit: Self.maximumIdentifierLength)
+        }
+        self.replacementConversationID = replacementConversationID.map {
+            Self.clamped($0, limit: Self.maximumIdentifierLength)
+        }
+        self.text = Self.clamped(text, limit: Self.maximumTextLength)
+        self.itemKind = itemKind == .error ? .error : .system
+    }
+
+    /// Re-keys the record to the row that carries it. Every carrier boundary (item,
+    /// activity, compacted row) is authoritative for identity and ordering.
+    mutating func align(to rowID: UUID, timestamp: Date, sequenceIndex: Int) {
+        id = rowID
+        self.timestamp = timestamp
+        self.sequenceIndex = sequenceIndex
+    }
+
+    /// Dedupes by row identity and applies the per-turn bound. Used by every consumer of a
+    /// summary's diagnostic list so a malformed persisted value self-heals at read time.
+    /// Identity (not content) is the dedupe key: two distinct rows may share identical
+    /// fields, and each row ID must stay resolvable for cutoff anchors.
+    static func normalizedList(
+        _ diagnostics: [AgentTranscriptRecoveryDiagnostic]?
+    ) -> [AgentTranscriptRecoveryDiagnostic] {
+        guard let diagnostics else { return [] }
+        var seenRowIDs = Set<UUID>()
+        var result: [AgentTranscriptRecoveryDiagnostic] = []
+        for diagnostic in diagnostics where seenRowIDs.insert(diagnostic.id).inserted {
+            result.append(diagnostic)
+            if result.count >= maximumPerTurn {
+                break
+            }
+        }
+        return result
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        try self.init(
+            id: c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID(),
+            timestamp: c.decodeIfPresent(Date.self, forKey: .timestamp) ?? Date(),
+            sequenceIndex: c.decodeIfPresent(Int.self, forKey: .sequenceIndex) ?? 0,
+            reason: c.decodeIfPresent(String.self, forKey: .reason) ?? "",
+            outcome: c.decodeIfPresent(String.self, forKey: .outcome) ?? "",
+            previousConversationID: c.decodeIfPresent(String.self, forKey: .previousConversationID),
+            replacementConversationID: c.decodeIfPresent(String.self, forKey: .replacementConversationID),
+            text: c.decodeIfPresent(String.self, forKey: .text) ?? "",
+            itemKind: (try? c.decodeIfPresent(AgentChatItemKind.self, forKey: .itemKind)) ?? .system
+        )
+    }
+
+    private static func clamped(_ value: String, limit: Int) -> String {
+        guard value.count > limit else { return value }
+        return String(value.prefix(limit))
     }
 }
 
@@ -304,6 +528,10 @@ public struct AgentTranscriptTurnSummary: Codable, Sendable, Equatable {
     public var hadWarning: Bool
     public var hadError: Bool
     public var lastUserInteractionAt: Date?
+    /// Typed recovery transitions that occurred inside this turn, captured from the
+    /// activities before retention trimming so the notice remains renderable after the
+    /// `.system` row itself is gone.
+    public var recoveryDiagnostics: [AgentTranscriptRecoveryDiagnostic]?
 
     public init(
         middleSummaryItemID: UUID = UUID(),
@@ -317,7 +545,8 @@ public struct AgentTranscriptTurnSummary: Codable, Sendable, Equatable {
         compactedActivityCount: Int,
         hadWarning: Bool,
         hadError: Bool,
-        lastUserInteractionAt: Date? = nil
+        lastUserInteractionAt: Date? = nil,
+        recoveryDiagnostics: [AgentTranscriptRecoveryDiagnostic]? = nil
     ) {
         self.middleSummaryItemID = middleSummaryItemID
         self.requestText = requestText
@@ -331,13 +560,52 @@ public struct AgentTranscriptTurnSummary: Codable, Sendable, Equatable {
         self.hadWarning = hadWarning
         self.hadError = hadError
         self.lastUserInteractionAt = lastUserInteractionAt
+        self.recoveryDiagnostics = recoveryDiagnostics
+    }
+
+    /// Deduped (by row identity) and capped view of `recoveryDiagnostics`. Consumers use
+    /// this so a malformed or over-cap persisted summary self-heals at read time.
+    public var normalizedRecoveryDiagnostics: [AgentTranscriptRecoveryDiagnostic] {
+        AgentTranscriptRecoveryDiagnostic.normalizedList(recoveryDiagnostics)
     }
 }
 
 struct AgentTranscriptFullRenderGroupedHistoryCache: Equatable {
     let detailedToolTailLimit: Int
     let collapseDigest: String
+    let activityRevision: UUID
     let summary: AgentTranscriptGroupedHistorySummary
+}
+
+/// Local-only formatter inputs. Reuse the existing bounded summaries, never retained source arrays.
+public struct AgentTranscriptQuietLocalTurn: Codable, Sendable, Equatable {
+    public var summary: AgentTranscriptTurnSummary?
+    public var conclusionActivityID: UUID?
+    public var completedAt: Date?
+}
+
+public struct AgentTranscriptQuietLocalSpan: Codable, Sendable, Equatable {
+    public var collapsedSummary: AgentTranscriptGroupedHistorySummary?
+
+    public init(collapsedSummary: AgentTranscriptGroupedHistorySummary?) {
+        self.collapsedSummary = collapsedSummary
+    }
+
+    private enum CodingKeys: String, CodingKey { case collapsedSummary }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        // An explicit null is a valid empty local span; a missing field is not proof.
+        guard container.contains(.collapsedSummary) else {
+            throw DecodingError.keyNotFound(CodingKeys.collapsedSummary, .init(codingPath: decoder.codingPath, debugDescription: "Missing local summary"))
+        }
+        collapsedSummary = try container.decodeIfPresent(AgentTranscriptGroupedHistorySummary.self, forKey: .collapsedSummary)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(collapsedSummary, forKey: .collapsedSummary)
+    }
 }
 
 public struct AgentTranscriptProviderResponseSpan: Codable, Identifiable, Sendable, Equatable {
@@ -348,9 +616,17 @@ public struct AgentTranscriptProviderResponseSpan: Codable, Identifiable, Sendab
     public var startedAt: Date
     public var lastActivityAt: Date?
     public var completedAt: Date?
-    public var activities: [AgentTranscriptActivity]
+    public var activities: [AgentTranscriptActivity] {
+        didSet {
+            activityRevision = UUID()
+        }
+    }
+
+    /// In-memory change marker; never encoded or used for durable equality.
+    var activityRevision = UUID()
     /// Durable for compacted turns; rebuildable cache for full turns.
     public var collapsedSummary: AgentTranscriptGroupedHistorySummary?
+    public var quietLocal: AgentTranscriptQuietLocalSpan?
     /// Transient in-memory cache for completed full-turn grouped-history rendering.
     var fullRenderGroupedHistoryCache: AgentTranscriptFullRenderGroupedHistoryCache?
 
@@ -374,6 +650,7 @@ public struct AgentTranscriptProviderResponseSpan: Codable, Identifiable, Sendab
         self.completedAt = completedAt
         self.activities = activities
         self.collapsedSummary = collapsedSummary
+        quietLocal = nil
         fullRenderGroupedHistoryCache = nil
     }
 
@@ -387,6 +664,7 @@ public struct AgentTranscriptProviderResponseSpan: Codable, Identifiable, Sendab
         case completedAt
         case activities
         case collapsedSummary
+        case quietLocal
     }
 
     public init(from decoder: Decoder) throws {
@@ -400,6 +678,7 @@ public struct AgentTranscriptProviderResponseSpan: Codable, Identifiable, Sendab
         completedAt = try container.decodeIfPresent(Date.self, forKey: .completedAt)
         activities = try container.decodeIfPresent([AgentTranscriptActivity].self, forKey: .activities) ?? []
         collapsedSummary = try container.decodeIfPresent(AgentTranscriptGroupedHistorySummary.self, forKey: .collapsedSummary)
+        quietLocal = try? container.decodeIfPresent(AgentTranscriptQuietLocalSpan.self, forKey: .quietLocal)
         fullRenderGroupedHistoryCache = nil
     }
 
@@ -414,6 +693,7 @@ public struct AgentTranscriptProviderResponseSpan: Codable, Identifiable, Sendab
         try container.encodeIfPresent(completedAt, forKey: .completedAt)
         try container.encode(activities, forKey: .activities)
         try container.encodeIfPresent(collapsedSummary, forKey: .collapsedSummary)
+        try container.encodeIfPresent(quietLocal, forKey: .quietLocal)
     }
 
     public static func == (lhs: AgentTranscriptProviderResponseSpan, rhs: AgentTranscriptProviderResponseSpan) -> Bool {
@@ -426,6 +706,7 @@ public struct AgentTranscriptProviderResponseSpan: Codable, Identifiable, Sendab
             && lhs.completedAt == rhs.completedAt
             && lhs.activities == rhs.activities
             && lhs.collapsedSummary == rhs.collapsedSummary
+            && lhs.quietLocal == rhs.quietLocal
     }
 
     public var hasStoredActivities: Bool {
@@ -441,6 +722,7 @@ public struct AgentTranscriptTurn: Codable, Identifiable, Sendable, Equatable {
     public var retentionTier: AgentTranscriptRetentionTier
     /// Durable for non-full turns; rebuildable cache for full turns.
     public var summary: AgentTranscriptTurnSummary?
+    public var quietLocal: AgentTranscriptQuietLocalTurn?
     public var terminalState: AgentSessionRunState?
     public var startedAt: Date
     public var lastActivityAt: Date?
@@ -468,6 +750,7 @@ public struct AgentTranscriptTurn: Codable, Identifiable, Sendable, Equatable {
         self.conclusionActivityID = conclusionActivityID
         self.retentionTier = retentionTier
         self.summary = summary
+        quietLocal = nil
         self.terminalState = terminalState
         self.startedAt = startedAt
         self.lastActivityAt = lastActivityAt
@@ -482,6 +765,7 @@ public struct AgentTranscriptTurn: Codable, Identifiable, Sendable, Equatable {
         case conclusionActivityID
         case retentionTier
         case summary
+        case quietLocal
         case terminalState
         case startedAt
         case lastActivityAt
@@ -497,6 +781,7 @@ public struct AgentTranscriptTurn: Codable, Identifiable, Sendable, Equatable {
         conclusionActivityID = try container.decodeIfPresent(UUID.self, forKey: .conclusionActivityID)
         retentionTier = try container.decode(AgentTranscriptRetentionTier.self, forKey: .retentionTier)
         summary = try container.decodeIfPresent(AgentTranscriptTurnSummary.self, forKey: .summary)
+        quietLocal = try? container.decodeIfPresent(AgentTranscriptQuietLocalTurn.self, forKey: .quietLocal)
         terminalState = try container.decodeIfPresent(AgentSessionRunState.self, forKey: .terminalState)
         startedAt = try container.decode(Date.self, forKey: .startedAt)
         lastActivityAt = try container.decodeIfPresent(Date.self, forKey: .lastActivityAt)
@@ -512,6 +797,7 @@ public struct AgentTranscriptTurn: Codable, Identifiable, Sendable, Equatable {
         try container.encodeIfPresent(conclusionActivityID, forKey: .conclusionActivityID)
         try container.encode(retentionTier, forKey: .retentionTier)
         try container.encodeIfPresent(summary, forKey: .summary)
+        try container.encodeIfPresent(quietLocal, forKey: .quietLocal)
         try container.encodeIfPresent(terminalState, forKey: .terminalState)
         try container.encode(startedAt, forKey: .startedAt)
         try container.encodeIfPresent(lastActivityAt, forKey: .lastActivityAt)
@@ -909,7 +1195,27 @@ public struct AgentTranscriptCollapsedHistoryRange: Sendable, Equatable {
     }
 }
 
+/// Lossless summary inputs omitted from rendered sections, not source rows or an ID index.
+/// All content is generated with the existing materialized block and dies with that value.
+struct AgentTranscriptDisplaySummaryInput: Equatable {
+    struct Row: Equatable {
+        let id: UUID
+        let kind: AgentChatItemKind
+        let hasAssistantBody: Bool
+        let narration: String?
+    }
+
+    let blockID: String
+    let kind: AgentTranscriptRenderBlockKind
+    let primaryAnchor: AgentTranscriptAnchor?
+    let anchorActivityID: UUID?
+    let activityIDs: [UUID]
+    let rows: [Row]
+}
+
 public struct AgentTranscriptRenderBlock: Identifiable, Sendable, Equatable {
+    /// No raw rows/payloads. Full groups reuse sections and only retain a summary-only prefix.
+    var displaySummaryInputs: [AgentTranscriptDisplaySummaryInput] = []
     public let id: String
     public let kind: AgentTranscriptRenderBlockKind
     public let turnID: UUID

@@ -27,6 +27,13 @@ print_matches() {
   fi
 }
 
+# Match tokens rather than filtering whole lines: a neutral contract type must not hide a
+# forbidden implementation beside it. Keep AgentProviderKind's prefix/suffix lookalikes banned.
+domain_runtime_implementation_matches() {
+  grep -R -n -o -E 'WindowState|ViewModel|[[:alnum:]_]*AgentProvider[[:alnum:]_]*|Claude[^[:space:]]*Provider|Codex[^[:space:]]*Provider|OpenCode[^[:space:]]*Provider|Cursor[^[:space:]]*Provider' "$1" |
+    grep -v -E ':AgentProviderKind$'
+}
+
 # 0. Required layout roots/files should exist before negative scans run.
 required_dirs=(
   "Sources/RepoPromptExecutable"
@@ -36,6 +43,9 @@ required_dirs=(
   "Sources/RepoPromptShared/MCP"
   "Sources/RepoPromptWorkspaceCore"
   "Sources/RepoPromptDomainRuntime"
+  "Sources/RepoPromptWorkspaceContext"
+  "Tests/RepoPromptWorkspaceContextTests"
+  "Tests/RepoPromptWorkspaceContextTestSupport"
   "Tests/RepoPromptTests"
   "Tests/RepoPromptWorkspaceCoreTests"
   "Tests/RepoPromptDomainRuntimeTests"
@@ -76,6 +86,20 @@ shared_mcp_required_files=(
 for file in "${shared_mcp_required_files[@]}"; do
   if [[ ! -f "$file" ]]; then
     fail "required shared MCP file missing: $file"
+  fi
+done
+
+# WorkspaceContext owns context/search/codemap orchestration, not app composition.
+print_matches \
+  "RepoPromptWorkspaceContext imports app/UI ownership" \
+  grep -R -n -E '^(@testable[[:space:]]+)?import[[:space:]]+(RepoPromptApp|AppKit|SwiftUI)([[:space:]]|$)' Sources/RepoPromptWorkspaceContext Tests/RepoPromptWorkspaceContextTests Tests/RepoPromptWorkspaceContextTestSupport --include='*.swift'
+print_matches \
+  "RepoPromptWorkspaceContext reads app-global preferences or bundle identity" \
+  grep -R -n -E 'UserDefaults[.]standard|Bundle[.]main' Sources/RepoPromptWorkspaceContext --include='*.swift'
+for retired in Sources/RepoPrompt/Infrastructure/WorkspaceContext Sources/RepoPrompt/Features/Search Sources/RepoPrompt/Features/CodeMap; do
+  if [[ -d "$retired" ]]; then
+    print_matches "WorkspaceContext implementation remains in retired app family: $retired" \
+      find "$retired" -type f -name '*.swift' -print
   fi
 done
 
@@ -178,7 +202,10 @@ if workspace_core is None:
 else:
     if workspace_core.get("type") != "regular": errors.append("RepoPromptWorkspaceCore must remain an internal regular target")
     if workspace_core.get("path") != "Sources/RepoPromptWorkspaceCore": errors.append("RepoPromptWorkspaceCore target path drifted")
-    if workspace_core.get("dependencies", []): errors.append("RepoPromptWorkspaceCore must not declare target or package dependencies")
+    core_dependencies = workspace_core.get("dependencies", [])
+    core_products = {(dependency["product"][0], dependency["product"][1]) for dependency in core_dependencies if "product" in dependency}
+    if len(core_dependencies) != 1 or core_products != {("SystemPackage", "swift-system")}:
+        errors.append("RepoPromptWorkspaceCore must depend only on the existing Swift System native path package")
     if workspace_core.get("settings", []): errors.append("RepoPromptWorkspaceCore must not declare compiler settings")
 
 workspace_core_tests = targets.get("RepoPromptWorkspaceCoreTests")
@@ -283,8 +310,8 @@ else:
         for dependency in domain_runtime.get("dependencies", [])
         if "product" in dependency
     }
-    if runtime_by_name != ["RepoPromptShared", "RepoPromptWorkspaceCore", "RepoPromptC", "RepoPromptCodeMapCore"] or runtime_products != {("Logging", "swift-log"), ("MCP", "swift-sdk")} or len(domain_runtime.get("dependencies", [])) != 6:
-        errors.append("RepoPromptDomainRuntime dependencies must remain RepoPromptShared, RepoPromptWorkspaceCore, RepoPromptC, RepoPromptCodeMapCore, Logging, and pinned MCP")
+    if runtime_by_name != ["RepoPromptAIContracts", "RepoPromptShared", "RepoPromptWorkspaceCore", "RepoPromptC", "RepoPromptCodeMapCore"] or runtime_products != {("Logging", "swift-log"), ("MCP", "swift-sdk")} or len(domain_runtime.get("dependencies", [])) != 7:
+        errors.append("RepoPromptDomainRuntime dependencies must remain RepoPromptAIContracts, RepoPromptShared, RepoPromptWorkspaceCore, RepoPromptC, RepoPromptCodeMapCore, Logging, and pinned MCP")
 if domain_runtime_tests is None:
     errors.append("RepoPromptDomainRuntimeTests target missing")
 else:
@@ -296,8 +323,8 @@ else:
     }
     if domain_runtime_tests.get("type") != "test": errors.append("RepoPromptDomainRuntimeTests must remain a test target")
     if domain_runtime_tests.get("path") != "Tests/RepoPromptDomainRuntimeTests": errors.append("RepoPromptDomainRuntimeTests target path drifted")
-    if owner_by_name != ["RepoPromptDomainRuntime"] or owner_products != {("MCP", "swift-sdk")} or len(domain_runtime_tests.get("dependencies", [])) != 2:
-        errors.append("RepoPromptDomainRuntimeTests must depend only on RepoPromptDomainRuntime and MCP")
+    if owner_by_name != ["RepoPromptAIContracts", "RepoPromptDomainRuntime"] or owner_products != {("MCP", "swift-sdk")} or len(domain_runtime_tests.get("dependencies", [])) != 3:
+        errors.append("RepoPromptDomainRuntimeTests must depend only on RepoPromptAIContracts, RepoPromptDomainRuntime, and MCP")
 
 def swift_language_modes(target):
     return [
@@ -387,7 +414,7 @@ for dir in "${retired_tree_sitter_grammar_dirs[@]}"; do
   fi
 done
 
-# RepoPromptWorkspaceCore is a Foundation-only path-policy boundary.
+# RepoPromptWorkspaceCore imports Foundation and the existing Swift System native path API only.
 workspace_core_source_dir="Sources/RepoPromptWorkspaceCore"
 if [[ -d "$workspace_core_source_dir" ]]; then
   unexpected_workspace_core_files="$(find "$workspace_core_source_dir" -type f ! -name '*.swift' -print)"
@@ -396,11 +423,16 @@ if [[ -d "$workspace_core_source_dir" ]]; then
     printf '%s\n' "$unexpected_workspace_core_files" >&2
   fi
 
-  if ! workspace_core_imports="$(xcrun swiftc -frontend -emit-imported-modules "$workspace_core_source_dir"/*.swift 2>&1 | sort -u)"; then
+  # Keep Xcode's selected toolchain on macOS; the same compiler check also runs headlessly on Linux.
+  workspace_core_compiler=(swiftc)
+  if command -v xcrun >/dev/null 2>&1; then
+    workspace_core_compiler=(xcrun swiftc)
+  fi
+  if ! workspace_core_imports="$("${workspace_core_compiler[@]}" -frontend -emit-imported-modules "$workspace_core_source_dir"/*.swift 2>&1 | sort -u)"; then
     fail "Swift compiler could not inspect RepoPromptWorkspaceCore imports"
     printf '%s\n' "$workspace_core_imports" >&2
-  elif [[ "$workspace_core_imports" != "Foundation" ]]; then
-    fail "RepoPromptWorkspaceCore compiler import allowlist is Foundation only"
+  elif [[ "$workspace_core_imports" != $'Foundation\nSystemPackage' ]]; then
+    fail "RepoPromptWorkspaceCore compiler import allowlist is Foundation and SystemPackage only"
     printf '%s\n' "$workspace_core_imports" >&2
   fi
 fi
@@ -503,7 +535,7 @@ PY
   fi
   print_matches \
     "RepoPromptDomainRuntime contains app/UI/provider implementation" \
-    grep -R -n -E 'WindowState|ViewModel|AgentProvider|Claude[^[:space:]]*Provider|Codex[^[:space:]]*Provider|OpenCode[^[:space:]]*Provider|Cursor[^[:space:]]*Provider' "$domain_runtime_source_dir"
+    domain_runtime_implementation_matches "$domain_runtime_source_dir"
   print_matches \
     "RepoPromptDomainRuntime reintroduced random window incarnations" \
     grep -R -n -E 'windowGeneration.*random|UInt64\.random' "$domain_runtime_source_dir"
@@ -540,13 +572,23 @@ PY
     fail "M3 read path reintroduced repeated MainActor authority capture"
   fi
   m3_read_resolver="$(sed -n '/func resolveDomainReadContext/,/Runs before the server is stopped/p' "$m3_app_read_routing")"
-  if grep -q -E 'registerWindow|publishDomainRoutingBinding' <<<"$m3_read_resolver"; then
+  if grep -q -E 'registerWindow|publishDomainRoutingBinding|publishBinding' <<<"$m3_read_resolver"; then
     fail "M3 read resolution mutates shared presentation routing"
   fi
+  m3_host_routes="Sources/RepoPrompt/Infrastructure/MCP/AppShared/MCPHostRouteResources.swift"
   if ! grep -q 'domainReadAppExecutionContexts\[invocation.invocationID\]' "$m3_app_read_routing" \
     || ! grep -q 'releaseDomainReadAppExecutionContext' "$m3_app_read_routing" \
     || ! grep -q 'registerFallbackDomainReadContext' "$m3_app_read_routing" \
-    || ! grep -q 'domainRoutingConnectionIDs' "$m3_app_read_routing"; then
+    || ! grep -Fq 'routeResources.retainConnection(registration)' "$m3_app_read_routing" \
+    || ! grep -Fq 'self.releaseDisconnectedConnection(connectionID)' "$m3_host_routes" \
+    || ! grep -Fq 'await self.routingPublicationTail?.value' "$m3_host_routes" \
+    || ! grep -Fq 'routeResources.closeDomainRoute()' "$m3_app_read_routing" \
+      || ! grep -Fq '[UUID: RetainedConnection]' "$m3_host_routes" \
+      || ! grep -Fq 'let registration: DomainConnectionRegistration' "$m3_host_routes" \
+      || ! grep -Fq 'retained.policyID == ownership.policyID' "$m3_host_routes" \
+    || ! grep -Fq 'connections.removeValue(forKey: connectionID)' "$m3_host_routes" \
+    || ! grep -Fq 'coordinator.unregisterConnection(registration' "$m3_host_routes" \
+    || ! grep -Fq 'domainRuntime.domainHost.releaseConnection(' "$m3_host_routes"; then
     fail "M3 invocation snapshot, fallback authority, or connection-lifecycle seam missing"
   fi
   if ! grep -q 'context.handle == nil' "$m3_domain_provider"; then
@@ -591,8 +633,15 @@ else
   if ! grep -q 'final class DomainWorkspacePresentationBridge' "$m2_presentation_bridge"; then
     fail "M2 workspace presentation bridge declaration missing"
   fi
-  if ! grep -q 'guard subscription.snapshot.isBootstrapped' "$m2_presentation_bridge"; then
-    fail "M2 workspace presentation bridge lost first-projection readiness gate"
+  # Scope each readiness check to its owner: another guard elsewhere cannot cover its removal.
+  # Drain each scoped body: grep -q can SIGPIPE awk under pipefail.
+  if ! awk '/^    private func projectInitial\(/ { scoped=1 } /^    private func consume\(/ { scoped=0 } scoped { print }' "$m2_presentation_bridge" \
+    | grep 'if initial.isBootstrapped, initial.workspaces.isEmpty,' > /dev/null; then
+    fail "M2 initial Default creation must be gated by authority bootstrap readiness"
+  fi
+  if ! awk '/^    private func project\(/ { scoped=1 } /^    private func commitAccepted\(/ { scoped=0 } scoped { print }' "$m2_presentation_bridge" \
+    | grep 'guard snapshot.isBootstrapped else' > /dev/null; then
+    fail "M2 catalog projection must reject unbootstrapped authority snapshots"
   fi
 fi
 
@@ -790,17 +839,29 @@ print_matches \
 # promoted into the contributor-facing documentation set.
 allowed_tracked_docs=(
   "docs/architecture/actionable-macos-notifications.md"
+  "docs/architecture/agent-orchestration-guidance.md"
   "docs/architecture/agent-session-oversight-auto-wake.md"
   "docs/architecture/apple-identity-migration.md"
+  "docs/architecture/ci-admission.md"
+  "docs/architecture/ci-capacity-2026-11-04.md"
+  "docs/architecture/ci-reliability-2026-10-23.md"
+  "docs/architecture/ci-reliability-2026-11-05.md"
   "docs/architecture/ci-test-gates.md"
   "docs/architecture/codex-app-server-schema-gate.md"
+  "docs/architecture/codex-user-mcp-import.md"
   "docs/architecture/context-composer.md"
   "docs/architecture/headless-mcp-runtime.md"
+  "docs/architecture/host-resource-admission.md"
+  "docs/architecture/keyboard-shortcuts.md"
   "docs/architecture/mcp-lifecycle-diagnostics.md"
   "docs/architecture/model-routing.md"
   "docs/architecture/modules.md"
+  "docs/architecture/oracle-attachments.md"
   "docs/architecture/oracle-groups-rewrite.md"
   "docs/architecture/provider-plugins.md"
+  "docs/architecture/remote-control.md"
+  "docs/architecture/remote-iroh-transport.md"
+  "docs/architecture/routing-profile-publication.md"
   "docs/architecture/settings-persistence.md"
   "docs/architecture/self-compact-native-note-delivery.md"
   "docs/architecture/source-layout.md"
@@ -812,11 +873,15 @@ allowed_tracked_docs=(
   "docs/migrations/build-modularization-2026-09-28.md"
   "docs/migrations/build-modularization/completion-plan.md"
   "docs/migrations/build-modularization/ledger.md"
+  "docs/migrations/build-modularization/m6-workspace-move-manifest.tsv"
   "docs/migrations/build-modularization/ratchets.json"
   "docs/migrations/build-modularization/build-ratchets.json"
   "docs/open-source-readiness.md"
+  "docs/plans/agent-mode-reprompter-2026-10-20.md"
+  "docs/plans/openai-decisions-contract-2026-10-07.md"
   "docs/privacy/telemetry.md"
   "docs/releasing.md"
+  "docs/reviews/model-router-auto-effort-openai-decisions-verification.md"
   "docs/testing.md"
   "docs/spec/headless-mcp-domain-runtime-m0-contracts.md"
   "docs/spec/headless-mcp-domain-runtime-m0-editflowperf-baseline.json"
@@ -863,6 +928,7 @@ print_matches \
 bundle_main_allowed_roots=(
   "Sources/RepoPrompt/"
   "Sources/RepoPromptSecureStorage/"
+  "Sources/RepoPromptSettingsCore/"
 )
 bundle_main_hits="$(grep -R -n -E '(^|[^A-Za-z0-9_])(Bundle\.main|NSImage\(named:)' Sources --include='*.swift' || true)"
 for allowed_root in "${bundle_main_allowed_roots[@]}"; do
@@ -876,13 +942,30 @@ fi
 # process-wide defaults; an app adapter must supply such configuration.
 if ! python3 Scripts/swift_imports.py --forbid-ui \
   Sources/RepoPromptFoundation Sources/RepoPromptInstrumentation \
-  Sources/RepoPromptProcess Sources/RepoPromptRegexCore; then
+  Sources/RepoPromptProcess Sources/RepoPromptRegexCore \
+  Sources/RepoPromptFileSystem Sources/RepoPromptVCS \
+  Sources/RepoPromptPersistence Sources/RepoPromptSettingsCore \
+  Sources/RepoPromptAIContracts Sources/RepoPromptAgentProviderContracts \
+  Sources/RepoPromptClaudeProvider Sources/RepoPromptCodexProvider \
+  Sources/RepoPromptACPProviders Sources/RepoPromptHTTPProviders; then
   fail "UI framework import in app-free target"
 fi
 if [[ -d Sources/RepoPromptProcess ]]; then
   print_matches "ambient Bundle.main or UserDefaults.standard in RepoPromptProcess" \
     grep -R -n -E 'Bundle[.]main|UserDefaults[.]standard' Sources/RepoPromptProcess --include='*.swift'
 fi
+
+# M8 provider policy comes from app adapters, not ambient process preferences.
+print_matches "ambient UserDefaults.standard in an M8 provider or contract target" \
+  grep -R -n -E 'UserDefaults[.]standard' \
+    Sources/RepoPromptAIContracts Sources/RepoPromptAgentProviderContracts \
+    Sources/RepoPromptClaudeProvider Sources/RepoPromptCodexProvider \
+    Sources/RepoPromptACPProviders Sources/RepoPromptHTTPProviders --include='*.swift'
+# These consumers use NativeAgentRuntimeControlling; construction stays elsewhere.
+print_matches "concrete provider import in a neutral native runtime consumer" \
+  grep -n -E 'import[[:space:]]+((typealias|struct|class|enum|protocol|let|var|func)[[:space:]]+)?RepoPrompt(ClaudeProvider|ClaudeCompatibleProvider|CodexProvider|ACPProviders|HTTPProviders)([[:space:].;]|$)' \
+    Sources/RepoPrompt/Features/AgentMode/Runtime/Runners/ClaudeIntegratedAgentModeRunner.swift \
+    Sources/RepoPrompt/Features/AgentMode/Runtime/Claude/ClaudeControllerEventListener.swift
 
 # Swift class runtime names embed the module (`_TtC13RepoPromptApp...`), so these
 # APIs silently change identity when a type moves. Use explicit string identities.

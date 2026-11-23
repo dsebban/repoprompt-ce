@@ -36,6 +36,9 @@ struct ChatMessagesView: View {
     /// Controls which message actions this transcript presentation exposes.
     let actionPolicy: ChatTranscriptActionPolicy
 
+    /// Supplied only by the multi-Oracle result popover; exact reply identity gates its footer.
+    let oracleResult: OracleMemberPresentation?
+
     private let contentAnimationDuration: Double = 0.2
 
     /// Tracks if we're near the bottom of the scrollable area.
@@ -67,7 +70,8 @@ struct ChatMessagesView: View {
         showsScrollControls: Bool = true,
         autoScrollOnAppear: Bool = true,
         sessionIDOverride: UUID? = nil,
-        actionPolicy: ChatTranscriptActionPolicy = .standard
+        actionPolicy: ChatTranscriptActionPolicy = .standard,
+        oracleResult: OracleMemberPresentation? = nil
     ) {
         self.viewModel = viewModel
         _autoScrollEnabled = autoScrollEnabled
@@ -76,6 +80,7 @@ struct ChatMessagesView: View {
         self.autoScrollOnAppear = autoScrollOnAppear
         self.sessionIDOverride = sessionIDOverride
         self.actionPolicy = actionPolicy
+        self.oracleResult = oracleResult
     }
 
     private var renderedSessionID: UUID? {
@@ -223,17 +228,25 @@ struct ChatMessagesView: View {
     }
 
     private func messagesStack() -> some View {
-        VStack(alignment: .leading, spacing: 20) {
-            topSentinel
-            ForEach(renderedMessages) { message in
-                MessageBubble(
-                    message: message,
-                    viewModel: viewModel,
-                    isLatestMessage: message.id == renderedMessages.last?.id,
-                    actionPolicy: actionPolicy
-                )
-                .id(message.id)
-                .animation(.default, value: message.revisionCount)
+        // Lazy so only visible rows are materialized; an eager VStack built the entire
+        // transcript every scroll frame, which dominated main-thread layout/CA work.
+        // Read the rendered messages and latest id once so both stay coherent.
+        let messages = renderedMessages
+        let latestMessageID = messages.last?.id
+        return VStack(alignment: .leading, spacing: 20) {
+            LazyVStack(alignment: .leading, spacing: 20) {
+                topSentinel
+                ForEach(messages) { message in
+                    MessageBubble(
+                        message: message,
+                        viewModel: viewModel,
+                        isLatestMessage: message.id == latestMessageID,
+                        actionPolicy: actionPolicy,
+                        oracleElapsedSeconds: oracleResult?.completedElapsedSeconds(for: message)
+                    )
+                    .id(message.id)
+                    .animation(.default, value: message.revisionCount)
+                }
             }
             bottomTarget
             versionedBottomSentinel

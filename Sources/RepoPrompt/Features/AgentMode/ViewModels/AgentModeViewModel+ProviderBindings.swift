@@ -1,4 +1,6 @@
 import Foundation
+import RepoPromptAgentProviderContracts
+import RepoPromptAIContracts
 
 @MainActor
 extension AgentModeViewModel {
@@ -14,14 +16,9 @@ extension AgentModeViewModel {
             syncAllActiveUIState()
             return
         }
-        _ = session(for: tabID)
-        let scope = applyEditsScope(for: tabID)
-        Task { [applyEditsApprovalStore] in
-            await applyEditsApprovalStore.setAutoEditEnabled(
-                enabled,
-                for: scope,
-                updateGlobalDefault: true
-            )
+        // Saved sessions must finish restoration before accepting a manual mutation.
+        if interactionRuntime.setAutoEditEnabled(enabled, for: session(for: tabID)) == nil {
+            syncAllActiveUIState()
         }
     }
 
@@ -63,7 +60,7 @@ extension AgentModeViewModel {
             guard autoEditPermissionGuidance != nil else { return false }
             autoEditPermissionGuidance = nil
             if syncUI {
-                syncStatusPillsUIState()
+                ui.statusPills.update(makeStatusPillsSnapshot())
             }
             return true
         }
@@ -78,7 +75,7 @@ extension AgentModeViewModel {
         guard autoEditPermissionGuidance != nextGuidance else { return false }
         autoEditPermissionGuidance = nextGuidance
         if syncUI {
-            syncStatusPillsUIState()
+            ui.statusPills.update(makeStatusPillsSnapshot())
         }
         return true
     }
@@ -107,6 +104,11 @@ extension AgentModeViewModel {
 
     func setClaudeEffortLevel(_ level: ClaudeCodeEffortLevel) {
         if let activeSession, activeSession.selectedAgent.usesClaudeTooling {
+            guard AgentModelCatalog.supportedClaudeEfforts(
+                forSelectedModelRaw: activeSession.selectedModelRaw,
+                agentKind: activeSession.selectedAgent
+            ).contains(level) else { return }
+            activeSession.selectedClaudeEffortRaw = level.rawValue
             providerBindingService.setClaudeEffortLevel(
                 level,
                 forModelRaw: activeSession.selectedModelRaw,
@@ -115,15 +117,24 @@ extension AgentModeViewModel {
             if activeSession.isMCPOriginated {
                 activeSession.selectedReasoningEffortRaw = level.rawValue
             }
+            activeSession.isDirty = true
+            persistenceRuntime.scheduleSave(for: activeSession)
+            updateBindingsFromSession(activeSession)
+            claudeCoordinator.scheduleApplyCurrentClaudeModelAndEffortIfPossible(
+                for: activeSession,
+                reason: "claude_effort_changed"
+            )
         } else {
             providerBindingService.setClaudeEffortLevel(level)
         }
-        providerPreferenceDidChange(.claude, bumpProviderBindingRevision: false)
-        for session in sessions.values where session.runState.isActive {
-            claudeCoordinator.scheduleApplyCurrentClaudeModelAndEffortIfPossible(
-                for: session,
-                reason: "claude_effort_changed"
-            )
+        syncAllActiveUIState()
+    }
+
+    func restoreClaudeEffort(from persisted: AgentSession, to session: TabSession) {
+        session.selectedClaudeEffortRaw = session.selectedAgent.usesClaudeTooling
+            ? persisted.agentReasoningEffort : nil
+        if session.selectedAgent.usesClaudeTooling {
+            _ = claudeCoordinator.currentClaudeEffortLevel(for: session)
         }
     }
 
@@ -140,7 +151,7 @@ extension AgentModeViewModel {
             currentTabID: currentTabID,
             codexCoordinator: codexCoordinator,
             scheduleSave: { [weak self] tabID in
-                self?.scheduleSave(for: tabID)
+                self?.persistenceRuntime.scheduleSave(for: tabID)
             },
             updateActiveBindings: { [weak self] session in
                 self?.updateBindingsFromSession(session)

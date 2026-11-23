@@ -1,6 +1,22 @@
 import Foundation
+import RepoPromptACPProviders
+import RepoPromptAgentProviderContracts
+import RepoPromptAIContracts
+import RepoPromptClaudeProvider
+import RepoPromptCodexProvider
+import RepoPromptSettingsCore
 
 enum AgentModelCatalog {
+    static func cursorEffortOption(_ option: AgentModelOption, configID: String, valueRaw: String) -> AgentModelOption? {
+        guard let specifier = try? CursorAIModelCatalog.ModelSpecifier(raw: option.rawValue),
+              let raw = specifier.replacing(configID: configID, valueRaw: valueRaw) else { return nil }
+        return CursorAIModelCatalog.option(matching: raw)
+    }
+
+    static func cursorSelectionIsAvailable(_ raw: String) -> Bool {
+        CursorAIModelCatalog.option(matching: raw) != nil
+    }
+
     struct AvailabilityContext: Equatable {
         let claudeCodeAvailable: Bool
         let codexAvailable: Bool
@@ -33,7 +49,7 @@ enum AgentModelCatalog {
                 openCodeAvailable: false,
                 cursorAvailable: cursorAvailable && providers.contains(.cursor),
                 grokBuildAvailable: grokBuildAvailable && providers.contains(.grokBuild),
-                antigravityAvailable: antigravityAvailable,
+                antigravityAvailable: antigravityAvailable && providers.contains(.antigravity),
                 devinAvailable: false,
                 zaiConfigured: zaiConfigured && providers.contains(.claudeCode),
                 kimiConfigured: kimiConfigured && providers.contains(.claudeCode),
@@ -49,7 +65,7 @@ enum AgentModelCatalog {
                 openCodeAvailable: true,
                 cursorAvailable: false,
                 grokBuildAvailable: false,
-                antigravityAvailable: AntigravityRuntimeManager.installedRuntimeSync() != nil,
+                antigravityAvailable: AntigravityCLILocator.isRuntimeInstalled(),
                 devinAvailable: DevinRuntimeLocator.isInstalledSync(),
                 zaiConfigured: backendIsAvailable(.glmZAI, store: store),
                 kimiConfigured: backendIsAvailable(.kimi, store: store),
@@ -112,13 +128,19 @@ enum AgentModelCatalog {
         case general
         case headless
 
-        func allows(_ agentKind: AgentProviderKind) -> Bool {
+        var operation: AgentOperationEligibility.AgentOperation {
             switch self {
-            case .general:
-                true
-            case .headless:
-                agentKind != .antigravity
+            case .general: .subAgent
+            case .headless: .contextBuilder
             }
+        }
+
+        func allows(_ agentKind: AgentProviderKind) -> Bool {
+            operation.supports(agentKind)
+        }
+
+        func eligibility(for agentKind: AgentProviderKind, availability: AvailabilityContext) -> AgentOperationEligibility {
+            operation.eligibility(for: agentKind, available: AgentModelCatalog.isAgentAvailable(agentKind, availability: availability))
         }
     }
 
@@ -216,7 +238,7 @@ enum AgentModelCatalog {
         surface: AgentSelectionSurface = .general
     ) -> [AgentProviderKind] {
         [.codexExec, .claudeCode, .openCode, .cursor, .grokBuild, .antigravity, .devin, .claudeCodeGLM, .kimiCode, .customClaudeCompatible]
-            .filter { surface.allows($0) && isAgentAvailable($0, availability: availability) }
+            .filter { surface.eligibility(for: $0, availability: availability).isEligible }
     }
 
     static func hasUnconfiguredSupportedCLIProviders(
@@ -298,7 +320,7 @@ enum AgentModelCatalog {
     ) -> NormalizedAgentSelection {
         let parsedAgent = normalizedAgentKind(agentRaw)
         var agent = parsedAgent ?? .claudeCode
-        var candidateModelRaw = normalizedRawModel(modelRaw)
+        var candidateModelRaw = ClaudeCompatibleModelCatalogAdapter.normalizedRawModel(modelRaw)
         var effectiveAvailability = availability
 
         if agent == .claudeCodeGLM {
@@ -307,7 +329,7 @@ enum AgentModelCatalog {
             candidateModelRaw = ClaudeCompatibleModelCatalogAdapter.canonicalCompatibleBackendModelRaw(candidateModelRaw, for: agent)
         }
 
-        if !surface.allows(agent) || !isAgentAvailable(agent, availability: availability) {
+        if !surface.eligibility(for: agent, availability: availability).isEligible {
             if preserveUnavailableAgent, parsedAgent != nil, surface.allows(agent) {
                 effectiveAvailability = availability.assumingAvailable(agent)
             } else {
@@ -351,11 +373,34 @@ enum AgentModelCatalog {
         )
     }
 
+    /// Producing canonical options also refreshes the memory-only admission index. Capture its
+    /// generation before reading provider snapshots so a concurrent invalidation defeats old work.
+    /// Window-local Codex overrides are picker projections, not the list_agents catalogue.
     static func options(
         for agentKind: AgentProviderKind,
         availability: AvailabilityContext = .current,
         codexDynamicModels: [CodexAppServerClient.RemoteModel]? = nil,
         includeClaudeEffortVariants: Bool = true
+    ) -> [AgentModelOption] {
+        let generation = AgentModelCatalogRuntime.shared.productionGeneration(for: agentKind)
+        let result = uncachedOptions(
+            for: agentKind, availability: availability, codexDynamicModels: codexDynamicModels,
+            includeClaudeEffortVariants: includeClaudeEffortVariants
+        )
+        if includeClaudeEffortVariants,
+           agentKind != .codexExec || codexDynamicModels == nil,
+           isAgentAvailable(agentKind, availability: availability)
+        {
+            AgentModelCatalogRuntime.shared.record(result, for: agentKind, generation: generation)
+        }
+        return result
+    }
+
+    private static func uncachedOptions(
+        for agentKind: AgentProviderKind,
+        availability: AvailabilityContext,
+        codexDynamicModels: [CodexAppServerClient.RemoteModel]?,
+        includeClaudeEffortVariants: Bool
     ) -> [AgentModelOption] {
         guard isAgentAvailable(agentKind, availability: availability) else { return [] }
         if agentKind == .cursor {
@@ -387,7 +432,7 @@ enum AgentModelCatalog {
         switch agentKind {
         case .codexExec:
             let staticOptions = AgentModel.modelsForAgent(agentKind).map { staticOption($0, for: agentKind) }
-            return AgentCodexModelRegistry.shared.resolvedOptions(
+            return AgentModelCatalogRuntime.shared.codexRegistry.resolvedOptions(
                 staticOptions: staticOptions,
                 preferredLiveModels: codexDynamicModels
             )
@@ -1237,6 +1282,16 @@ enum AgentModelCatalog {
     private static func openCodeRawProviderComponents(
         from value: String
     ) -> (providerID: String, modelID: String)? {
+        guard let components = openCodeProviderComponents(from: value) else { return nil }
+        let providerID = components.provider
+        let modelID = components.model
+        guard !providerID.isEmpty, !modelID.isEmpty else { return nil }
+        return (providerID, modelID)
+    }
+
+    private static func openCodeProviderComponents(
+        from value: String
+    ) -> (provider: String, model: String)? {
         let parts = value
             .split(separator: "/", omittingEmptySubsequences: true)
             .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -1253,35 +1308,15 @@ enum AgentModelCatalog {
 
         let modelIndex = providerIndex + 1
         guard modelIndex < parts.count else { return nil }
-        let providerID = parts[providerIndex]
-        let modelID = parts[modelIndex...].joined(separator: "/")
-        guard !providerID.isEmpty, !modelID.isEmpty else { return nil }
-        return (providerID, modelID)
+        return (parts[providerIndex], parts[modelIndex...].joined(separator: "/"))
     }
 
     private static func openCodeDisplayProviderComponents(
         from value: String
     ) -> (providerDisplayName: String, modelDisplayName: String)? {
-        let parts = value
-            .split(separator: "/", omittingEmptySubsequences: true)
-            .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-        guard parts.count >= 2 else { return nil }
-
-        let providerIndex: Int
-        if parts[0].caseInsensitiveCompare("opencode") == .orderedSame {
-            guard parts.count >= 3 else { return nil }
-            providerIndex = 1
-        } else {
-            providerIndex = 0
-        }
-
-        let modelIndex = providerIndex + 1
-        guard modelIndex < parts.count else { return nil }
-        let providerDisplayName = strippedOpenCodeProviderPrefix(from: parts[providerIndex])
-        let modelDisplayName = parts[modelIndex...]
-            .joined(separator: "/")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let components = openCodeProviderComponents(from: value) else { return nil }
+        let providerDisplayName = strippedOpenCodeProviderPrefix(from: components.provider)
+        let modelDisplayName = components.model.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !providerDisplayName.isEmpty, !modelDisplayName.isEmpty else { return nil }
         return (providerDisplayName, modelDisplayName)
     }
@@ -1390,7 +1425,7 @@ enum AgentModelCatalog {
         for agentKind: AgentProviderKind
     ) -> ACPDiscoveredSessionModels? {
         guard let providerID = agentKind.acpProviderID,
-              let snapshot = AgentACPModelRegistry.shared.resolvedSnapshot(for: providerID),
+              let snapshot = AgentModelCatalogRuntime.shared.acpRegistry.resolvedSnapshot(for: providerID),
               !snapshot.options.isEmpty
         else {
             return nil
@@ -1405,13 +1440,6 @@ enum AgentModelCatalog {
         return AgentProviderKind(rawValue: trimmed)
     }
 
-    private static func normalizedRawModel(_ rawValue: String?) -> String? {
-        guard let rawValue else { return nil }
-        let trimmed = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        return trimmed
-    }
-
     private static func backendIsAvailable(
         _ id: ClaudeCodeCompatibleBackendID,
         store: ClaudeCodeCompatibleBackendStore = .shared
@@ -1420,203 +1448,12 @@ enum AgentModelCatalog {
         return store.isConfigured(id) && config.isEnabled && config.isValid
     }
 
-    private static func compatibleBackendID(for agentKind: AgentProviderKind) -> ClaudeCodeCompatibleBackendID? {
-        switch agentKind {
-        case .claudeCodeGLM:
-            .glmZAI
-        case .kimiCode:
-            .kimi
-        case .customClaudeCompatible:
-            .custom
-        case .claudeCode, .codexExec, .openCode, .cursor, .grokBuild, .antigravity, .devin:
-            nil
-        }
-    }
-
     private static func isCompatibleBackendAgent(_ agentKind: AgentProviderKind) -> Bool {
-        compatibleBackendID(for: agentKind) != nil
-    }
-
-    private static func compatibleBackendConfig(for agentKind: AgentProviderKind) -> ClaudeCodeCompatibleBackendConfig? {
-        compatibleBackendID(for: agentKind).map { ClaudeCodeCompatibleBackendStore.shared.config(for: $0).normalized }
-    }
-
-    private static func compatibleBackendModelBehavior(for agentKind: AgentProviderKind) -> ClaudeCodeCompatibleBackendConfig.ModelBehavior? {
-        compatibleBackendConfig(for: agentKind)?.modelBehavior
-    }
-
-    private static func noModelRawValue(for id: ClaudeCodeCompatibleBackendID) -> String {
-        ClaudeCompatibleProviderRuntimeBridge.noModelRawValue(for: id)
+        ClaudeCompatibleModelCatalogAdapter.compatibleBackendID(for: agentKind) != nil
     }
 
     private static func defaultCompatibleBackendModelRaw(for agentKind: AgentProviderKind) -> String {
         ClaudeCompatibleModelCatalogAdapter.defaultModelRaw(for: agentKind) ?? AgentModel.defaultModel.rawValue
-    }
-
-    private static func compatibleBackendOptions(for agentKind: AgentProviderKind) -> [AgentModelOption] {
-        guard let id = compatibleBackendID(for: agentKind),
-              let config = compatibleBackendConfig(for: agentKind) else { return [] }
-        switch config.modelBehavior {
-        case .noModel:
-            return [AgentModelOption(
-                rawValue: noModelRawValue(for: id),
-                displayName: noModelDisplayName(for: id, config: config),
-                description: "No model flag. RepoPrompt does not pass --model or Claude effort settings for this backend.",
-                isPlaceholderDefault: false,
-                isProviderDefault: true
-            )]
-        case let .claudeSlotMapping(mapping):
-            let normalized = mapping.normalized
-            return [
-                compatibleSlotOption(slotRaw: AgentModel.claudeHaiku.rawValue, backendModelID: normalized.haiku, slotName: "Haiku"),
-                compatibleSlotOption(slotRaw: AgentModel.claudeSonnet.rawValue, backendModelID: normalized.sonnet, slotName: "Sonnet", isProviderDefault: true),
-                compatibleSlotOption(slotRaw: AgentModel.claudeOpus.rawValue, backendModelID: normalized.opus, slotName: "Opus")
-            ]
-        }
-    }
-
-    private static func noModelDisplayName(
-        for id: ClaudeCodeCompatibleBackendID,
-        config: ClaudeCodeCompatibleBackendConfig
-    ) -> String {
-        switch id {
-        case .kimi:
-            "Kimi Code"
-        case .glmZAI, .custom:
-            config.normalizedDisplayName
-        }
-    }
-
-    private static func compatibleSlotOption(
-        slotRaw: String,
-        backendModelID: String,
-        slotName: String,
-        isProviderDefault: Bool = false
-    ) -> AgentModelOption {
-        AgentModelOption(
-            rawValue: slotRaw,
-            displayName: displayName(forBackendModelID: backendModelID),
-            description: "Routes Claude Code's \(slotName) model slot to \(backendModelID).",
-            isPlaceholderDefault: false,
-            isProviderDefault: isProviderDefault
-        )
-    }
-
-    private static func displayName(forBackendModelID modelID: String) -> String {
-        if let model = AgentModel(rawValue: modelID) {
-            return model.displayName
-        }
-        return modelID
-    }
-
-    private static func compatibleBackendDisplayName(
-        forRequestedModelRaw rawModel: String?,
-        agentKind: AgentProviderKind
-    ) -> String? {
-        guard let id = compatibleBackendID(for: agentKind),
-              let config = compatibleBackendConfig(for: agentKind) else { return nil }
-        switch config.modelBehavior {
-        case .noModel:
-            let specifier = ClaudeModelSpecifier(raw: rawModel)
-            guard specifier.effortLevel == nil else { return nil }
-            let base = specifier.baseModel ?? noModelRawValue(for: id)
-            return base.caseInsensitiveCompare(noModelRawValue(for: id)) == .orderedSame
-                ? noModelDisplayName(for: id, config: config)
-                : nil
-        case let .claudeSlotMapping(mapping):
-            let normalized = mapping.normalized
-            guard let slot = canonicalCompatibleBackendBaseRaw(rawModel, for: agentKind) else { return nil }
-            switch slot {
-            case AgentModel.claudeHaiku.rawValue:
-                return displayName(forBackendModelID: normalized.haiku)
-            case AgentModel.claudeSonnet.rawValue:
-                return displayName(forBackendModelID: normalized.sonnet)
-            case AgentModel.claudeOpus.rawValue:
-                return displayName(forBackendModelID: normalized.opus)
-            default:
-                return nil
-            }
-        }
-    }
-
-    private static func compatibleBackendDescription(
-        forRequestedModelRaw rawModel: String?,
-        agentKind: AgentProviderKind
-    ) -> String? {
-        guard let config = compatibleBackendConfig(for: agentKind) else { return nil }
-        switch config.modelBehavior {
-        case .noModel:
-            return "No model flag. RepoPrompt does not pass --model or Claude effort settings for this backend."
-        case let .claudeSlotMapping(mapping):
-            let normalized = mapping.normalized
-            guard let slot = canonicalCompatibleBackendBaseRaw(rawModel, for: agentKind) else { return nil }
-            switch slot {
-            case AgentModel.claudeHaiku.rawValue:
-                return "Routes Claude Code's Haiku model slot to \(normalized.haiku)."
-            case AgentModel.claudeSonnet.rawValue:
-                return "Routes Claude Code's Sonnet model slot to \(normalized.sonnet)."
-            case AgentModel.claudeOpus.rawValue:
-                return "Routes Claude Code's Opus model slot to \(normalized.opus)."
-            default:
-                return nil
-            }
-        }
-    }
-
-    private static func canonicalCompatibleBackendBaseRaw(_ rawModel: String?, for agentKind: AgentProviderKind) -> String? {
-        guard let id = compatibleBackendID(for: agentKind),
-              let config = compatibleBackendConfig(for: agentKind) else { return nil }
-        switch config.modelBehavior {
-        case .noModel:
-            let specifier = ClaudeModelSpecifier(raw: rawModel)
-            guard specifier.effortLevel == nil else { return nil }
-            let base = specifier.baseModel ?? noModelRawValue(for: id)
-            return base.caseInsensitiveCompare(noModelRawValue(for: id)) == .orderedSame ? noModelRawValue(for: id) : nil
-        case .claudeSlotMapping:
-            let specifier = ClaudeModelSpecifier(raw: rawModel)
-            let base = specifier.baseModel
-            return ClaudeCodeGLMIntegration.normalizedSlotModel(
-                base,
-                config: config
-            )
-        }
-    }
-
-    private static func canonicalCompatibleBackendModelRaw(_ rawModel: String?, for agentKind: AgentProviderKind) -> String? {
-        let specifier = ClaudeModelSpecifier(raw: rawModel)
-        guard let base = canonicalCompatibleBackendBaseRaw(specifier.baseModel, for: agentKind) else { return rawModel }
-        if let effort = specifier.effortLevel {
-            return ClaudeModelSpecifier.encodedRaw(baseModelRaw: base, effort: effort)
-        }
-        return base
-    }
-
-    private static func isValidCompatibleBackendModel(
-        _ rawModel: String,
-        for agentKind: AgentProviderKind,
-        availability: AvailabilityContext
-    ) -> Bool {
-        guard isAgentAvailable(agentKind, availability: availability) else { return false }
-        guard let config = compatibleBackendConfig(for: agentKind) else { return false }
-        let specifier = ClaudeModelSpecifier(raw: rawModel)
-        switch config.modelBehavior {
-        case .noModel:
-            guard specifier.effortLevel == nil,
-                  let base = specifier.baseModel else { return false }
-            return compatibleBackendID(for: agentKind).map { base.caseInsensitiveCompare(noModelRawValue(for: $0)) == .orderedSame } ?? false
-        case .claudeSlotMapping:
-            guard let canonical = canonicalCompatibleBackendModelRaw(rawModel, for: agentKind) else { return false }
-            let canonicalSpecifier = ClaudeModelSpecifier(raw: canonical)
-            guard let base = canonicalSpecifier.baseModel,
-                  [AgentModel.claudeHaiku.rawValue, AgentModel.claudeSonnet.rawValue, AgentModel.claudeOpus.rawValue].contains(base)
-            else {
-                return false
-            }
-            if let effort = canonicalSpecifier.effortLevel {
-                return claudeEffort(effort, isSupportedForBaseModelRaw: base, agentKind: agentKind)
-            }
-            return true
-        }
     }
 
     private static func isAvailable(
@@ -1641,23 +1478,6 @@ enum AgentModelCatalog {
         return CursorAIModelCatalog.option(matching: rawModel)?.rawValue ?? rawModel
     }
 
-    private static func canonicalClaudeGLMModelRaw(_ rawModel: String?) -> String? {
-        guard let rawModel = normalizedRawModel(rawModel) else {
-            return ClaudeCodeGLMIntegration.normalizedGLMModel(nil)
-        }
-        let specifier = ClaudeModelSpecifier(raw: rawModel)
-        guard let baseModel = specifier.baseModel else {
-            return rawModel
-        }
-        guard let mappedBaseModel = ClaudeCodeGLMIntegration.normalizedGLMModel(baseModel) else {
-            return rawModel
-        }
-        if let effort = specifier.effortLevel {
-            return ClaudeModelSpecifier.encodedRaw(baseModelRaw: mappedBaseModel, effort: effort)
-        }
-        return mappedBaseModel
-    }
-
     private static func staticOption(_ model: AgentModel, for agentKind: AgentProviderKind) -> AgentModelOption {
         let displayName: String
         let description: String?
@@ -1673,7 +1493,14 @@ enum AgentModelCatalog {
             displayName: displayName,
             description: description,
             isPlaceholderDefault: model == .defaultModel,
-            isProviderDefault: false
+            isProviderDefault: false,
+            effortVariant: agentKind == .codexExec
+                ? CodexModelSpecifier(raw: model.rawValue).reasoningEffort.flatMap { effort in
+                    CodexModelSpecifier(raw: model.rawValue).baseModel.map {
+                        AgentModelEffortVariant(baseModelRaw: $0, reasoningEffort: effort)
+                    }
+                }
+                : nil
         )
     }
 
@@ -1779,12 +1606,7 @@ enum AgentModelCatalog {
     // MARK: - Task Labels
 
     /// Known task label kinds for MCP agent role defaults.
-    enum TaskLabelKind: String, CaseIterable {
-        case explore
-        case engineer
-        case pair
-        case design
-    }
+    typealias TaskLabelKind = AgentTaskLabelKind
 
     /// Metadata for a task label.
     struct TaskLabel {
@@ -1915,35 +1737,32 @@ enum AgentModelCatalog {
             ]
         case .engineer:
             [
-                SelectionCandidate(agent: .codexExec, modelRaw: solMedium),
-                SelectionCandidate(agent: .claudeCode, modelRaw: AgentModel.claudeSonnet.rawValue),
-                SelectionCandidate(agent: .claudeCodeGLM, modelRaw: AgentModel.claudeSonnet.rawValue),
-                SelectionCandidate(agent: .kimiCode, modelRaw: AgentModel.kimiCode.rawValue),
-                SelectionCandidate(agent: .customClaudeCompatible, modelRaw: defaultCompatibleBackendModelRaw(for: .customClaudeCompatible)),
-                SelectionCandidate(agent: .cursor, modelRaw: AgentModel.cursorComposer2.rawValue),
+                SelectionCandidate(agent: .codexExec, modelRaw: solMedium)
+            ] + claudeRoleCandidates(baseModelRaw: AgentModel.claudeSonnet.rawValue) + [
                 SelectionCandidate(agent: .grokBuild, modelRaw: AgentModel.defaultModel.rawValue)
             ]
         case .pair:
             [
-                SelectionCandidate(agent: .codexExec, modelRaw: solHigh),
-                SelectionCandidate(agent: .claudeCode, modelRaw: AgentModel.claudeOpus.rawValue),
-                SelectionCandidate(agent: .claudeCodeGLM, modelRaw: AgentModel.claudeOpus.rawValue),
-                SelectionCandidate(agent: .kimiCode, modelRaw: AgentModel.kimiCode.rawValue),
-                SelectionCandidate(agent: .customClaudeCompatible, modelRaw: defaultCompatibleBackendModelRaw(for: .customClaudeCompatible)),
-                SelectionCandidate(agent: .cursor, modelRaw: AgentModel.cursorComposer2.rawValue),
+                SelectionCandidate(agent: .codexExec, modelRaw: solHigh)
+            ] + claudeRoleCandidates(baseModelRaw: AgentModel.claudeOpus.rawValue) + [
                 SelectionCandidate(agent: .grokBuild, modelRaw: AgentModel.defaultModel.rawValue)
             ]
         case .design:
-            [
-                SelectionCandidate(agent: .claudeCode, modelRaw: AgentModel.claudeOpus.rawValue),
-                SelectionCandidate(agent: .claudeCodeGLM, modelRaw: AgentModel.claudeOpus.rawValue),
-                SelectionCandidate(agent: .kimiCode, modelRaw: AgentModel.kimiCode.rawValue),
-                SelectionCandidate(agent: .customClaudeCompatible, modelRaw: defaultCompatibleBackendModelRaw(for: .customClaudeCompatible)),
-                SelectionCandidate(agent: .cursor, modelRaw: AgentModel.cursorComposer2.rawValue),
+            claudeRoleCandidates(baseModelRaw: AgentModel.claudeOpus.rawValue) + [
                 SelectionCandidate(agent: .codexExec, modelRaw: solMedium),
                 SelectionCandidate(agent: .grokBuild, modelRaw: AgentModel.defaultModel.rawValue)
             ]
         }
+    }
+
+    private static func claudeRoleCandidates(baseModelRaw: String) -> [SelectionCandidate] {
+        [
+            SelectionCandidate(agent: .claudeCode, modelRaw: baseModelRaw),
+            SelectionCandidate(agent: .claudeCodeGLM, modelRaw: baseModelRaw),
+            SelectionCandidate(agent: .kimiCode, modelRaw: AgentModel.kimiCode.rawValue),
+            SelectionCandidate(agent: .customClaudeCompatible, modelRaw: defaultCompatibleBackendModelRaw(for: .customClaudeCompatible)),
+            SelectionCandidate(agent: .cursor, modelRaw: AgentModel.cursorComposer2.rawValue)
+        ]
     }
 
     /// Checks if a candidate agent+model is currently available.
@@ -2043,13 +1862,15 @@ enum AgentModelCatalog {
 
     // MARK: - Discovery Internals
 
-    private static func discoveryAgent(
+    static func discoveryAgent(
         _ agent: AgentProviderKind,
-        availability: AvailabilityContext
+        availability: AvailabilityContext,
+        modelOptions: [AgentModelOption]? = nil,
+        preferredModelRaw: String? = nil
     ) -> DiscoveryAgent {
         let available = isAgentAvailable(agent, availability: availability)
-        let agentOptions = options(for: agent, availability: availability)
-        let defaultRaw = available ? defaultModelRaw(for: agent, availability: availability) : nil
+        let agentOptions = modelOptions ?? options(for: agent, availability: availability)
+        let defaultRaw = available ? preferredModelRaw ?? defaultModelRaw(for: agent, availability: availability) : nil
 
         let models: [DiscoveryModel] = if agent == .codexExec {
             codexDiscoveryModels(
@@ -2127,7 +1948,10 @@ enum AgentModelCatalog {
             }
             // Use the first option's metadata for family-level fields
             let representative = group.options.first
-            let allEfforts = group.options.compactMap { CodexModelSpecifier(raw: $0.rawValue).reasoningEffort }
+            let allEfforts = Set(group.options.flatMap { option in
+                option.supportedReasoningEfforts
+                    + [CodexModelSpecifier(raw: option.rawValue).reasoningEffort].compactMap(\.self)
+            })
             let defaultEffort = representative?.defaultReasoningEffort
                 ?? group.options.first(where: \.isProviderDefault)
                 .flatMap { CodexModelSpecifier(raw: $0.rawValue).reasoningEffort }
@@ -2149,7 +1973,7 @@ enum AgentModelCatalog {
                 available: true,
                 tags: allTags,
                 contextWindowTokens: nil,
-                supportedReasoningEfforts: allEfforts.isEmpty ? [] : CodexReasoningEffort.displayOrder.filter(allEfforts.contains),
+                supportedReasoningEfforts: CodexReasoningEffort.displayOrder.filter(allEfforts.contains),
                 defaultReasoningEffort: defaultEffort,
                 startTargets: targets
             ))
@@ -2262,14 +2086,4 @@ enum AgentModelCatalog {
         }
         return grantedCaps.map(\.externalName).sorted()
     }
-
-    #if DEBUG
-        @_spi(TestSupport)
-        public static func test_mergeCodexOptions(
-            primary: [AgentModelOption],
-            fallback: [AgentModelOption]
-        ) -> [AgentModelOption] {
-            AgentCodexModelRegistry.shared.test_mergeCodexOptions(primary: primary, fallback: fallback)
-        }
-    #endif
 }

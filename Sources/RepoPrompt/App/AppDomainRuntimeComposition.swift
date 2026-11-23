@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptShared
 #if DEBUG
     import os
 #endif
@@ -40,6 +41,10 @@ final class AppDomainRuntimeComposition: Sendable {
     let oracleConversationStore: DomainOracleConversationStore
     let oracleGroupRuntime: OracleGroupRuntime
     private let defaultRuntime: MCPDomainRuntime
+
+    /// A weak receipt index, not host retention or routing authority. Every resolution checks
+    /// the canonical domain generation; resource teardown removes only its own exact entry.
+    @MainActor var independentRouteOwners: [ObjectIdentifier: [Int: WeakRouteResources]] = [:]
 
     var runtime: MCPDomainRuntime {
         #if DEBUG
@@ -111,13 +116,10 @@ final class AppDomainRuntimeComposition: Sendable {
     }
 
     private init() {
-        let applicationSupport = FileManager.default.urls(
-            for: .applicationSupportDirectory,
-            in: .userDomainMask
-        ).first ?? FileManager.default.temporaryDirectory
-        let root = applicationSupport.appendingPathComponent("RepoPrompt CE", isDirectory: true)
+        let locations = AppProfileLocations.current
+        let root = locations.applicationSupportRoot
         let defaults = UserDefaults.standard
-        let customStoragePath = defaults.string(forKey: "GlobalCustomStorageURL")
+        let customStoragePath = WorkspaceStoragePreference.customStoragePath(defaults: defaults)
         var legacyRuntimeDefaults = Self.collectLegacyRuntimeDefaults(from: defaults)
         if let customStoragePath,
            let bytes = try? JSONEncoder().encode(customStoragePath)
@@ -125,19 +127,21 @@ final class AppDomainRuntimeComposition: Sendable {
             legacyRuntimeDefaults["GlobalCustomStorageURL"] = bytes
         }
         let workspaceStorageDirectory = customStoragePath.map {
-            URL(fileURLWithPath: $0, isDirectory: true)
+            locations.customWorkspaceDirectory(selectedDirectory: URL(fileURLWithPath: $0, isDirectory: true))
         } ?? root.appendingPathComponent("Workspaces", isDirectory: true)
         let runtime = MCPDomainRuntime(
             configuration: DomainRuntimeConfiguration(
                 mode: .app,
-                profileIdentifier: "default",
+                profileIdentifier: locations.profileIdentifier,
                 storageDirectory: root,
                 workspaceStorageDirectory: workspaceStorageDirectory,
                 eventDirectory: root.appendingPathComponent("Events", isDirectory: true),
-                temporaryDirectory: FileManager.default.temporaryDirectory
-                    .appendingPathComponent("RepoPrompt CE", isDirectory: true),
+                temporaryDirectory: MCPFilesystemIdentity.current.temporaryRootURL(),
                 legacyRuntimeDefaults: legacyRuntimeDefaults,
-                metrics: AppDomainRuntimeMetrics.editFlowSink
+                metrics: AppDomainRuntimeMetrics.editFlowSink,
+                metadataPathPolicy: locations.identity.buildFlavor == .debug
+                    ? AppMetadataPathPolicy(locations: locations, roots: [root, workspaceStorageDirectory]) : nil,
+                durableReplacementGuard: WorkspaceUnreadableDocumentBackup.durableReplacementGuard
             )
         )
         defaultRuntime = runtime

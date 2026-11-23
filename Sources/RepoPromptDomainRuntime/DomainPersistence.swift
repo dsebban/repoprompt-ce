@@ -191,6 +191,7 @@ enum DomainPersistenceError: Error, Equatable {
     case writeFailed(String)
     case lockTimedOut
     case cancelled
+    case recoveryBackupRequired(location: String, reason: String)
 }
 
 package struct DomainPersistenceDataSnapshot: Sendable {
@@ -304,6 +305,7 @@ package struct DomainPersistenceCoordinator {
 
     private let configuration: DomainRuntimeConfiguration
     private let identity: DomainRuntimeIdentity
+    private let runtimeRoot: URL
     private let cancellation: DomainBlockingCancellation?
 
     package init(
@@ -312,21 +314,75 @@ package struct DomainPersistenceCoordinator {
     ) {
         self.configuration = configuration
         self.identity = identity
+        runtimeRoot = configuration.storageDirectory.appendingPathComponent(
+            Self.runtimeDirectoryName(profileIdentifier: configuration.profileIdentifier), isDirectory: true
+        )
         cancellation = nil
     }
 
     private init(
         configuration: DomainRuntimeConfiguration,
         identity: DomainRuntimeIdentity,
+        runtimeRoot: URL,
         cancellation: DomainBlockingCancellation
     ) {
         self.configuration = configuration
         self.identity = identity
+        self.runtimeRoot = runtimeRoot
         self.cancellation = cancellation
     }
 
     private var fileManager: FileManager {
         .default
+    }
+
+    private func validateMetadata(_ url: URL) throws {
+        try configuration.metadataPathPolicy?.validate(url)
+    }
+
+    private func withValidatedLock<T>(at url: URL, cancellation: DomainBlockingCancellation?, _ body: () throws -> T) throws -> T {
+        try validateMetadata(url)
+        return try DomainPersistenceLock.withLock(at: url, cancellation: cancellation, body)
+    }
+
+    /// Runs the host recovery-backup guard for bytes a durable replacement is about to discard.
+    /// Called inside the workspace locks and before any journal or document mutation, so a refusal
+    /// leaves every durable byte untouched.
+    private func protectDurableReplacement(
+        workspaceID: UUID,
+        documentURL: URL,
+        location: DomainDurableReplacement.Location,
+        discarding discarded: Data?,
+        replacement: Data
+    ) throws {
+        guard let durableReplacementGuard = configuration.durableReplacementGuard,
+              let discarded,
+              discarded != replacement
+        else { return }
+        do {
+            try durableReplacementGuard.protect(DomainDurableReplacement(
+                workspaceID: workspaceID,
+                documentURL: documentURL,
+                location: location,
+                discardedBytes: discarded,
+                replacementBytes: replacement
+            ))
+        } catch {
+            throw DomainPersistenceError.recoveryBackupRequired(
+                location: location.rawValue,
+                reason: String(describing: error)
+            )
+        }
+    }
+
+    private func atomicWrite(_ data: Data, to url: URL) throws {
+        try validateMetadata(url)
+        try DomainPersistenceLock.atomicWrite(data, to: url)
+    }
+
+    private func removeMetadata(at url: URL) throws {
+        try validateMetadata(url)
+        try fileManager.removeItem(at: url)
     }
 
     private var encoder: JSONEncoder {
@@ -340,11 +396,11 @@ package struct DomainPersistenceCoordinator {
     }
 
     private func blockingWorker(_ cancellation: DomainBlockingCancellation) -> Self {
-        Self(configuration: configuration, identity: identity, cancellation: cancellation)
+        Self(configuration: configuration, identity: identity, runtimeRoot: runtimeRoot, cancellation: cancellation)
     }
 
     private func withLock<T>(at url: URL, _ body: () throws -> T) throws -> T {
-        try DomainPersistenceLock.withLock(
+        try withValidatedLock(
             at: url,
             cancellation: cancellation,
             body
@@ -355,17 +411,15 @@ package struct DomainPersistenceCoordinator {
         configuration.workspaceStorageDirectory
     }
 
-    private var runtimeRoot: URL {
-        let safe = configuration.profileIdentifier
+    /// Stable persistence format path, shared with read-only profile snapshotting.
+    package static func runtimeDirectoryName(profileIdentifier: String) -> String {
+        let safe = profileIdentifier
             .unicodeScalars
             .map { CharacterSet.alphanumerics.contains($0) ? String($0) : "_" }
             .joined()
             .prefix(48)
-        let digest = DomainContentDigest.sha256(Data(configuration.profileIdentifier.utf8)).prefix(12)
-        return configuration.storageDirectory
-            .appendingPathComponent("DomainRuntime", isDirectory: true)
-            .appendingPathComponent("v1", isDirectory: true)
-            .appendingPathComponent("\(safe)-\(digest)", isDirectory: true)
+        let digest = DomainContentDigest.sha256(Data(profileIdentifier.utf8)).prefix(12)
+        return "DomainRuntime/v1/\(safe)-\(digest)"
     }
 
     package var oracleStorageRoot: URL {
@@ -379,42 +433,54 @@ package struct DomainPersistenceCoordinator {
     private var settingsDirectory: URL { runtimeRoot.appendingPathComponent("settings", isDirectory: true) }
     private var rollbackRoot: URL { runtimeRoot.appendingPathComponent("rollback", isDirectory: true) }
     private var policyURL: URL { settingsDirectory.appendingPathComponent("runtime-policy.json") }
+
     private var protectedMutationPolicyURL: URL {
         settingsDirectory.appendingPathComponent("protected-mutations.json")
     }
+
     private var protectedMutationPolicyLockURL: URL {
         lockDirectory.appendingPathComponent("protected-mutations.lock")
     }
+
     private var protectedMutationJournalURL: URL {
         settingsDirectory.appendingPathComponent("protected-mutation-journal.json")
     }
+
     private var protectedMutationJournalLockURL: URL {
         lockDirectory.appendingPathComponent("protected-mutation-journal.lock")
     }
+
     private var agentSessionMetadataURL: URL {
         settingsDirectory.appendingPathComponent("agent-sessions.json")
     }
+
     private var agentSessionMetadataLockURL: URL {
         lockDirectory.appendingPathComponent("agent-sessions.lock")
     }
+
     private var directSettingsURL: URL {
         settingsDirectory.appendingPathComponent("direct-settings.json")
     }
+
     private var directSettingsLockURL: URL {
         lockDirectory.appendingPathComponent("direct-settings.lock")
     }
+
     private var agentWorktreeBindingsURL: URL {
         settingsDirectory.appendingPathComponent("agent-worktree-bindings.json")
     }
+
     private var agentWorktreeBindingsLockURL: URL {
         lockDirectory.appendingPathComponent("agent-worktree-bindings.lock")
     }
+
     private var legacyAgentSessionMetadataURL: URL {
         configuration.storageDirectory
             .appendingPathComponent("DomainRuntime", isDirectory: true)
             .appendingPathComponent("v1", isDirectory: true)
             .appendingPathComponent("agent-sessions.json")
     }
+
     private var catalogURL: URL { runtimeRoot.appendingPathComponent("workspace-catalog.json") }
     private var indexURL: URL { workspaceRoot.appendingPathComponent("workspacesIndex.json") }
 
@@ -477,7 +543,7 @@ package struct DomainPersistenceCoordinator {
                 guard currentDigest == expectedDigest else {
                     throw DomainPersistenceError.externalDocumentConflict
                 }
-                try DomainPersistenceLock.atomicWrite(data, to: worker.protectedMutationPolicyURL)
+                try atomicWrite(data, to: worker.protectedMutationPolicyURL)
             }
         }
     }
@@ -507,7 +573,7 @@ package struct DomainPersistenceCoordinator {
                 guard currentDigest == expectedDigest else {
                     throw DomainPersistenceError.externalDocumentConflict
                 }
-                try DomainPersistenceLock.atomicWrite(data, to: worker.protectedMutationJournalURL)
+                try atomicWrite(data, to: worker.protectedMutationJournalURL)
             }
         }
     }
@@ -539,7 +605,7 @@ package struct DomainPersistenceCoordinator {
                 guard currentDigest == expectedDigest else {
                     throw DomainPersistenceError.externalDocumentConflict
                 }
-                try DomainPersistenceLock.atomicWrite(data, to: worker.directSettingsURL)
+                try atomicWrite(data, to: worker.directSettingsURL)
             }
         }
     }
@@ -571,7 +637,7 @@ package struct DomainPersistenceCoordinator {
                 guard currentDigest == expectedDigest else {
                     throw DomainPersistenceError.externalDocumentConflict
                 }
-                try DomainPersistenceLock.atomicWrite(data, to: worker.agentWorktreeBindingsURL)
+                try atomicWrite(data, to: worker.agentWorktreeBindingsURL)
             }
         }
     }
@@ -614,7 +680,7 @@ package struct DomainPersistenceCoordinator {
                 guard currentDigest == expectedDigest else {
                     throw DomainPersistenceError.externalDocumentConflict
                 }
-                try DomainPersistenceLock.atomicWrite(data, to: worker.agentSessionMetadataURL)
+                try atomicWrite(data, to: worker.agentSessionMetadataURL)
             }
         }
     }
@@ -1077,6 +1143,7 @@ package struct DomainPersistenceCoordinator {
         workspaceID: UUID,
         fileURL: URL
     ) -> (workspace: DomainPersistenceBootstrap.Workspace, degradedReason: String?)? {
+        do { try validateMetadata(fileURL) } catch { return nil }
         let observedMetadata = fileMetadata(at: fileURL)
         let savedBytes = try? Data(contentsOf: fileURL)
         let savedBytesDigest = savedBytes.map(DomainContentDigest.sha256)
@@ -1264,11 +1331,11 @@ package struct DomainPersistenceCoordinator {
                     ),
                     updatedAt: now
                 )
-                try DomainPersistenceLock.atomicWrite(
+                try atomicWrite(
                     encoder.encode(pending),
                     to: journalURL(document.workspaceID)
                 )
-                try DomainPersistenceLock.atomicWrite(document.documentBytes, to: document.fileURL)
+                try atomicWrite(document.documentBytes, to: document.fileURL)
                 let committed = DomainWorkingJournal(
                     workspaceID: document.workspaceID,
                     fileURL: document.fileURL,
@@ -1289,11 +1356,11 @@ package struct DomainPersistenceCoordinator {
                     operations: [operation],
                     updatedAt: now
                 )
-                try DomainPersistenceLock.atomicWrite(
+                try atomicWrite(
                     encoder.encode(committed),
                     to: journalURL(document.workspaceID)
                 )
-                try DomainPersistenceLock.atomicWrite(
+                try atomicWrite(
                     encoder.encode(DomainSavedRevisionRecord(
                         workspaceID: document.workspaceID,
                         savedRevision: 1,
@@ -1329,16 +1396,16 @@ package struct DomainPersistenceCoordinator {
                     // catalog publication then fails, the still-authoritative catalog tombstone
                     // continues to suppress the workspace; a stale sidecar can never suppress a
                     // successfully recreated identity on the next launch.
-                    try fileManager.removeItem(at: priorDeletionURL)
+                    try removeMetadata(at: priorDeletionURL)
                 }
-                try DomainPersistenceLock.atomicWrite(encoder.encode(nextCatalog), to: catalogURL)
+                try atomicWrite(encoder.encode(nextCatalog), to: catalogURL)
             } catch {
                 // Catalog publication is the create authority point. Roll back the earlier
                 // intent/document artifacts when publication fails in-process; a process crash
                 // is instead recovered from the create-marked journal on the next mutation.
-                try? fileManager.removeItem(at: journalURL(document.workspaceID))
-                try? fileManager.removeItem(at: revisionURL(document.workspaceID))
-                try? fileManager.removeItem(at: document.fileURL)
+                try? removeMetadata(at: journalURL(document.workspaceID))
+                try? removeMetadata(at: revisionURL(document.workspaceID))
+                try? removeMetadata(at: document.fileURL)
                 throw error
             }
             return DomainPersistenceSavedCommit(
@@ -1376,7 +1443,7 @@ package struct DomainPersistenceCoordinator {
                 pendingSave: durable.pendingSave,
                 updatedAt: now
             )
-            try DomainPersistenceLock.atomicWrite(encoder.encode(journal), to: journalURL(document.workspaceID))
+            try atomicWrite(encoder.encode(journal), to: journalURL(document.workspaceID))
             return DomainPersistenceWorkingCommit(journal: journal, catalogRevision: catalogRevision)
         }
     }
@@ -1394,6 +1461,9 @@ package struct DomainPersistenceCoordinator {
     ) throws -> DomainPersistenceWorkingCommit {
         try ensureLazyMigration(now: now)
         return try withExistingWorkspaceLocks(document: document, now: now) { catalogRevision in
+            #if DEBUG
+                try DomainPersistenceRecoveryFaultsForTesting.check(.working)
+            #endif
             let durable = try readCurrentJournalOrSeed(document: document)
             guard durable.revisions.workingRevision == expectedRevision else {
                 throw DomainPersistenceError.stateConflict(
@@ -1408,12 +1478,22 @@ package struct DomainPersistenceCoordinator {
                     requiresMatchingSavedDigest: requiresMatchingSavedDigest
                 )
             }
+            let workingDocument = newRevision.dirtyRevision == nil ? nil : document.documentBytes
+            if durable.workingDocument != workingDocument {
+                try protectDurableReplacement(
+                    workspaceID: document.workspaceID,
+                    documentURL: document.fileURL,
+                    location: .workingDocument,
+                    discarding: durable.workingDocument,
+                    replacement: document.documentBytes
+                )
+            }
             let journal = DomainWorkingJournal(
                 workspaceID: document.workspaceID,
                 fileURL: document.fileURL,
                 revisions: newRevision,
                 savedDigest: durable.savedDigest,
-                workingDocument: newRevision.dirtyRevision == nil ? nil : document.documentBytes,
+                workingDocument: workingDocument,
                 contextRevisions: contextRevisions,
                 contextDigests: Dictionary(uniqueKeysWithValues: document.metadata.contexts.map {
                     ($0.identity.contextID, $0.contentDigest)
@@ -1422,7 +1502,7 @@ package struct DomainPersistenceCoordinator {
                 operations: Self.trimmedOperations(operations, now: now),
                 updatedAt: now
             )
-            try DomainPersistenceLock.atomicWrite(encoder.encode(journal), to: journalURL(document.workspaceID))
+            try atomicWrite(encoder.encode(journal), to: journalURL(document.workspaceID))
             return DomainPersistenceWorkingCommit(journal: journal, catalogRevision: catalogRevision)
         }
     }
@@ -1475,12 +1555,44 @@ package struct DomainPersistenceCoordinator {
                     actual: durable.revisions.workingRevision
                 )
             }
-            if let diskBytes = try? Data(contentsOf: document.fileURL) {
+            // With a recovery guard, only a missing file counts as absent: an unreadable original
+            // (EACCES, EIO) must never be renamed over unprotected.
+            let diskBytes: Data?
+            if configuration.durableReplacementGuard != nil {
+                do {
+                    diskBytes = try DomainRecoveryBackup.existingBytes(at: document.fileURL)
+                } catch {
+                    throw DomainPersistenceError.recoveryBackupRequired(
+                        location: DomainDurableReplacement.Location.savedDocument.rawValue,
+                        reason: "saved_document_unreadable: \(error.localizedDescription)"
+                    )
+                }
+            } else {
+                diskBytes = try? Data(contentsOf: document.fileURL)
+            }
+            if let diskBytes {
                 let diskDigest = DomainContentDigest.sha256(diskBytes)
                 guard diskDigest == durable.savedDigest || diskDigest == document.contentDigest else {
                     throw DomainPersistenceError.externalDocumentConflict
                 }
             }
+            // Both originals this save discards are protected independently: the working copy the
+            // pending journal replaces, and the canonical document the save overwrites. A missing
+            // canonical document has nothing to protect.
+            try protectDurableReplacement(
+                workspaceID: document.workspaceID,
+                documentURL: document.fileURL,
+                location: .workingDocument,
+                discarding: durable.workingDocument,
+                replacement: document.documentBytes
+            )
+            try protectDurableReplacement(
+                workspaceID: document.workspaceID,
+                documentURL: document.fileURL,
+                location: .savedDocument,
+                discarding: diskBytes,
+                replacement: document.documentBytes
+            )
             let cleanRevisions = DomainRevisionState(
                 workingRevision: durable.revisions.workingRevision,
                 savedRevision: durable.revisions.workingRevision,
@@ -1504,11 +1616,11 @@ package struct DomainPersistenceCoordinator {
                 ),
                 updatedAt: now
             )
-            try DomainPersistenceLock.atomicWrite(
+            try atomicWrite(
                 encoder.encode(pendingJournal),
                 to: journalURL(document.workspaceID)
             )
-            try DomainPersistenceLock.atomicWrite(document.documentBytes, to: document.fileURL)
+            try atomicWrite(document.documentBytes, to: document.fileURL)
             let revision = DomainSavedRevisionRecord(
                 workspaceID: document.workspaceID,
                 savedRevision: cleanRevisions.savedRevision,
@@ -1540,8 +1652,8 @@ package struct DomainPersistenceCoordinator {
             // the pending journal plus document digest, so a post-document sidecar failure must
             // not report a false failed commit to a retrying caller.
             do {
-                try DomainPersistenceLock.atomicWrite(encoder.encode(journal), to: journalURL(document.workspaceID))
-                try DomainPersistenceLock.atomicWrite(encoder.encode(revision), to: revisionURL(document.workspaceID))
+                try atomicWrite(encoder.encode(journal), to: journalURL(document.workspaceID))
+                try atomicWrite(encoder.encode(revision), to: revisionURL(document.workspaceID))
             } catch {
                 // Leave the durable pending journal in place. resolvedPendingSave(_:) presents
                 // and persists the same clean revision on the next load/mutation.
@@ -1561,6 +1673,9 @@ package struct DomainPersistenceCoordinator {
     ) throws -> DomainPersistenceSavedCommit {
         try ensureLazyMigration(now: now)
         return try withExistingWorkspaceLocks(document: document, now: now) { catalogRevision in
+            #if DEBUG
+                try DomainPersistenceRecoveryFaultsForTesting.check(.externalReload)
+            #endif
             let current = try readCurrentJournalOrSeed(document: document)
             guard current.revisions.workingRevision == expectedRevision else {
                 throw DomainPersistenceError.stateConflict(
@@ -1568,6 +1683,14 @@ package struct DomainPersistenceCoordinator {
                     actual: current.revisions.workingRevision
                 )
             }
+            // The external document becomes authoritative and the durable working copy is cleared.
+            try protectDurableReplacement(
+                workspaceID: document.workspaceID,
+                documentURL: document.fileURL,
+                location: .workingDocument,
+                discarding: current.workingDocument,
+                replacement: document.documentBytes
+            )
             let revisions = DomainRevisionState(
                 workingRevision: newRevision,
                 savedRevision: newRevision,
@@ -1601,8 +1724,8 @@ package struct DomainPersistenceCoordinator {
                 operations: Self.trimmedOperations(operations, now: now),
                 updatedAt: now
             )
-            try DomainPersistenceLock.atomicWrite(encoder.encode(journal), to: journalURL(document.workspaceID))
-            try DomainPersistenceLock.atomicWrite(
+            try atomicWrite(encoder.encode(journal), to: journalURL(document.workspaceID))
+            try atomicWrite(
                 encoder.encode(revisionRecord),
                 to: revisionURL(document.workspaceID)
             )
@@ -1622,6 +1745,9 @@ package struct DomainPersistenceCoordinator {
     ) throws -> DomainPersistenceWorkingCommit {
         try ensureLazyMigration(now: now)
         return try withExistingWorkspaceLocks(document: document, now: now) { catalogRevision in
+            #if DEBUG
+                try DomainPersistenceRecoveryFaultsForTesting.check(.conflictRebase)
+            #endif
             let current = try readCurrentJournalOrSeed(document: document)
             guard current.revisions == expectedRevisions else {
                 throw DomainPersistenceError.stateConflict(
@@ -1641,12 +1767,22 @@ package struct DomainPersistenceCoordinator {
             else {
                 throw DomainPersistenceError.externalDocumentConflict
             }
+            let workingDocument = newRevisions.dirtyRevision == nil ? nil : document.documentBytes
+            if current.workingDocument != workingDocument {
+                try protectDurableReplacement(
+                    workspaceID: document.workspaceID,
+                    documentURL: document.fileURL,
+                    location: .workingDocument,
+                    discarding: current.workingDocument,
+                    replacement: workingDocument ?? externalBytes
+                )
+            }
             let journal = DomainWorkingJournal(
                 workspaceID: document.workspaceID,
                 fileURL: document.fileURL,
                 revisions: newRevisions,
                 savedDigest: externalSavedDigest,
-                workingDocument: newRevisions.dirtyRevision == nil ? nil : document.documentBytes,
+                workingDocument: workingDocument,
                 contextRevisions: contextRevisions,
                 contextDigests: Dictionary(uniqueKeysWithValues: document.metadata.contexts.map {
                     ($0.identity.contextID, $0.contentDigest)
@@ -1655,7 +1791,7 @@ package struct DomainPersistenceCoordinator {
                 operations: Self.trimmedOperations(operations, now: now),
                 updatedAt: now
             )
-            try DomainPersistenceLock.atomicWrite(encoder.encode(journal), to: journalURL(document.workspaceID))
+            try atomicWrite(encoder.encode(journal), to: journalURL(document.workspaceID))
             return DomainPersistenceWorkingCommit(journal: journal, catalogRevision: catalogRevision)
         }
     }
@@ -1709,12 +1845,12 @@ package struct DomainPersistenceCoordinator {
                 )
                 // Catalog deletion is the crash-safe authority point. The sidecar and artifact
                 // cleanup follow while both identity and workspace locks remain held.
-                try DomainPersistenceLock.atomicWrite(encoder.encode(next), to: catalogURL)
+                try atomicWrite(encoder.encode(next), to: catalogURL)
                 var artifactCleanupWarnings = [String]()
                 // The catalog embeds the full tombstone. Its sidecar is a recoverable
                 // convenience and cannot turn an already-authoritative delete into failure.
                 do {
-                    try DomainPersistenceLock.atomicWrite(
+                    try atomicWrite(
                         encoder.encode(tombstone),
                         to: deletionURL(document.workspaceID)
                     )
@@ -1740,6 +1876,11 @@ package struct DomainPersistenceCoordinator {
                     artifactCleanupWarnings.append(warning)
                 }
                 artifactCleanupWarnings.append(contentsOf: finalizeDeletedWorkspaceArtifacts(document))
+                if let warning = pruneDeletedLegacyIndexEntries(
+                    deletedWorkspaceIDs: Set(deletions.map(\.workspaceID))
+                ) {
+                    artifactCleanupWarnings.append(warning)
+                }
 
                 var recordedTombstone = tombstone
                 if !artifactCleanupWarnings.isEmpty {
@@ -1748,7 +1889,7 @@ package struct DomainPersistenceCoordinator {
                         warnings: artifactCleanupWarnings
                     )
                     do {
-                        try DomainPersistenceLock.atomicWrite(
+                        try atomicWrite(
                             encoder.encode(recordedTombstone),
                             to: deletionURL(document.workspaceID)
                         )
@@ -1798,6 +1939,29 @@ package struct DomainPersistenceCoordinator {
         )
     }
 
+    /// The compatibility index still feeds legacy/bootstrap reads. The caller holds the catalog
+    /// lock and has already committed deletion authority; index repair is best-effort cleanup.
+    /// Preserve opaque fields on surviving rows rather than round-tripping the legacy DTO.
+    private func pruneDeletedLegacyIndexEntries(deletedWorkspaceIDs: Set<UUID>) -> String? {
+        guard !deletedWorkspaceIDs.isEmpty, fileManager.fileExists(atPath: indexURL.path) else { return nil }
+        do {
+            try validateMetadata(indexURL)
+            let bytes = try Data(contentsOf: indexURL)
+            guard let rows = try JSONSerialization.jsonObject(with: bytes) as? [[String: Any]] else {
+                return "legacy workspace index: unrecognized document shape"
+            }
+            let retained = rows.filter { row in
+                guard let rawID = row["id"] as? String, let id = UUID(uuidString: rawID) else { return true }
+                return !deletedWorkspaceIDs.contains(id)
+            }
+            guard retained.count != rows.count else { return nil }
+            try atomicWrite(JSONSerialization.data(withJSONObject: retained, options: [.sortedKeys]), to: indexURL)
+            return nil
+        } catch {
+            return "legacy workspace index: \(error.localizedDescription)"
+        }
+    }
+
     private func finalizeDeletedWorkspaceArtifacts(_ document: DomainWorkspaceDocument) -> [String] {
         let fileURL = document.fileURL.standardizedFileURL
         guard fileURL.lastPathComponent == "workspace.json" else { return [] }
@@ -1823,7 +1987,7 @@ package struct DomainPersistenceCoordinator {
     private func removeDeletedArtifact(at url: URL, label: String) -> String? {
         guard fileManager.fileExists(atPath: url.path) else { return nil }
         do {
-            try fileManager.removeItem(at: url)
+            try removeMetadata(at: url)
             return nil
         } catch {
             return "\(label): \(error.localizedDescription)"
@@ -2033,7 +2197,7 @@ package struct DomainPersistenceCoordinator {
                     deletions: catalog.deletions ?? [],
                     updatedAt: now
                 )
-                try DomainPersistenceLock.atomicWrite(
+                try atomicWrite(
                     encoder.encode(repairedCatalog),
                     to: catalogURL
                 )
@@ -2079,7 +2243,7 @@ package struct DomainPersistenceCoordinator {
             var artifacts: [RollbackManifest.Artifact] = []
             if let indexBytes = try? Data(contentsOf: indexURL) {
                 let destination = rollbackDirectory.appendingPathComponent("workspacesIndex.json")
-                try DomainPersistenceLock.atomicWrite(indexBytes, to: destination)
+                try atomicWrite(indexBytes, to: destination)
                 artifacts.append(.init(relativePath: "workspacesIndex.json", digest: DomainContentDigest.sha256(indexBytes)))
             }
             for entry in (try? decoder.decode([LegacyWorkspaceIndexEntry].self, from: Data(contentsOf: indexURL))) ?? [] {
@@ -2092,7 +2256,7 @@ package struct DomainPersistenceCoordinator {
                     .appendingPathComponent("workspace.json")
                 guard let bytes = try? Data(contentsOf: url) else { continue }
                 let relative = "workspaces/\(entry.id.uuidString).json"
-                try DomainPersistenceLock.atomicWrite(bytes, to: rollbackDirectory.appendingPathComponent(relative))
+                try atomicWrite(bytes, to: rollbackDirectory.appendingPathComponent(relative))
                 artifacts.append(.init(relativePath: relative, digest: DomainContentDigest.sha256(bytes)))
             }
             if !fileManager.fileExists(atPath: catalogURL.path) {
@@ -2102,12 +2266,12 @@ package struct DomainPersistenceCoordinator {
                     entries: legacyCatalogEntries(),
                     updatedAt: now
                 )
-                try DomainPersistenceLock.atomicWrite(encoder.encode(catalog), to: catalogURL)
+                try atomicWrite(encoder.encode(catalog), to: catalogURL)
             }
             if !configuration.legacyRuntimeDefaults.isEmpty {
                 let defaultsURL = rollbackDirectory.appendingPathComponent("legacy-runtime-defaults.json")
                 let defaultsBytes = try encoder.encode(configuration.legacyRuntimeDefaults)
-                try DomainPersistenceLock.atomicWrite(defaultsBytes, to: defaultsURL)
+                try atomicWrite(defaultsBytes, to: defaultsURL)
                 artifacts.append(.init(
                     relativePath: "legacy-runtime-defaults.json",
                     digest: DomainContentDigest.sha256(defaultsBytes)
@@ -2122,7 +2286,7 @@ package struct DomainPersistenceCoordinator {
                 artifacts: artifacts,
                 legacyDefaultKeys: configuration.legacyRuntimeDefaults.keys.sorted()
             )
-            try DomainPersistenceLock.atomicWrite(
+            try atomicWrite(
                 encoder.encode(manifest),
                 to: rollbackDirectory.appendingPathComponent("manifest.json")
             )
@@ -2133,7 +2297,7 @@ package struct DomainPersistenceCoordinator {
                 rollbackDirectoryName: rollbackName,
                 migratedAt: now
             )
-            try DomainPersistenceLock.atomicWrite(encoder.encode(policy), to: policyURL)
+            try atomicWrite(encoder.encode(policy), to: policyURL)
         }
     }
 
@@ -2230,3 +2394,29 @@ package enum DomainPersistenceLock {
         }
     }
 }
+
+#if DEBUG
+    /// Injects a recovery-backup refusal at a persistence entry point, so tests can exercise the
+    /// authority's handling on recovery sub-paths that rarely discard bytes in practice.
+    package enum DomainPersistenceRecoveryFaultsForTesting {
+        package enum Site: String, Sendable {
+            case working
+            case conflictRebase
+            case externalReload
+        }
+
+        private static let armed = OSAllocatedUnfairLock<Set<Site>>(initialState: [])
+
+        package static func arm(_ sites: Set<Site>) {
+            armed.withLock { $0 = sites }
+        }
+
+        static func check(_ site: Site) throws {
+            guard armed.withLock({ $0.contains(site) }) else { return }
+            throw DomainPersistenceError.recoveryBackupRequired(
+                location: DomainDurableReplacement.Location.workingDocument.rawValue,
+                reason: "injected_\(site.rawValue)"
+            )
+        }
+    }
+#endif

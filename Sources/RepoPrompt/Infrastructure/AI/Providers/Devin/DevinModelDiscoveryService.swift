@@ -1,5 +1,8 @@
 import Foundation
+import RepoPromptACPProviders
+import RepoPromptAIContracts
 import RepoPromptProcess
+import RepoPromptSettingsCore
 
 actor DevinModelDiscoveryService {
     static let shared = DevinModelDiscoveryService()
@@ -9,13 +12,14 @@ actor DevinModelDiscoveryService {
         case discovered(modelCount: Int)
         case noModelsAdvertised
         case failed(message: String)
+        case cancelled
 
         /// Transient failures and "not installed" stay uncached so Settings can retry.
         fileprivate var isReusable: Bool {
             switch self {
             case .discovered, .noModelsAdvertised:
                 true
-            case .notInstalled, .failed:
+            case .notInstalled, .failed, .cancelled:
                 false
             }
         }
@@ -55,7 +59,7 @@ actor DevinModelDiscoveryService {
             inFlightID += 1
             requestID = inFlightID
             task = Task { [isInstalled, runSession] in
-                await AgentACPModelRegistry.shared.warmStandardStoreIfNeeded()
+                await AgentModelCatalogRuntime.shared.acpRegistry.warmStandardStoreIfNeeded()
                 if force {
                     await CLIEnvironmentCache.shared.invalidate()
                 }
@@ -74,7 +78,7 @@ actor DevinModelDiscoveryService {
                     try Task.checkCancellation()
                     return .discovered(modelCount: count)
                 } catch is CancellationError {
-                    return .failed(message: "cancelled")
+                    return .cancelled
                 } catch {
                     return .failed(message: error.localizedDescription)
                 }
@@ -102,6 +106,7 @@ actor DevinModelDiscoveryService {
     }
 
     private static func runThrowawaySession(_ config: DevinAgentConfig) async throws -> Int? {
+        try ProviderProcessLaunchPolicy.check()
         let provider = DevinACPAgentProvider(config: config, isolateForeignMCPImports: true)
         let request = ACPRunRequest(
             agentKind: .devin,
@@ -148,7 +153,7 @@ actor DevinModelDiscoveryService {
                 currentModelRaw: initial.currentModelRaw,
                 modelParameterSets: parameterSets
             )
-            _ = AgentACPModelRegistry.shared.updateDiscoveredModels(complete, for: .devin)
+            _ = AgentModelCatalogRuntime.shared.acpRegistry.updateDiscoveredModels(complete, for: .devin)
             let count = initial.options.count
             await controller.shutdown()
             return count

@@ -1,5 +1,10 @@
 import Foundation
+import RepoPromptAIContracts
+import RepoPromptDomainRuntime
+import RepoPromptFileSystem
 import RepoPromptInstrumentation
+import RepoPromptSettingsCore
+import RepoPromptShared
 #if canImport(Darwin)
     import Darwin
 #else
@@ -17,158 +22,15 @@ enum AgentSessionDataError: Error {
     case noActiveWorkspace
 }
 
-// MARK: - Agent Session Metadata
-
-/// Lightweight metadata for agent session listing
-struct AgentSessionMeta {
-    let id: UUID
-    let composeTabID: UUID?
-    let name: String
-    let lastModified: Date
-    let itemCount: Int
-    let agentKind: String?
-    let agentModel: String?
-    let lastRunState: String?
-    let acpModelParameterSelections: [ACPModelParameterSelection]
-    let parentSessionID: UUID?
-    let createdByOverseerSessionID: UUID?
-    let isMCPOriginated: Bool
-    let worktreeBindingSummaries: [AgentSessionWorktreeBindingSummary]
-    let activeWorktreeMergeSummaries: [AgentSessionWorktreeMergeSummary]
-}
-
-private actor AgentSessionDiskWriter {
-    private struct PendingWrite {
-        var pendingData: Data?
-        var isWriting: Bool
-        var waiters: [CheckedContinuation<Void, Error>]
-    }
-
-    private var pendingByURL: [URL: PendingWrite] = [:]
-    private var idleWaitersByURL: [URL: [CheckedContinuation<Void, Never>]] = [:]
-
-    #if DEBUG
-        private var beforeWriteHook: (@Sendable (URL) async -> Void)?
-    #endif
-
-    func enqueueAndWait(data: Data, url: URL) async throws {
-        let url = url.standardizedFileURL
-        try await withCheckedThrowingContinuation { continuation in
-            var pending = pendingByURL[url] ?? PendingWrite(
-                pendingData: nil,
-                isWriting: false,
-                waiters: []
-            )
-            pending.pendingData = data
-            pending.waiters.append(continuation)
-            let shouldStartWriter = !pending.isWriting
-            pending.isWriting = true
-            pendingByURL[url] = pending
-            if shouldStartWriter {
-                Task { await self.drainWrites(for: url) }
-            }
-        }
-    }
-
-    func waitUntilIdle(for url: URL) async {
-        let url = url.standardizedFileURL
-        guard pendingByURL[url] != nil else { return }
-        await withCheckedContinuation { continuation in
-            idleWaitersByURL[url, default: []].append(continuation)
-        }
-    }
-
-    /// Validates and conditionally commits one prepared rehome batch without suspending the actor.
-    /// A normal write already queued or in flight for any destination makes the batch fail closed.
-    func commitPreparedWorkspaceSessionSidecarBatch(
-        _ batch: WorkspaceSessionSidecarPreparedBatch
-    ) throws {
-        let sourceFolder = batch.sourceFolder.standardizedFileURL
-        if let pendingSourceURL = pendingByURL.keys.first(where: { url in
-            let url = url.standardizedFileURL
-            return url.deletingLastPathComponent() == sourceFolder
-                && url.lastPathComponent.hasPrefix(batch.filenamePrefix)
-                && url.pathExtension.lowercased() == "json"
-        }) {
-            throw WorkspaceSessionSidecarMigrationError.sourceWriteInProgress(pendingSourceURL)
-        }
-        for copy in batch.copies {
-            let destinationURL = copy.destinationURL.standardizedFileURL
-            guard pendingByURL[destinationURL] == nil else {
-                throw WorkspaceSessionSidecarMigrationError.destinationWriteInProgress(destinationURL)
-            }
-        }
-        try WorkspaceSessionSidecarMigration.commitPreparedBatch(batch)
-    }
-
-    /// Withdraws a committed batch on the same serialized boundary that published it, so a normal
-    /// save cannot interleave between the two.
-    func rollbackPreparedWorkspaceSessionSidecarBatch(
-        _ batch: WorkspaceSessionSidecarPreparedBatch
-    ) -> [URL] {
-        WorkspaceSessionSidecarMigration.rollbackPreparedBatch(batch)
-    }
-
-    #if DEBUG
-        func test_setBeforeWriteHook(_ hook: (@Sendable (URL) async -> Void)?) {
-            beforeWriteHook = hook
-        }
-    #endif
-
-    private func drainWrites(for url: URL) async {
-        var lastError: Error?
-        while true {
-            guard var pending = pendingByURL[url] else { return }
-            guard let data = pending.pendingData else {
-                pending.isWriting = false
-                let waiters = pending.waiters
-                pendingByURL.removeValue(forKey: url)
-                for waiter in waiters {
-                    if let lastError {
-                        waiter.resume(throwing: lastError)
-                    } else {
-                        waiter.resume(returning: ())
-                    }
-                }
-                let idleWaiters = idleWaitersByURL.removeValue(forKey: url) ?? []
-                for waiter in idleWaiters {
-                    waiter.resume()
-                }
-                return
-            }
-            pending.pendingData = nil
-            pendingByURL[url] = pending
-
-            #if DEBUG
-                if let beforeWriteHook {
-                    await beforeWriteHook(url)
-                }
-            #endif
-
-            let writeResult: Result<Void, Error> = await Task.detached(priority: .utility) {
-                do {
-                    try data.write(to: url, options: .atomic)
-                    return .success(())
-                } catch {
-                    return .failure(error)
-                }
-            }.value
-
-            switch writeResult {
-            case .success:
-                lastError = nil
-            case let .failure(error):
-                lastError = error
-            }
-        }
-    }
-}
-
 // MARK: - Agent Session Data Service
 
 /// An actor that reads/writes AgentSessions from each workspace's "AgentSessions" folder.
 actor AgentSessionDataService {
-    static let shared = AgentSessionDataService()
+    /// The session file is the durable authority. Existing index rows may lag by one
+    /// fixed window; new membership and removals remain immediately discoverable.
+    static let shared = AgentSessionDataService(metadataIndexUpdateDelay: {
+        try await Task.sleep(nanoseconds: 5_000_000_000)
+    })
 
     private nonisolated let restorePerfRecorderSlot = WorkspaceRestorePerfRecorderBox()
     private nonisolated let perfRecorderSlot = AgentModePerfRecorderBox()
@@ -190,8 +52,7 @@ actor AgentSessionDataService {
     }
 
     static func defaultWorkspaceRootURL() -> URL {
-        MCPFilesystemConstants.identity.applicationSupportRootURL()
-            .appendingPathComponent("Workspaces", isDirectory: true)
+        AppProfileLocations.current.workspaceRoot
     }
 
     private let encoder = JSONEncoder()
@@ -205,15 +66,51 @@ actor AgentSessionDataService {
         let delaySeconds: TimeInterval
     }
 
+    private let metadataIndexUpdateDelay: (@Sendable () async throws -> Void)?
+    private struct MetadataIndexUpdateTask {
+        let id: UUID
+        let task: Task<Void, Never>
+    }
+
+    private var metadataIndexUpdateTasksByFolder: [URL: MetadataIndexUpdateTask] = [:]
     private var metadataIndexCacheByFolder: [URL: AgentSessionMetadataIndex] = [:]
-    private var deletedSessionFileURLs: Set<URL> = []
+
+    /// A nil delay retains synchronous index publication for standalone service consumers.
+    /// App composition supplies the bounded coalescing window; tests can gate that same path.
+    init(metadataIndexUpdateDelay: (@Sendable () async throws -> Void)? = nil) {
+        self.metadataIndexUpdateDelay = metadataIndexUpdateDelay
+    }
+
+    private struct MetadataPublication {
+        var activeCount = 0
+        var latestSequence: UInt64 = 0
+    }
+
+    /// Retain ordering only while callbacks can overlap; settled session URLs leave no receipt state.
+    private var metadataPublicationsByURL: [URL: MetadataPublication] = [:]
+    /// Blocks new writes and attachment moves/copies during reversible admission as well as after
+    /// committed deletion. Internal: shared with the attachment-retention extension.
+    var deletedSessionFileURLs: Set<URL> = []
+    /// Admitted moves/copies share the save/deletion tombstone. Deletion drains their I/O before
+    /// removing images; workers wait only on handles captured before their own registration.
+    var attachmentFileTasksByFileURL: [URL: [UUID: Task<Void, Never>]] = [:]
+    /// Only an irreversible deletion may withdraw an already-admitted write and its metadata.
+    private var committedSessionDeletionFileURLs: Set<URL> = []
     /// Overlapping reversible deletions share the local save fence; one failure cannot clear another.
-    private var deletionAttemptCountByFileURL: [URL: Int] = [:]
+    var deletionAttemptsByFileURL: [URL: DeletionAttempts] = [:]
     #if DEBUG
+        private var metadataIndexWriteCountsByFolder: [URL: Int] = [:]
         private var deletionTombstoneWaitersByURL: [URL: [CheckedContinuation<Void, Never>]] = [:]
         private var workspaceRootOverrideForTesting: URL?
+        private var testMetadataPublicationWaitersByURL: [URL: [CheckedContinuation<Void, Never>]] = [:]
         private var testWorktreeMergeReconciliationHooks: AgentSessionWorktreeMergeReconciliationHooks?
         private var testBeforeLoadRepairWriteHook: (@Sendable (URL) async -> Void)?
+        private var testAfterSessionWriteHook: (@Sendable (URL) async -> Void)?
+        private var testBeforeDeletionAdmissionHook: (@Sendable (URL) async -> Void)?
+        var testBeforeAttachmentRetentionHook: (@Sendable (URL) async -> Void)?
+        var testBeforeHandoffAttachmentCopyHook: (@Sendable (UUID) async -> Void)?
+        /// Passive gate run inside `preparePersistedHydration` once the load result is known.
+        private var testAfterHydrationPrepareHook: (@Sendable (UUID) async throws -> Void)?
     #endif
     private var metadataIndexReconciliationTasksByFolder: [URL: MetadataIndexReconciliationTaskState] = [:]
     private var metadataIndexReconciledThisProcess: Set<URL> = []
@@ -236,6 +133,23 @@ actor AgentSessionDataService {
 
     // MARK: - Lightweight decode helpers
 
+    private struct LenientContextWindowCapacity: Decodable {
+        let value: AgentContextWindowCapacity?
+
+        init(from decoder: Decoder) throws {
+            value = try? AgentContextWindowCapacity(from: decoder)
+        }
+    }
+
+    /// Unknown or malformed modes decode as nil so one bad value cannot fail the header.
+    private struct LenientCodexInstructionMode: Decodable {
+        let value: CodexThreadInstructionMode?
+
+        init(from decoder: Decoder) throws {
+            value = (try? String(from: decoder)).flatMap(CodexThreadInstructionMode.init(rawValue:))
+        }
+    }
+
     private struct AgentSessionHeader: Decodable {
         let id: UUID
         let serializationVersion: Int?
@@ -251,6 +165,9 @@ actor AgentSessionDataService {
         let agentReasoningEffort: String?
         let acpModelParameterSelections: [ACPModelParameterSelection]?
         let lastRunState: String?
+        let originWorkflowID: String?
+        let originWorkflowDisplayName: String?
+        let lastRunStartedAt: Date?
         let providerSessionID: String?
         let providerCleanupHandle: ProviderConversationCleanupHandle?
         let autoEditEnabled: Bool
@@ -264,17 +181,25 @@ actor AgentSessionDataService {
         let periodicIdleWakeIntervalSeconds: Int?
         let codexConversationID: String?
         let codexRolloutPath: String?
+        let codexInstructionMode: LenientCodexInstructionMode?
         let codexModel: String?
         let codexReasoningEffort: String?
         let codexContextWindow: Int?
         let codexLastTotalTokens: Int?
         let codexTotalTotalTokens: Int?
         let codexMcpSessionKey: String?
+        /// Decoded leniently: one malformed capacity must not fail the header of an otherwise valid file.
+        let contextWindowCapacity: LenientContextWindowCapacity?
+        let claudeWakeCompactionSpentConversation: String?
         let parentSessionID: UUID?
         let createdByOverseerSessionID: UUID?
+        let organizationalParentID: UUID?
+        let delegationScopeID: UUID?
         let worktreeBindings: [AgentSessionWorktreeBinding]?
         let worktreeMergeOperations: [AgentSessionWorktreeMergeOperation]?
+        let pendingHandoffProviderSwitchDelivery: AgentProviderSwitchDelivery?
         let pendingHandoffPayload: String?
+        let pendingHandoffAwaitsLocalClaudeOverflowInput: Bool?
         let pendingHandoffCreatedAt: Date?
         let pendingHandoffSourceItemID: UUID?
         let pendingHandoffDefersProviderLockUntilSend: Bool?
@@ -370,23 +295,7 @@ actor AgentSessionDataService {
         }
 
         switch preparation {
-        case .alreadyCanonicalTranscript:
-            if stored.transcript == nil {
-                let canonicalWorkingItems = workingItems()
-                if !canonicalWorkingItems.isEmpty {
-                    let nextSequenceIndex = max((canonicalWorkingItems.map(\.sequenceIndex).max() ?? -1) + 1, 0)
-                    stored.transcript = AgentTranscriptIO.buildTranscript(
-                        from: canonicalWorkingItems,
-                        terminalState: lastRunState,
-                        nextSequenceIndex: nextSequenceIndex,
-                        policy: .canonical
-                    )
-                }
-            }
-            if let transcript = stored.transcript {
-                stored.transcript = AgentTranscriptIO.persistedTranscript(transcript)
-            }
-        case .canonicalize:
+        case .alreadyCanonicalTranscript, .canonicalize:
             if stored.transcript == nil {
                 let canonicalWorkingItems = workingItems()
                 if !canonicalWorkingItems.isEmpty {
@@ -530,19 +439,36 @@ actor AgentSessionDataService {
         )
     }
 
-    private func writeDataAtomically(_ data: Data, to fileURL: URL) async throws {
+    private func writeDataAtomically(_ data: Data, to fileURL: URL) async throws -> AgentSessionDiskWriter.Receipt? {
         try await diskWriter.enqueueAndWait(data: data, url: fileURL.standardizedFileURL)
+    }
+
+    private func finishMetadataPublication(for fileURL: URL) {
+        guard var publication = metadataPublicationsByURL[fileURL] else { return }
+        publication.activeCount -= 1
+        metadataPublicationsByURL[fileURL] = publication.activeCount == 0 ? nil : publication
+        #if DEBUG
+            if publication.activeCount == 0 {
+                testMetadataPublicationWaitersByURL.removeValue(forKey: fileURL)?.forEach { $0.resume() }
+            }
+        #endif
+    }
+
+    private func acceptMetadataReceipt(_ receipt: AgentSessionDiskWriter.Receipt, fileURL: URL) -> Bool {
+        guard var publication = metadataPublicationsByURL[fileURL],
+              receipt.sequence >= publication.latestSequence
+        else { return false }
+        publication.latestSequence = receipt.sequence
+        metadataPublicationsByURL[fileURL] = publication
+        return true
     }
 
     /// Keep the original bytes before a load repair drops an invalid optional record.
     /// Failure aborts the load rather than silently destroying the only recovery copy.
     private func preserveMalformedSelfCompactRecord(_ data: Data, from fileURL: URL) throws {
         let directory = fileURL.deletingLastPathComponent().appendingPathComponent(".self-compact-recovery", isDirectory: true)
-        try FileManager.default.createDirectory(
-            at: directory,
-            withIntermediateDirectories: true,
-            attributes: [.posixPermissions: 0o700]
-        )
+        try AppProfileLocations.current.validateMetadataFile(directory)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let backupURL = directory.appendingPathComponent("\(fileURL.lastPathComponent).\(UUID().uuidString).original")
         try data.write(to: backupURL, options: .atomic)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: backupURL.path)
@@ -575,36 +501,57 @@ actor AgentSessionDataService {
         encodedData: Data,
         fileURL: URL,
         folder: URL,
-        isLoadRepair: Bool
+        isLoadRepair: Bool,
+        durability: SaveDurability = .allowCoalescing
     ) async throws {
         let fileURL = fileURL.standardizedFileURL
         try ensureSessionWriteAllowed(session.id, fileURL: fileURL)
+        metadataPublicationsByURL[fileURL, default: MetadataPublication()].activeCount += 1
+        defer { finishMetadataPublication(for: fileURL) }
         #if DEBUG
             if isLoadRepair, let testBeforeLoadRepairWriteHook {
                 await testBeforeLoadRepairWriteHook(fileURL)
             }
         #endif
         try ensureSessionWriteAllowed(session.id, fileURL: fileURL)
-        try await writeDataAtomically(encodedData, to: fileURL)
+        let receipt = try await writeDataAtomically(encodedData, to: fileURL)
+        #if DEBUG
+            if let testAfterSessionWriteHook {
+                await testAfterSessionWriteHook(fileURL)
+            }
+        #endif
         try await discardSaveIfSessionWasDeleted(session.id, fileURL: fileURL, folder: folder)
-        await upsertMetadataRecord(metadataRecord(from: session, fileURL: fileURL), folder: folder)
+        if durability == .requireOwnCommit, receipt == nil { throw StrictSaveError.superseded }
+        if let receipt {
+            let record = AgentSessionMetadataRecord.record(
+                from: session, fileURL: fileURL,
+                observedFileSize: receipt.observedFileSize,
+                observedFileModificationDate: receipt.observedFileModificationDate
+            )
+            await upsertMetadataRecord(record, folder: folder, fileURL: fileURL, receipt: receipt)
+        }
         try await discardSaveIfSessionWasDeleted(session.id, fileURL: fileURL, folder: folder)
     }
 
     private func persistLoadedMetadataIfIndexPresent(
         _ session: AgentSession,
-        fileURL: URL
+        fileURL: URL,
+        observedData: Data
     ) async throws {
         let fileURL = fileURL.standardizedFileURL
         let folder = fileURL.deletingLastPathComponent()
         try ensureSessionWriteAllowed(session.id, fileURL: fileURL)
+        metadataPublicationsByURL[fileURL, default: MetadataPublication()].activeCount += 1
+        defer { finishMetadataPublication(for: fileURL) }
         #if DEBUG
             if let testBeforeLoadRepairWriteHook {
                 await testBeforeLoadRepairWriteHook(fileURL)
             }
         #endif
         try ensureSessionWriteAllowed(session.id, fileURL: fileURL)
-        await upsertMetadataRecordIfIndexPresent(session, fileURL: fileURL)
+        if let receipt = await diskWriter.metadataReceiptIfUnchanged(data: observedData, url: fileURL) {
+            await upsertMetadataRecordIfIndexPresent(session, fileURL: fileURL, receipt: receipt)
+        }
         try await discardSaveIfSessionWasDeleted(session.id, fileURL: fileURL, folder: folder)
     }
 
@@ -616,10 +563,6 @@ actor AgentSessionDataService {
 
     private func metadataIndexFileURL(forAgentSessionsFolder folder: URL) -> URL {
         folder.appendingPathComponent("AgentSessionIndex.json")
-    }
-
-    private func agentSessionFilename(for id: UUID) -> String {
-        "AgentSession-\(id.uuidString).json"
     }
 
     private func agentSessionFileURL(id: UUID, in folder: URL) -> URL {
@@ -692,6 +635,11 @@ actor AgentSessionDataService {
         )
     }
 
+    private func invalidateMetadataIndexCache(forFolderKey key: URL) {
+        metadataIndexUpdateTasksByFolder.removeValue(forKey: key)?.task.cancel()
+        metadataIndexCacheByFolder.removeValue(forKey: key)
+    }
+
     private func readMetadataIndexIfAvailable(folder: URL, preferCache: Bool = true) async -> AgentSessionMetadataIndex? {
         #if DEBUG
             let readStartMS = restorePerfRecorder.timestampMSIfEnabled()
@@ -699,7 +647,7 @@ actor AgentSessionDataService {
         let key = canonicalMetadataFolderKey(folder)
         if preferCache, let cached = metadataIndexCacheByFolder[key] {
             guard cached.schemaVersion == AgentSessionMetadataIndex.currentSchemaVersion else {
-                metadataIndexCacheByFolder.removeValue(forKey: key)
+                invalidateMetadataIndexCache(forFolderKey: key)
                 return nil
             }
             #if DEBUG
@@ -711,9 +659,17 @@ actor AgentSessionDataService {
             #endif
             return cached
         }
+        #if DEBUG
+            return readMetadataIndexFromDisk(folder: folder, key: key, readStartMS: readStartMS)
+        #else
+            return readMetadataIndexFromDisk(folder: folder, key: key)
+        #endif
+    }
+
+    private func readMetadataIndexFromDisk(folder: URL, key: URL, readStartMS: Double? = nil) -> AgentSessionMetadataIndex? {
         let fileURL = metadataIndexFileURL(forAgentSessionsFolder: folder)
         guard FileManager.default.fileExists(atPath: fileURL.path) else {
-            metadataIndexCacheByFolder.removeValue(forKey: key)
+            invalidateMetadataIndexCache(forFolderKey: key)
             #if DEBUG
                 if let readStartMS {
                     restorePerfRecorder.log(
@@ -727,7 +683,7 @@ actor AgentSessionDataService {
             let data = try Data(contentsOf: fileURL, options: .mappedIfSafe)
             let index = try decoder.decode(AgentSessionMetadataIndex.self, from: data)
             guard index.schemaVersion == AgentSessionMetadataIndex.currentSchemaVersion else {
-                metadataIndexCacheByFolder.removeValue(forKey: key)
+                invalidateMetadataIndexCache(forFolderKey: key)
                 #if DEBUG
                     if let readStartMS {
                         restorePerfRecorder.log(
@@ -747,7 +703,7 @@ actor AgentSessionDataService {
             #endif
             return index
         } catch {
-            metadataIndexCacheByFolder.removeValue(forKey: key)
+            invalidateMetadataIndexCache(forFolderKey: key)
             #if DEBUG
                 if let readStartMS {
                     restorePerfRecorder.log(
@@ -759,22 +715,53 @@ actor AgentSessionDataService {
         }
     }
 
+    /// Do not reset the deadline when another session saves: a busy folder must still flush.
+    /// Capture only the folder and request identity, never a stale index or deleted record.
+    private func scheduleMetadataIndexUpdate(folder: URL) {
+        let key = canonicalMetadataFolderKey(folder)
+        guard metadataIndexUpdateTasksByFolder[key] == nil,
+              let delay = metadataIndexUpdateDelay else { return }
+        let id = UUID()
+        let task = Task(priority: .utility) { [weak self] in
+            do { try await delay() } catch { return }
+            guard !Task.isCancelled else { return }
+            await self?.flushMetadataIndexUpdate(folder: key, requestID: id)
+        }
+        metadataIndexUpdateTasksByFolder[key] = MetadataIndexUpdateTask(id: id, task: task)
+    }
+
+    private func flushMetadataIndexUpdate(folder: URL, requestID: UUID) async {
+        guard metadataIndexUpdateTasksByFolder[folder]?.id == requestID else { return }
+        metadataIndexUpdateTasksByFolder.removeValue(forKey: folder)
+        guard let index = metadataIndexCacheByFolder[folder] else { return }
+        // A failed derived-index write never invalidates the durable session file. A later
+        // update or first-process reconciliation retries it, without an unbounded retry loop.
+        try? await writeMetadataIndex(index, folder: folder)
+    }
+
     private func writeMetadataIndex(_ index: AgentSessionMetadataIndex, folder: URL) async throws {
         #if DEBUG
             let writeStartMS = perfRecorder.timestampMSIfEnabled()
         #endif
         let key = canonicalMetadataFolderKey(folder)
+        // Membership changes, deletion and reconciliation supersede a pending update.
+        metadataIndexUpdateTasksByFolder.removeValue(forKey: key)?.task.cancel()
         var normalized = index
         normalized.schemaVersion = AgentSessionMetadataIndex.currentSchemaVersion
         normalized.entries = normalized.entries.sortedForAgentSessionMetadataIndex()
         let data = try encoder.encode(normalized)
+        let fileURL = metadataIndexFileURL(forAgentSessionsFolder: folder)
+        try AppProfileLocations.current.validateMetadataFile(fileURL)
         metadataIndexCacheByFolder[key] = normalized
-        try data.write(to: metadataIndexFileURL(forAgentSessionsFolder: folder), options: .atomic)
+        try data.write(to: fileURL, options: .atomic)
         #if DEBUG
+            metadataIndexWriteCountsByFolder[key, default: 0] += 1
+            perfRecorder.increment("cleanup.metadata.writeIndex.bytes", by: data.count)
             perfRecorder.durationEvent(
                 "cleanup.metadata.writeIndex",
                 startMS: writeStartMS,
                 fields: [
+                    "bytes": String(data.count),
                     "entries": String(normalized.entries.count),
                     "quarantined": String(normalized.quarantinedFiles.count)
                 ]
@@ -782,7 +769,10 @@ actor AgentSessionDataService {
         #endif
     }
 
-    private func upsertMetadataRecord(_ record: AgentSessionMetadataRecord, folder: URL) async {
+    private func upsertMetadataRecord(
+        _ record: AgentSessionMetadataRecord, folder: URL, fileURL: URL,
+        receipt: AgentSessionDiskWriter.Receipt
+    ) async {
         do {
             let key = canonicalMetadataFolderKey(folder)
             var index: AgentSessionMetadataIndex = if let cached = metadataIndexCacheByFolder[key] {
@@ -792,25 +782,38 @@ actor AgentSessionDataService {
             } else {
                 AgentSessionMetadataIndex()
             }
+            guard acceptMetadataReceipt(receipt, fileURL: fileURL) else { return }
+            let existing = index.entries.first { $0.id == record.id && $0.filename == record.filename }
+            if existing?.matchesIndexedSessionMetadata(record) == true { return }
             index.entries.removeAll { existing in
                 existing.id == record.id || existing.filename == record.filename
             }
             index.entries.append(record)
             index.generatedAt = Date()
             metadataIndexCacheByFolder[key] = index
-            try await writeMetadataIndex(index, folder: folder)
+            if existing != nil, metadataIndexUpdateDelay != nil {
+                scheduleMetadataIndexUpdate(folder: folder)
+            } else {
+                try await writeMetadataIndex(index, folder: folder)
+            }
         } catch {
             // Session files remain authoritative; a later backfill/reconcile can repair the index.
         }
     }
 
-    private func upsertMetadataRecordIfIndexPresent(_ session: AgentSession, fileURL: URL) async {
+    private func upsertMetadataRecordIfIndexPresent(
+        _ session: AgentSession, fileURL: URL, receipt: AgentSessionDiskWriter.Receipt
+    ) async {
         let folder = fileURL.deletingLastPathComponent()
         guard var index = await readMetadataIndexIfAvailable(folder: folder) else { return }
-        let record = metadataRecord(from: session, fileURL: fileURL)
-        if let existing = index.entries.first(where: { $0.id == record.id }),
-           existing.matchesIndexedSessionMetadata(record)
-        {
+        guard acceptMetadataReceipt(receipt, fileURL: fileURL) else { return }
+        let record = AgentSessionMetadataRecord.record(
+            from: session, fileURL: fileURL,
+            observedFileSize: receipt.observedFileSize,
+            observedFileModificationDate: receipt.observedFileModificationDate
+        )
+        let existing = index.entries.first { $0.id == record.id && $0.filename == record.filename }
+        if existing?.matchesIndexedSessionMetadata(record) == true {
             return
         }
         index.entries.removeAll { existing in
@@ -818,7 +821,12 @@ actor AgentSessionDataService {
         }
         index.entries.append(record)
         index.generatedAt = Date()
-        try? await writeMetadataIndex(index, folder: folder)
+        metadataIndexCacheByFolder[canonicalMetadataFolderKey(folder)] = index
+        if existing != nil, metadataIndexUpdateDelay != nil {
+            scheduleMetadataIndexUpdate(folder: folder)
+        } else {
+            try? await writeMetadataIndex(index, folder: folder)
+        }
     }
 
     private func removeMetadataRecords(
@@ -1100,7 +1108,7 @@ actor AgentSessionDataService {
         for workspace: WorkspaceModel,
         mode: AgentSessionMetadataIndexLoadMode
     ) async throws -> AgentSessionMetadataIndex? {
-        let folder = try ensureAgentSessionsFolder(for: workspace)
+        guard let folder = try existingAgentSessionsFolder(for: workspace) else { return nil }
         switch mode {
         case .fast:
             return await readMetadataIndexIfAvailable(folder: folder)
@@ -1116,11 +1124,11 @@ actor AgentSessionDataService {
     }
 
     func fastMetadataRecordsIfAvailable(for workspace: WorkspaceModel) async throws -> FastMetadataRecordsResult? {
-        let folder = try ensureAgentSessionsFolder(for: workspace)
+        guard let folder = try existingAgentSessionsFolder(for: workspace) else { return nil }
         let key = canonicalMetadataFolderKey(folder)
         if let cached = metadataIndexCacheByFolder[key] {
             guard cached.schemaVersion == AgentSessionMetadataIndex.currentSchemaVersion else {
-                metadataIndexCacheByFolder.removeValue(forKey: key)
+                invalidateMetadataIndexCache(forFolderKey: key)
                 return nil
             }
             return FastMetadataRecordsResult(
@@ -1129,32 +1137,16 @@ actor AgentSessionDataService {
             )
         }
 
-        let fileURL = metadataIndexFileURL(forAgentSessionsFolder: folder)
-        guard FileManager.default.fileExists(atPath: fileURL.path) else {
-            metadataIndexCacheByFolder.removeValue(forKey: key)
-            return nil
-        }
-
-        do {
-            let data = try Data(contentsOf: fileURL, options: .mappedIfSafe)
-            let index = try decoder.decode(AgentSessionMetadataIndex.self, from: data)
-            guard index.schemaVersion == AgentSessionMetadataIndex.currentSchemaVersion else {
-                metadataIndexCacheByFolder.removeValue(forKey: key)
-                return nil
-            }
-            metadataIndexCacheByFolder[key] = index
-            return FastMetadataRecordsResult(
-                records: index.entries.sortedForAgentSessionMetadataIndex(),
-                source: .diskIndex
-            )
-        } catch {
-            metadataIndexCacheByFolder.removeValue(forKey: key)
-            return nil
-        }
+        guard let index = readMetadataIndexFromDisk(folder: folder, key: key) else { return nil }
+        return FastMetadataRecordsResult(
+            records: index.entries.sortedForAgentSessionMetadataIndex(), source: .diskIndex
+        )
     }
 
     func metadataRecordForSessionID(_ id: UUID, for workspace: WorkspaceModel) async throws -> AgentSessionMetadataRecord? {
-        let folder = try ensureAgentSessionsFolder(for: workspace)
+        // Exact metadata lookup is a read, including for a workspace with no sessions directory.
+        // Oversight uses it before consent; it must not create folders or normalize saved state.
+        let folder = resolvedWorkspaceFolderURL(for: workspace).appendingPathComponent("AgentSessions")
         let fileURL = agentSessionFileURL(id: id, in: folder)
         guard FileManager.default.fileExists(atPath: fileURL.path) else {
             return nil
@@ -1169,20 +1161,29 @@ actor AgentSessionDataService {
 
     private func metadataRecords(
         for workspace: WorkspaceModel,
-        limit: Int? = nil
+        limit: Int? = nil,
+        verifyInventory: Bool = false
     ) async throws -> [AgentSessionMetadataRecord] {
-        let index = try await metadataIndex(for: workspace, mode: .backfillIfMissing)
+        var index = try await metadataIndex(for: workspace, mode: .backfillIfMissing)
+        if verifyInventory, let current = index, let folder = try existingAgentSessionsFolder(for: workspace),
+           try metadataIndexNeedsFilenameReconciliation(current, folder: folder)
+        {
+            index = try await reconcileMetadataIndex(folder: folder)
+        }
         let records = index?.entries.sortedForAgentSessionMetadataIndex() ?? []
         guard let limit else { return records }
         return Array(records.prefix(max(limit, 0)))
     }
 
-    func indexedAgentSessionMetadataRecords(for workspace: WorkspaceModel) async throws -> [AgentSessionMetadataRecord] {
-        try await metadataRecords(for: workspace)
+    func indexedAgentSessionMetadataRecords(
+        for workspace: WorkspaceModel,
+        verifyInventory: Bool = false
+    ) async throws -> [AgentSessionMetadataRecord] {
+        try await metadataRecords(for: workspace, verifyInventory: verifyInventory)
     }
 
     func sidebarStreamMetadataRecords(for workspace: WorkspaceModel) async throws -> [AgentSessionMetadataRecord] {
-        let folder = try ensureAgentSessionsFolder(for: workspace)
+        guard let folder = try existingAgentSessionsFolder(for: workspace) else { return [] }
         if let index = await readMetadataIndexIfAvailable(folder: folder) {
             scheduleMetadataIndexReconciliationIfNeeded(
                 folder: folder,
@@ -1307,13 +1308,26 @@ actor AgentSessionDataService {
 
     // MARK: - Public API
 
+    enum SaveDurability {
+        case allowCoalescing
+        case requireOwnCommit
+    }
+
+    enum StrictSaveError: Error {
+        case superseded
+    }
+
+    /// Strict success proves this submission received a writer receipt, not that its data
+    /// remains current. The caller must still revalidate admission before use.
     /// Save an AgentSession for a given workspace, returning the file URL on success.
     func saveAgentSession(
         _ session: AgentSession,
         for workspace: WorkspaceModel,
         preparation: SavePreparation = .canonicalize,
-        trustedCanonicalItemCount: Int? = nil
+        trustedCanonicalItemCount: Int? = nil,
+        durability: SaveDurability = .allowCoalescing
     ) async throws -> URL {
+        if durability == .requireOwnCommit { try Task.checkCancellation() }
         let agentSessionsFolder = try ensureAgentSessionsFolder(for: workspace)
 
         let filename = "AgentSession-\(session.id.uuidString).json"
@@ -1336,8 +1350,10 @@ actor AgentSessionDataService {
             encodedData: data,
             fileURL: fileURL,
             folder: agentSessionsFolder,
-            isLoadRepair: false
+            isLoadRepair: false,
+            durability: durability
         )
+        if durability == .requireOwnCommit { try Task.checkCancellation() }
         return fileURL
     }
 
@@ -1354,15 +1370,43 @@ actor AgentSessionDataService {
         _ = try await saveAgentSession(session, for: workspace)
     }
 
-    /// Load an AgentSession from disk.
-    func loadAgentSession(from fileURL: URL) async throws -> AgentSession {
+    /// Filename refusal stays outside the load-failure wrapper; physical reads retain it.
+    private func validatedSessionData(from fileURL: URL) throws -> Data {
         let filename = fileURL.lastPathComponent
         guard filename.starts(with: "AgentSession-"), filename.hasSuffix(".json") else {
             throw AgentSessionDataError.invalidFilename(filename)
         }
-
         do {
-            let data = try Data(contentsOf: fileURL, options: .mappedIfSafe)
+            return try Data(contentsOf: fileURL, options: .mappedIfSafe)
+        } catch {
+            throw AgentSessionDataError.loadFailed(error)
+        }
+    }
+
+    /// Read-only history presentation. Unlike runtime restoration this must not repair the
+    /// payload/index, reconcile worktrees, allocate a writer, or create missing storage.
+    func readSavedConversation(id: UUID, workspaceID: UUID, directory: URL) throws -> AgentSession? {
+        try Task.checkCancellation()
+        let folder = directory.appendingPathComponent("AgentSessions")
+        let fileURL = folder.appendingPathComponent(agentSessionFilename(for: id)).standardizedFileURL
+        try AppProfileLocations.current.validateMetadataFile(fileURL)
+        guard !deletedSessionFileURLs.contains(fileURL) else { return nil }
+        guard FileManager.default.fileExists(atPath: fileURL.path) else { return nil }
+        guard canonicalAgentSessionFile(fileURL, in: folder)?.sessionID == id else {
+            throw AgentSessionDataError.invalidFilename(fileURL.lastPathComponent)
+        }
+        let session = try decoder.decode(AgentSession.self, from: validatedSessionData(from: fileURL))
+        guard session.id == id, session.workspaceID == nil || session.workspaceID == workspaceID else {
+            throw AgentSessionDataError.invalidFilename(fileURL.lastPathComponent)
+        }
+        try Task.checkCancellation()
+        return session
+    }
+
+    /// Load an AgentSession from disk.
+    func loadAgentSession(from fileURL: URL) async throws -> AgentSession {
+        let data = try validatedSessionData(from: fileURL)
+        do {
             let session = try decoder.decode(AgentSession.self, from: data)
             if session.selfCompactPersistenceWarning {
                 try preserveMalformedSelfCompactRecord(data, from: fileURL)
@@ -1393,7 +1437,7 @@ actor AgentSessionDataService {
                     isLoadRepair: true
                 )
             } else {
-                try await persistLoadedMetadataIfIndexPresent(runtimeSession, fileURL: fileURL)
+                try await persistLoadedMetadataIfIndexPresent(runtimeSession, fileURL: fileURL, observedData: data)
             }
             return runtimeSession
         } catch {
@@ -1407,13 +1451,8 @@ actor AgentSessionDataService {
         recoverMissingMetadata: Bool = false,
         persistRecoveredMetadata: Bool = false
     ) async throws -> AgentSession {
-        let filename = fileURL.lastPathComponent
-        guard filename.starts(with: "AgentSession-"), filename.hasSuffix(".json") else {
-            throw AgentSessionDataError.invalidFilename(filename)
-        }
-
+        let data = try validatedSessionData(from: fileURL)
         do {
-            let data = try Data(contentsOf: fileURL, options: .mappedIfSafe)
             let header = try decoder.decode(AgentSessionHeader.self, from: data)
             var recoveredLastUserMessageAt = header.lastUserMessageAt
             var recoveredProjectionCounts = header.transcriptProjectionCounts
@@ -1480,6 +1519,9 @@ actor AgentSessionDataService {
                 agentReasoningEffort: header.agentReasoningEffort,
                 acpModelParameterSelections: header.acpModelParameterSelections ?? [],
                 lastRunState: AgentSessionRestoreSupport.coldRestoredLastRunStateRaw(header.lastRunState),
+                originWorkflowID: header.originWorkflowID,
+                originWorkflowDisplayName: header.originWorkflowDisplayName,
+                lastRunStartedAt: header.lastRunStartedAt,
                 providerSessionID: header.providerSessionID,
                 providerCleanupHandle: header.providerCleanupHandle,
                 autoEditEnabled: header.autoEditEnabled,
@@ -1491,15 +1533,22 @@ actor AgentSessionDataService {
                 periodicIdleWakeIntervalSeconds: header.periodicIdleWakeIntervalSeconds ?? AgentSessionLinkPeriodicWakeInterval.defaultSeconds,
                 codexConversationID: header.codexConversationID,
                 codexRolloutPath: header.codexRolloutPath,
+                codexInstructionMode: header.codexInstructionMode?.value,
                 codexModel: header.codexModel,
                 codexReasoningEffort: header.codexReasoningEffort,
                 codexContextWindow: header.codexContextWindow,
                 codexLastTotalTokens: header.codexLastTotalTokens,
                 codexTotalTotalTokens: header.codexTotalTotalTokens,
                 codexMcpSessionKey: header.codexMcpSessionKey,
+                contextWindowCapacity: header.contextWindowCapacity?.value,
+                claudeWakeCompactionSpentConversation: header.claudeWakeCompactionSpentConversation,
                 parentSessionID: header.parentSessionID,
                 createdByOverseerSessionID: header.createdByOverseerSessionID,
+                organizationalParentID: header.organizationalParentID,
+                delegationScopeID: header.delegationScopeID,
+                pendingHandoffProviderSwitchDelivery: header.pendingHandoffProviderSwitchDelivery,
                 pendingHandoffPayload: header.pendingHandoffPayload,
+                pendingHandoffAwaitsLocalClaudeOverflowInput: header.pendingHandoffAwaitsLocalClaudeOverflowInput,
                 pendingHandoffCreatedAt: header.pendingHandoffCreatedAt,
                 pendingHandoffSourceItemID: header.pendingHandoffSourceItemID,
                 pendingHandoffDefersProviderLockUntilSend: header.pendingHandoffDefersProviderLockUntilSend ?? false,
@@ -1514,7 +1563,7 @@ actor AgentSessionDataService {
 
     /// Returns a list of AgentSession files in the workspace's AgentSessions folder, sorted by mod date desc.
     func listAgentSessions(for workspace: WorkspaceModel) async throws -> [URL] {
-        let agentSessionsFolder = try ensureAgentSessionsFolder(for: workspace)
+        guard let agentSessionsFolder = try existingAgentSessionsFolder(for: workspace) else { return [] }
 
         let contents = try FileManager.default.contentsOfDirectory(
             at: agentSessionsFolder,
@@ -1533,47 +1582,6 @@ actor AgentSessionDataService {
         return datedFiles.sorted { lhs, rhs in
             lhs.modificationDate > rhs.modificationDate
         }.map(\.url)
-    }
-
-    /// Get metadata for recent agent sessions without loading full content.
-    func recentSessions(for workspace: WorkspaceModel, limit: Int = 10) async throws -> [AgentSessionMeta] {
-        do {
-            return try await metadataRecords(for: workspace, limit: limit).map {
-                $0.agentSessionMeta()
-            }
-        } catch {
-            let files = try await listAgentSessions(for: workspace)
-            var metadataList: [AgentSessionMeta] = []
-
-            for fileURL in files.prefix(max(limit, 0)) {
-                do {
-                    let session = try await loadAgentSessionStub(from: fileURL, recoverMissingMetadata: false)
-                    let lastModified = (try? fileURL.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? session.savedAt
-
-                    let meta = AgentSessionMeta(
-                        id: session.id,
-                        composeTabID: session.composeTabID,
-                        name: session.name,
-                        lastModified: lastModified,
-                        itemCount: session.effectiveItemCount,
-                        agentKind: session.agentKind,
-                        agentModel: session.agentModel,
-                        lastRunState: session.lastRunState,
-                        acpModelParameterSelections: session.acpModelParameterSelections,
-                        parentSessionID: session.parentSessionID,
-                        createdByOverseerSessionID: session.createdByOverseerSessionID,
-                        isMCPOriginated: session.isMCPOriginated,
-                        worktreeBindingSummaries: session.worktreeBindings.worktreeBindingSummaries,
-                        activeWorktreeMergeSummaries: session.worktreeMergeOperations.activeWorktreeMergeSummaries
-                    )
-                    metadataList.append(meta)
-                } catch {
-                    continue
-                }
-            }
-
-            return metadataList
-        }
     }
 
     /// Get lightweight metadata for agent sessions without loading full transcript content.
@@ -1653,23 +1661,9 @@ actor AgentSessionDataService {
         return try await loadAgentSession(id: sessionID, for: workspace)
     }
 
-    /// Find an agent session by its ID for a workspace.
-    func findAgentSession(id: UUID, for workspace: WorkspaceModel) async throws -> AgentSession? {
-        let files = try await listAgentSessions(for: workspace)
-
-        for fileURL in files {
-            let filename = fileURL.lastPathComponent
-            if filename == "AgentSession-\(id.uuidString).json" {
-                return try await loadAgentSession(from: fileURL)
-            }
-        }
-
-        return nil
-    }
-
     /// Load an agent session by ID without scanning the session directory.
     func loadAgentSession(id: UUID, for workspace: WorkspaceModel) async throws -> AgentSession? {
-        let agentSessionsFolder = try ensureAgentSessionsFolder(for: workspace)
+        guard let agentSessionsFolder = try existingAgentSessionsFolder(for: workspace) else { return nil }
         let filename = "AgentSession-\(id.uuidString).json"
         let fileURL = agentSessionsFolder.appendingPathComponent(filename)
 
@@ -1678,37 +1672,6 @@ actor AgentSessionDataService {
         }
 
         return try await loadAgentSession(from: fileURL)
-    }
-
-    /// Find an agent session by compose tab ID.
-    func findAgentSessionForTab(_ tabID: UUID, for workspace: WorkspaceModel) async throws -> AgentSession? {
-        if let records = try? await metadataRecords(for: workspace),
-           let best = records
-           .filter({ $0.composeTabID == tabID })
-           .sortedForAgentSessionMetadataIndex()
-           .first
-        {
-            if let session = try await loadAgentSession(id: best.id, for: workspace) {
-                return session
-            }
-            let folder = try ensureAgentSessionsFolder(for: workspace)
-            await removeMetadataRecords(matching: { $0.id == best.id }, folder: folder)
-        }
-
-        let files = try await listAgentSessions(for: workspace)
-
-        for fileURL in files {
-            do {
-                let stub = try await loadAgentSessionStub(from: fileURL, recoverMissingMetadata: false)
-                if stub.composeTabID == tabID {
-                    return try await loadAgentSession(from: fileURL)
-                }
-            } catch {
-                continue
-            }
-        }
-
-        return nil
     }
 
     /// Delete a particular agent session file.
@@ -1734,7 +1697,9 @@ actor AgentSessionDataService {
 
     /// Delete an agent session by ID.
     func deleteAgentSession(id: UUID, for workspace: WorkspaceModel) async throws {
-        let agentSessionsFolder = try ensureAgentSessionsFolder(for: workspace)
+        // An absent file still needs the durable deletion fence against a concurrent first save.
+        // Resolve its identity without creating a folder merely to admit that tombstone.
+        let agentSessionsFolder = resolvedWorkspaceFolderURL(for: workspace).appendingPathComponent("AgentSessions")
         let filename = agentSessionFilename(for: id)
         let fileURL = agentSessionsFolder.appendingPathComponent(filename).standardizedFileURL
 
@@ -1756,7 +1721,8 @@ actor AgentSessionDataService {
         guard !tabIDs.isEmpty else { return [:] }
         let agentSessionsFolder: URL
         do {
-            agentSessionsFolder = try ensureAgentSessionsFolder(for: workspace)
+            guard let existingFolder = try existingAgentSessionsFolder(for: workspace) else { return [:] }
+            agentSessionsFolder = existingFolder
         } catch {
             return Dictionary(uniqueKeysWithValues: tabIDs.map { ($0, error) })
         }
@@ -1814,7 +1780,8 @@ actor AgentSessionDataService {
             do {
                 try await deleteSessionFileDurably(
                     sessionID: candidate.sessionID,
-                    fileURL: candidate.fileURL
+                    fileURL: candidate.fileURL,
+                    origin: .current
                 )
             } catch {
                 failures[candidate.tabID] = error
@@ -1830,22 +1797,21 @@ actor AgentSessionDataService {
         return failures
     }
 
-    /// Irreversible removal of one session file, bracketed by the durable-deletion reporter.
-    ///
-    /// Phase order is the contract:
-    ///
-    /// 1. **Begin** marks the session in-progress *before* waiting for pending writes or touching the
-    ///    file, so oversight already refuses it while the removal is in flight.
-    /// 2. **Failure** clears only this attempt and preserves durable intent — nothing was deleted.
-    /// 3. **Commit** happens on successful removal *or* an already-absent file, and before any later
-    ///    await, so no metadata cleanup, next batch file, or view-model teardown can run while the
-    ///    session still looks alive to oversight.
-    private func deleteSessionFileDurably(sessionID: UUID, fileURL: URL) async throws {
-        // The local tombstone is inserted synchronously on actor entry, exactly as before, so the
-        // reporter's actor hop cannot open a window in which a concurrent save is still accepted.
+    /// Admission precedes writer draining and irreversible removal. Failure clears only its own
+    /// attempt; successful removal or an already-absent file commits the permanent fence before
+    /// metadata cleanup or view-model teardown (see AgentSessionDeletionRegistry).
+    private func deleteSessionFileDurably(sessionID: UUID, fileURL: URL, origin: AgentSessionDeletionOrigin = .current) async throws {
+        #if DEBUG
+            if let testBeforeDeletionAdmissionHook {
+                await testBeforeDeletionAdmissionHook(fileURL)
+            }
+        #endif
+        // Admission must precede the local save fence. Already-admitted writes are drained, but
+        // must remain durable while the destructive fence can still refuse this deletion.
+        try AppProfileLocations.current.validateMetadataFile(fileURL)
+        let attempt = try await AgentSessionDurableDeletionReporter.beginDurableDeletion(sessionID: sessionID, origin: origin)
         deletedSessionFileURLs.insert(fileURL)
-        deletionAttemptCountByFileURL[fileURL, default: 0] += 1
-        let attempt = await AgentSessionDurableDeletionReporter.beginDurableDeletion(sessionID: sessionID)
+        deletionAttemptsByFileURL[fileURL, default: DeletionAttempts()].activeCount += 1
         #if DEBUG
             let tombstoneWaiters = deletionTombstoneWaitersByURL.removeValue(forKey: fileURL) ?? []
             for waiter in tombstoneWaiters {
@@ -1853,23 +1819,39 @@ actor AgentSessionDataService {
             }
         #endif
         await diskWriter.waitUntilIdle(for: fileURL)
+        // Tombstone admission is closed, so this covers all source/destination image operations.
+        let attachmentOperations = Array(attachmentFileTasksByFileURL[fileURL]?.values ?? [:].values)
+        for operation in attachmentOperations {
+            await operation.value
+        }
+        var fileRemoved = false
         do {
+            let oracleDrain = await MainActor.run {
+                OracleBackgroundInvocationRegistry.shared.closeAll(sessionID: sessionID)
+            }
+            await oracleDrain.value
+            try Task.checkCancellation()
+            if let fence = Self.destructiveCommitFence.get(), await !fence() {
+                throw AgentSessionDestructiveCommitRefused()
+            }
             if FileManager.default.fileExists(atPath: fileURL.path) {
+                try AppProfileLocations.current.validateMetadataFile(fileURL)
                 try FileManager.default.removeItem(at: fileURL)
+                fileRemoved = true
             }
         } catch {
-            let remainingAttempts = max(0, (deletionAttemptCountByFileURL[fileURL] ?? 1) - 1)
-            if remainingAttempts == 0 {
-                deletionAttemptCountByFileURL.removeValue(forKey: fileURL)
-                deletedSessionFileURLs.remove(fileURL)
-            } else {
-                deletionAttemptCountByFileURL[fileURL] = remainingAttempts
-            }
+            finishDeletionAttempt(for: fileURL, committed: false)
             await AgentSessionDurableDeletionReporter.didFailDurableDeletion(attempt)
             throw error
         }
-        await AgentSessionDurableDeletionReporter.didCommitDurableDeletion(attempt)
-        // Keep one permanent count with the tombstone. A later overlapping failure must not reopen saves.
+        // Publish the irreversible fact before the reporter hop: a late admitted write must be
+        // withdrawn even while committed cleanup is suspended. A refused attempt never sets this.
+        committedSessionDeletionFileURLs.insert(fileURL)
+        await AgentSessionDurableDeletionReporter.didCommitDurableDeletion(attempt, fileRemoved: fileRemoved)
+        await MainActor.run { OracleBackgroundInvocationRegistry.shared.removeSettledSession(sessionID) }
+        // Retained images belong to the committed session; a refused attempt never reaches here.
+        AgentSessionAttachmentStore.removeSessionFolder(sessionID: sessionID, agentSessionsFolder: fileURL.deletingLastPathComponent())
+        finishDeletionAttempt(for: fileURL, committed: true)
     }
 
     private func discardSaveIfSessionWasDeleted(
@@ -1877,7 +1859,8 @@ actor AgentSessionDataService {
         fileURL: URL,
         folder: URL
     ) async throws {
-        guard deletedSessionFileURLs.contains(fileURL) else { return }
+        guard committedSessionDeletionFileURLs.contains(fileURL) else { return }
+        try AppProfileLocations.current.validateMetadataFile(fileURL)
         try? FileManager.default.removeItem(at: fileURL)
         await removeMetadataRecords(
             matching: { $0.id == sessionID || $0.filename == fileURL.lastPathComponent },
@@ -1899,6 +1882,23 @@ actor AgentSessionDataService {
             await diskWriter.test_setBeforeWriteHook(hook)
         }
 
+        /// Holds a completed real write before its deletion/metadata completion checks.
+        func test_setAfterSessionWriteHook(_ hook: (@Sendable (URL) async -> Void)?) {
+            testAfterSessionWriteHook = hook
+        }
+
+        func test_pendingSessionWriteCount(for fileURL: URL) async -> Int {
+            await diskWriter.test_pendingWriteCount(for: fileURL)
+        }
+
+        func test_pendingMetadataPublicationCount() -> Int {
+            metadataPublicationsByURL.count
+        }
+
+        func test_setBeforeDeletionAdmissionHook(_ hook: (@Sendable (URL) async -> Void)?) {
+            testBeforeDeletionAdmissionHook = hook
+        }
+
         func test_setWorktreeMergeReconciliationHooks(
             _ hooks: AgentSessionWorktreeMergeReconciliationHooks?
         ) {
@@ -1909,6 +1909,16 @@ actor AgentSessionDataService {
             testBeforeLoadRepairWriteHook = hook
         }
 
+        /// Holds or fails real hydration preparation after its disk result is known (nil or payload);
+        /// it never alters the prepared result. Fixtures must reset it to nil.
+        func test_setAfterHydrationPrepareHook(_ hook: (@Sendable (UUID) async throws -> Void)?) {
+            testAfterHydrationPrepareHook = hook
+        }
+
+        func runAfterHydrationPrepareHookForTesting(sessionID: UUID) async throws {
+            try await testAfterHydrationPrepareHook?(sessionID)
+        }
+
         func test_waitUntilDeletionTombstone(for fileURL: URL) async {
             let fileURL = fileURL.standardizedFileURL
             guard !deletedSessionFileURLs.contains(fileURL) else { return }
@@ -1917,12 +1927,50 @@ actor AgentSessionDataService {
             }
         }
 
+        /// Fixture producers must be retired first. Join complete session+metadata publications,
+        /// attachment retention and any already-running reconciliation before removing sidecars.
+        func test_drainWorkspaceSidecarIO(forAgentSessionsFolder folder: URL) async {
+            let key = canonicalMetadataFolderKey(folder)
+            if let reconciliation = metadataIndexReconciliationTasksByFolder.removeValue(forKey: key) {
+                reconciliation.task.cancel()
+                await reconciliation.task.value
+            }
+            let attachmentTasks = attachmentFileTasksByFileURL
+                .filter { $0.key.deletingLastPathComponent().standardizedFileURL == key }
+                .flatMap(\.value.values)
+            for task in attachmentTasks {
+                await task.value
+            }
+            let publications = metadataPublicationsByURL.keys.filter {
+                $0.deletingLastPathComponent().standardizedFileURL == key
+            }
+            for url in publications where metadataPublicationsByURL[url] != nil {
+                await withCheckedContinuation { continuation in
+                    testMetadataPublicationWaitersByURL[url, default: []].append(continuation)
+                }
+            }
+            test_clearMetadataIndexCache(forAgentSessionsFolder: folder)
+        }
+
         func test_clearMetadataIndexCache(forAgentSessionsFolder folder: URL) {
             let key = canonicalMetadataFolderKey(folder)
-            metadataIndexCacheByFolder.removeValue(forKey: key)
+            invalidateMetadataIndexCache(forFolderKey: key)
             metadataIndexReconciliationTasksByFolder[key]?.task.cancel()
             metadataIndexReconciliationTasksByFolder.removeValue(forKey: key)
             metadataIndexReconciledThisProcess.remove(key)
+        }
+
+        func test_metadataIndexWriteCount(forAgentSessionsFolder folder: URL) -> Int {
+            metadataIndexWriteCountsByFolder[canonicalMetadataFolderKey(folder), default: 0]
+        }
+
+        func test_waitForMetadataIndexReconciliation(forAgentSessionsFolder folder: URL) async {
+            let task = metadataIndexReconciliationTasksByFolder[canonicalMetadataFolderKey(folder)]?.task
+            await task?.value
+        }
+
+        func test_pendingMetadataIndexUpdate(forAgentSessionsFolder folder: URL) -> Task<Void, Never>? {
+            metadataIndexUpdateTasksByFolder[canonicalMetadataFolderKey(folder)]?.task
         }
 
         func test_markMetadataIndexReconciledThisProcess(forAgentSessionsFolder folder: URL) {
@@ -1940,10 +1988,18 @@ actor AgentSessionDataService {
 
     // MARK: - Folder Helpers
 
-    /// Creates (if needed) and returns the "AgentSessions" subfolder for the given workspace.
+    /// Reads and deletion of an absent history must not create folders or an empty index.
+    private func existingAgentSessionsFolder(for workspace: WorkspaceModel) throws -> URL? {
+        let folder = resolvedWorkspaceFolderURL(for: workspace).appendingPathComponent("AgentSessions")
+        try AppProfileLocations.current.validateMetadataFile(folder)
+        return FileManager.default.fileExists(atPath: folder.path) ? folder : nil
+    }
+
+    /// Creates (if needed) and returns the "AgentSessions" subfolder for an actual save.
     private func ensureAgentSessionsFolder(for workspace: WorkspaceModel) throws -> URL {
         let baseFolder = try workspaceFolderURL(for: workspace)
         let agentSessionsFolder = baseFolder.appendingPathComponent("AgentSessions")
+        try AppProfileLocations.current.validateMetadataFile(agentSessionsFolder)
 
         if !FileManager.default.fileExists(atPath: agentSessionsFolder.path) {
             try FileManager.default.createDirectory(at: agentSessionsFolder, withIntermediateDirectories: true)
@@ -1970,6 +2026,7 @@ actor AgentSessionDataService {
     /// Return the main folder for the workspace.
     private func workspaceFolderURL(for workspace: WorkspaceModel) throws -> URL {
         let workspaceDir = resolvedWorkspaceFolderURL(for: workspace)
+        try AppProfileLocations.current.validateMetadataFile(workspaceDir)
         if !FileManager.default.fileExists(atPath: workspaceDir.path) {
             try FileManager.default.createDirectory(at: workspaceDir, withIntermediateDirectories: true)
         }

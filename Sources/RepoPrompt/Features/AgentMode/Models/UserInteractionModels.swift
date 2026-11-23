@@ -1,18 +1,6 @@
-import CryptoKit
 import Foundation
-
-enum StableUserInteractionIdentity {
-    static func uuid(from seed: String) -> UUID {
-        let digest = Array(SHA256.hash(data: Data(seed.utf8)))
-        let bytes: uuid_t = (
-            digest[0], digest[1], digest[2], digest[3],
-            digest[4], digest[5], digest[6], digest[7],
-            digest[8], digest[9], digest[10], digest[11],
-            digest[12], digest[13], digest[14], digest[15]
-        )
-        return UUID(uuid: bytes)
-    }
-}
+import RepoPromptDomainRuntime
+import RepoPromptFileSystem
 
 /// A question asked by an agent awaiting user response
 public struct DiscoveryQuestion: Identifiable, Sendable, Hashable {
@@ -567,54 +555,26 @@ public struct UserInstructionResponse: Sendable {
     }
 }
 
-enum AgentJSONValue: Hashable {
-    case null
-    case bool(Bool)
-    case int(Int)
-    case double(Double)
-    case string(String)
-    case array([AgentJSONValue])
-    case object([String: AgentJSONValue])
-
-    func toAny() -> Any {
-        switch self {
-        case .null:
-            NSNull()
-        case let .bool(value):
-            value
-        case let .int(value):
-            value
-        case let .double(value):
-            value
-        case let .string(value):
-            value
-        case let .array(values):
-            values.map { $0.toAny() }
-        case let .object(values):
-            values.reduce(into: [String: Any]()) { partialResult, entry in
-                partialResult[entry.key] = entry.value.toAny()
-            }
+extension AgentRequestUserInputOption {
+    /// Legacy MCP approval answers have only display labels, not typed permission scopes.
+    /// CU therefore accepts known one-shot/refusal labels only; unknown scopes fail closed.
+    var isComputerUseOneShotApprovalOption: Bool {
+        switch label.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "allow", "allow once", "deny", "decline", "reject", "cancel": true
+        default: false
         }
     }
 }
 
-struct AgentRequestUserInputOption: Hashable {
-    let label: String
-    let description: String
-}
-
-struct AgentRequestUserInputQuestion: Hashable {
+extension AgentRequestUserInputQuestion {
     static let otherOptionLabel = "None of the above"
-
-    let id: String
-    let header: String
-    let question: String
-    let isOther: Bool
-    let isSecret: Bool
-    let options: [AgentRequestUserInputOption]
 
     var isOtherOptionEnabled: Bool {
         isOther && !options.isEmpty
+    }
+
+    var isLegacyMCPToolApproval: Bool {
+        id.hasPrefix("mcp_tool_call_approval")
     }
 }
 
@@ -634,52 +594,60 @@ struct AgentRequestUserInputResponse: Hashable {
     }
 }
 
-struct AgentRequestUserInputRequest: Identifiable, Hashable {
-    let id: UUID
-    let requestID: CodexAppServerRequestID
-    let method: String
-    let threadID: String
-    let turnID: String
-    let itemID: String
-    let askedAt: Date
-    let questions: [AgentRequestUserInputQuestion]
-
-    init(
-        id: UUID? = nil,
-        requestID: CodexAppServerRequestID,
-        method: String,
-        threadID: String,
-        turnID: String,
-        itemID: String,
-        askedAt: Date = Date(),
-        questions: [AgentRequestUserInputQuestion]
-    ) {
-        self.id = id ?? Self.stableID(
-            requestID: requestID,
-            method: method,
-            threadID: threadID,
-            turnID: turnID,
-            itemID: itemID
+extension AgentRequestUserInputRequest {
+    /// Preserve request identity while removing persistent/unknown answers from CU consent UI
+    /// and from other pending-interaction projections. Ordinary requests are never transformed.
+    var computerUseReviewRequest: AgentRequestUserInputRequest {
+        guard questions.contains(where: \.isLegacyMCPToolApproval) else { return self }
+        return .init(
+            id: id, receipt: receipt, method: method, threadID: threadID,
+            turnID: turnID, itemID: itemID, askedAt: askedAt,
+            questions: questions.map { question in
+                guard question.isLegacyMCPToolApproval else { return question }
+                return .init(
+                    id: question.id, header: question.header, question: question.question,
+                    isOther: false, isSecret: question.isSecret,
+                    options: question.options.filter(\.isComputerUseOneShotApprovalOption)
+                )
+            },
+            repoPromptAutoApprovalVerified: repoPromptAutoApprovalVerified,
+            computerUseCompanionVerified: computerUseCompanionVerified
         )
-        self.requestID = requestID
-        self.method = method
-        self.threadID = threadID
-        self.turnID = turnID
-        self.itemID = itemID
-        self.askedAt = askedAt
-        self.questions = questions
     }
 
-    static func stableID(
-        requestID: CodexAppServerRequestID,
-        method: String,
-        threadID: String,
-        turnID: String,
-        itemID: String
-    ) -> UUID {
-        StableUserInteractionIdentity.uuid(
-            from: "request-user-input|\(requestID.displayValue)|\(method)|\(threadID)|\(turnID)|\(itemID)"
-        )
+    /// Armed chats may retain normal approval of verified host tools, but never remember consent.
+    var repoPromptOneShotAutoApprovalResponse: AgentRequestUserInputResponse? {
+        guard repoPromptAutoApprovalVerified else { return nil }
+        return oneShotMCPApprovalResponse
+    }
+
+    var companionOneShotAutoApprovalResponse: AgentRequestUserInputResponse? {
+        guard computerUseCompanionVerified else { return nil }
+        return oneShotMCPApprovalResponse
+    }
+
+    private var oneShotMCPApprovalResponse: AgentRequestUserInputResponse? {
+        guard !questions.isEmpty, questions.allSatisfy(\.isLegacyMCPToolApproval) else { return nil }
+        var answers: [String: [String]] = [:]
+        for question in questions {
+            guard let option = question.options.first(where: {
+                ["allow", "allow once"].contains($0.label.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+            }) else { return nil }
+            answers[question.id] = [option.label]
+        }
+        return .init(answersByQuestionID: answers)
+    }
+
+    func allowsComputerUseResponse(_ response: AgentRequestUserInputResponse) -> Bool {
+        let approvals = questions.filter(\.isLegacyMCPToolApproval)
+        guard !approvals.isEmpty else { return true }
+        guard Set(response.answersByQuestionID.keys).isSubset(of: Set(questions.map(\.id))) else { return false }
+        return approvals.allSatisfy { question in
+            guard let answers = response.answersByQuestionID[question.id], answers.count == 1 else { return false }
+            return question.options.contains { option in
+                option.isComputerUseOneShotApprovalOption && option.label == answers[0]
+            }
+        }
     }
 
     func buildResponse(from drafts: [String: AgentRequestUserInputQuestionDraft]) -> AgentRequestUserInputResponse {
@@ -703,76 +671,6 @@ struct AgentRequestUserInputRequest: Identifiable, Hashable {
             partialResult[question.id] = questionAnswers
         }
         return AgentRequestUserInputResponse(answersByQuestionID: answers)
-    }
-}
-
-struct AgentMCPElicitationRequest: Identifiable, Hashable {
-    let id: UUID
-    let requestID: CodexAppServerRequestID
-    let method: String
-    let threadID: String
-    let turnID: String
-    let itemID: String
-    let serverName: String?
-    let toolName: String?
-    let title: String
-    let prompt: String?
-    let message: String?
-    let schemaJSON: String?
-    let defaultContentJSON: String?
-    let rawParamsJSON: String
-    let details: [AgentApprovalDetail]
-
-    init(
-        id: UUID? = nil,
-        requestID: CodexAppServerRequestID,
-        method: String,
-        threadID: String,
-        turnID: String,
-        itemID: String,
-        serverName: String? = nil,
-        toolName: String? = nil,
-        title: String = "MCP Elicitation Requested",
-        prompt: String? = nil,
-        message: String? = nil,
-        schemaJSON: String? = nil,
-        defaultContentJSON: String? = nil,
-        rawParamsJSON: String,
-        details: [AgentApprovalDetail] = []
-    ) {
-        self.id = id ?? Self.stableID(
-            requestID: requestID,
-            method: method,
-            threadID: threadID,
-            turnID: turnID,
-            itemID: itemID
-        )
-        self.requestID = requestID
-        self.method = method
-        self.threadID = threadID
-        self.turnID = turnID
-        self.itemID = itemID
-        self.serverName = serverName
-        self.toolName = toolName
-        self.title = title
-        self.prompt = prompt
-        self.message = message
-        self.schemaJSON = schemaJSON
-        self.defaultContentJSON = defaultContentJSON
-        self.rawParamsJSON = rawParamsJSON
-        self.details = details
-    }
-
-    static func stableID(
-        requestID: CodexAppServerRequestID,
-        method: String,
-        threadID: String,
-        turnID: String,
-        itemID: String
-    ) -> UUID {
-        StableUserInteractionIdentity.uuid(
-            from: "mcp-elicitation-request|\(requestID.displayValue)|\(method)|\(threadID)|\(turnID)|\(itemID)"
-        )
     }
 }
 
@@ -810,124 +708,7 @@ struct AgentMCPElicitationResponse: Equatable {
     }
 }
 
-struct AgentApprovalDetail: Identifiable, Hashable {
-    let id: UUID
-    let label: String
-    let value: String
-    let isCode: Bool
-
-    static func stableID(
-        requestSeed: String,
-        index: Int,
-        label: String,
-        value: String,
-        isCode: Bool
-    ) -> UUID {
-        StableUserInteractionIdentity.uuid(
-            from: "approval-detail|\(requestSeed)|\(index)|\(label)|\(isCode)|\(value)"
-        )
-    }
-
-    private static func defaultStableID(
-        label: String,
-        value: String,
-        isCode: Bool
-    ) -> UUID {
-        StableUserInteractionIdentity.uuid(from: "approval-detail-default|\(label)|\(isCode)|\(value)")
-    }
-
-    init(id: UUID? = nil, label: String, value: String, isCode: Bool = false) {
-        self.id = id ?? Self.defaultStableID(label: label, value: value, isCode: isCode)
-        self.label = label
-        self.value = value
-        self.isCode = isCode
-    }
-}
-
-enum AgentApprovalKind: String, Hashable {
-    case commandExecution
-    case fileChange
-}
-
-enum AgentApprovalDecision: Hashable {
-    case accept
-    case acceptForSession
-    case acceptWithExecpolicyAmendment(String)
-    case decline
-    case cancel
-}
-
-enum AgentApprovalRequestID: Hashable {
-    case codex(CodexAppServerRequestID)
-    case claudeControl(String)
-    case acp(String)
-
-    var displayValue: String {
-        switch self {
-        case let .codex(id):
-            id.displayValue
-        case let .claudeControl(id):
-            id
-        case let .acp(id):
-            id
-        }
-    }
-}
-
-struct AgentPermissionsRequest: Identifiable, Hashable {
-    let id: UUID
-    let requestID: CodexAppServerRequestID
-    let method: String
-    let threadID: String
-    let turnID: String
-    let itemID: String
-    let cwd: String
-    let reason: String?
-    let permissionsJSON: String
-    let details: [AgentApprovalDetail]
-
-    init(
-        id: UUID? = nil,
-        requestID: CodexAppServerRequestID,
-        method: String,
-        threadID: String,
-        turnID: String,
-        itemID: String,
-        cwd: String,
-        reason: String? = nil,
-        permissionsJSON: String,
-        details: [AgentApprovalDetail] = []
-    ) {
-        self.id = id ?? Self.stableID(
-            requestID: requestID,
-            method: method,
-            threadID: threadID,
-            turnID: turnID,
-            itemID: itemID
-        )
-        self.requestID = requestID
-        self.method = method
-        self.threadID = threadID
-        self.turnID = turnID
-        self.itemID = itemID
-        self.cwd = cwd
-        self.reason = reason
-        self.permissionsJSON = permissionsJSON
-        self.details = details
-    }
-
-    static func stableID(
-        requestID: CodexAppServerRequestID,
-        method: String,
-        threadID: String,
-        turnID: String,
-        itemID: String
-    ) -> UUID {
-        StableUserInteractionIdentity.uuid(
-            from: "permissions-request|\(requestID.displayValue)|\(method)|\(threadID)|\(turnID)|\(itemID)"
-        )
-    }
-
+extension AgentPermissionsRequest {
     var title: String {
         "Permissions Approval"
     }
@@ -939,88 +720,5 @@ struct AgentPermissionsRequest: Identifiable, Hashable {
             return [:]
         }
         return object
-    }
-}
-
-struct AgentApprovalRequest: Identifiable, Hashable {
-    let id: UUID
-    let requestID: AgentApprovalRequestID
-    let method: String
-    let kind: AgentApprovalKind
-    let threadID: String
-    let turnID: String
-    let itemID: String
-    let reason: String?
-    let command: String?
-    let cwd: String?
-    let grantRoot: String?
-    let proposedExecpolicyAmendmentJSON: String?
-    /// ACP-only snapshot of genuine one-time allow availability; submission rechecks the live request.
-    let overseerOneTimeAllowAvailable: Bool?
-    let details: [AgentApprovalDetail]
-
-    init(
-        id: UUID? = nil,
-        requestID: AgentApprovalRequestID,
-        method: String,
-        kind: AgentApprovalKind,
-        threadID: String,
-        turnID: String,
-        itemID: String,
-        reason: String? = nil,
-        command: String? = nil,
-        cwd: String? = nil,
-        grantRoot: String? = nil,
-        proposedExecpolicyAmendmentJSON: String? = nil,
-        overseerOneTimeAllowAvailable: Bool? = nil,
-        details: [AgentApprovalDetail] = []
-    ) {
-        self.id = id ?? Self.stableID(
-            requestID: requestID,
-            method: method,
-            kind: kind,
-            threadID: threadID,
-            turnID: turnID,
-            itemID: itemID
-        )
-        self.requestID = requestID
-        self.method = method
-        self.kind = kind
-        self.threadID = threadID
-        self.turnID = turnID
-        self.itemID = itemID
-        self.reason = reason
-        self.command = command
-        self.cwd = cwd
-        self.grantRoot = grantRoot
-        self.proposedExecpolicyAmendmentJSON = proposedExecpolicyAmendmentJSON
-        self.overseerOneTimeAllowAvailable = overseerOneTimeAllowAvailable
-        self.details = details
-    }
-
-    static func stableID(
-        requestID: AgentApprovalRequestID,
-        method: String,
-        kind: AgentApprovalKind,
-        threadID: String,
-        turnID: String,
-        itemID: String
-    ) -> UUID {
-        StableUserInteractionIdentity.uuid(
-            from: "approval-request|\(requestID.displayValue)|\(method)|\(kind.rawValue)|\(threadID)|\(turnID)|\(itemID)"
-        )
-    }
-
-    var title: String {
-        switch kind {
-        case .commandExecution:
-            "Command Approval"
-        case .fileChange:
-            "File Change Approval"
-        }
-    }
-
-    var supportsAlwaysAllow: Bool {
-        true
     }
 }

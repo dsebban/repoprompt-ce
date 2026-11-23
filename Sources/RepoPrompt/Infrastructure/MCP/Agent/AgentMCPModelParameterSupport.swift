@@ -1,5 +1,8 @@
 import Foundation
 import MCP
+import RepoPromptACPProviders
+import RepoPromptAIContracts
+import RepoPromptSettingsCore
 
 enum AgentMCPModelParameterSupport {
     /// Source of one-shot demand-scoped OpenCode model-parameter observations. Tests inject a

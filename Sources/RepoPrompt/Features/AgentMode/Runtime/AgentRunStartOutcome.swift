@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAIContracts
 
 // MARK: - Provider control commands
 
@@ -34,17 +35,23 @@ struct AgentProviderControlCommand: Equatable {
     /// conversation; a fresh-start fallback or any other conversation refuses it.
     let expectedProviderConversation: String
     let selfCompactDispatchID: AgentSelfCompactionDispatchID?
+    let claudeWakeCompaction: ClaudeWakeCompactionAdmission?
+    let isClaudeOverflowRecovery: Bool
 
     static func compact(
         expectedBinding: AgentPersistentSessionBindingIdentity,
         expectedProviderConversation: String,
-        selfCompactDispatchID: AgentSelfCompactionDispatchID? = nil
+        selfCompactDispatchID: AgentSelfCompactionDispatchID? = nil,
+        claudeWakeCompaction: ClaudeWakeCompactionAdmission? = nil,
+        isClaudeOverflowRecovery: Bool = false
     ) -> AgentProviderControlCommand {
         AgentProviderControlCommand(
             kind: .compact,
             expectedBinding: expectedBinding,
             expectedProviderConversation: expectedProviderConversation,
-            selfCompactDispatchID: selfCompactDispatchID
+            selfCompactDispatchID: selfCompactDispatchID,
+            claudeWakeCompaction: claudeWakeCompaction,
+            isClaudeOverflowRecovery: isClaudeOverflowRecovery
         )
     }
 
@@ -90,6 +97,8 @@ struct AgentProviderControlCommand: Equatable {
 /// existing caller. Only a caller that must not act as "the target's next local send" sets any of
 /// them.
 struct AgentDirectRunStartOptions: Equatable {
+    /// Provider text approved by the composer is data, not a new slash invocation.
+    var skipsSlashExpansion: Bool = false
     /// Leaves `pendingHandoff` completely untouched: not prepended, not marked staged, not cleared,
     /// and not consulted for the history/payload decision.
     ///
@@ -120,6 +129,13 @@ struct AgentDirectRunStartOptions: Equatable {
 
     /// Captured at producer scheduling time so a prior Stop cannot bless deferred work.
     var stopFence: AgentRunStartStopFence?
+    /// Positive, exact retained-row candidate; absent for every non-composer producer.
+    var localComposerCandidate: UUID?
+    /// Exact row appended by this submission, never inferred from transcript history.
+    /// Auto-wake and maintenance producers append no user row and leave this absent.
+    var initialUserItemID: UUID?
+    /// Original composer snapshot, separate from provider text containing prepared file bytes.
+    var restorationDraftText: String?
     var skipsUserAugmentation: Bool {
         isLaneUpdate || periodicWakeID != nil || providerControlCommand != nil || selfCompactDispatchID != nil
     }
@@ -149,7 +165,8 @@ struct AgentDirectRunStartOptions: Equatable {
         AgentDirectRunStartOptions(
             ignoresPendingHandoff: true,
             providerControlCommand: command,
-            selfCompactDispatchID: command.selfCompactDispatchID
+            selfCompactDispatchID: command.selfCompactDispatchID,
+            stopFence: command.claudeWakeCompaction?.stopFence
         )
     }
 
@@ -177,7 +194,7 @@ struct AgentDirectRunStartOptions: Equatable {
 
 /// Provider-neutral record of whether a run reached its provider pipeline.
 ///
-/// `AgentModeRunService.startRun` returns `CodexAgentModeCoordinator.NativeSendOutcome?`, where
+/// `AgentModeRunComposition.startRun` returns `CodexAgentModeCoordinator.NativeSendOutcome?`, where
 /// `nil` means "not a Codex native send" — it says nothing about success, so Claude, ACP, and
 /// headless report success and pre-start failure identically. Callers that must distinguish the two
 /// (currently only the cross-session send receipt) pass a recorder instead of changing that return
@@ -199,7 +216,15 @@ final class AgentRunStartOutcomeRecorder {
         }
     }
 
-    private(set) var outcome: Outcome = .startFailed(message: nil)
+    /// Only the Claude proactive maintenance pipeline sets these. Start acceptance alone is not
+    /// evidence of a successful compact, and another run's task must never resume the parked wake.
+    var claudeWakeCompactionTask: Task<Void, Never>?
+    var claudeWakeCompactionVerified = false
+
+    private(set) var hasRecordedOutcome = false
+    private(set) var outcome: Outcome = .startFailed(message: nil) {
+        didSet { hasRecordedOutcome = true }
+    }
 
     init() {}
 

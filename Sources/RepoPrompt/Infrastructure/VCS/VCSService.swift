@@ -1,4 +1,6 @@
 import Foundation
+import RepoPromptVCS
+import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
 
 // MARK: - VCS Resolved Repo
@@ -156,6 +158,100 @@ public actor VCSService {
         }
 
         return nil
+    }
+
+    /// Resolve a repository for an MCP read at an explicitly authorized workspace root.
+    /// Do not reuse unrestricted discovery caches or run parent-searching command fallbacks.
+    func resolveRepoForRead(at root: URL, authorizedRoots: [URL]) async -> VCSResolvedRepo? {
+        let rootPaths = authorizedRoots.map(\.path)
+        guard GitRepoRootAuthorization.isPathWithinAuthorizedRoots(root.path, roots: rootPaths) else { return nil }
+        let jjDirectory = root.appendingPathComponent(".jj")
+        var jjIsDirectory: ObjCBool = false
+        if FileManager.default.fileExists(atPath: jjDirectory.path, isDirectory: &jjIsDirectory) {
+            guard jjIsDirectory.boolValue else { return nil }
+            guard GitRepoRootAuthorization.isPathWithinAuthorizedRoots(jjDirectory.path, roots: rootPaths),
+                  Self.isJJRepositoryAuthorized(jjDirectory, roots: rootPaths)
+            else { return nil }
+            if await isJJAvailable() {
+                backendKindCache[root.standardizedFileURL.path] = .jujutsu
+                return VCSResolvedRepo(rootURL: root, backendKind: .jujutsu)
+            }
+        }
+        guard let layout = GitRepositoryLayoutResolver.resolveForRead(atWorkTreeRoot: root, authorizedRoots: authorizedRoots) else { return nil }
+        gitLayoutCache[root.standardizedFileURL.path] = layout
+        backendKindCache[root.standardizedFileURL.path] = .git
+        return VCSResolvedRepo(rootURL: root, backendKind: .git)
+    }
+
+    private static func isJJRepositoryAuthorized(_ jjDirectory: URL, roots: [String]) -> Bool {
+        let repoEntry = jjDirectory.appendingPathComponent("repo")
+        guard isScopedJJMetadataPath(repoEntry, roots: roots) else { return false }
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: repoEntry.path, isDirectory: &isDirectory) else { return false }
+        let repo: URL
+        if isDirectory.boolValue {
+            repo = repoEntry
+        } else {
+            // JJ resolves secondary-workspace pointers relative to .jj, without trimming bytes.
+            guard let path = readScopedMetadata(repoEntry, roots: roots) else { return false }
+            repo = path.hasPrefix("/") ? URL(fileURLWithPath: path) : jjDirectory.appendingPathComponent(path)
+        }
+        guard isScopedJJMetadataPath(repo, roots: roots),
+              FileManager.default.fileExists(atPath: repo.path, isDirectory: &isDirectory), isDirectory.boolValue
+        else { return false }
+        let store = repo.resolvingSymlinksInPath().appendingPathComponent("store")
+        guard isScopedJJMetadataPath(store, roots: roots),
+              FileManager.default.fileExists(atPath: store.path, isDirectory: &isDirectory), isDirectory.boolValue,
+              let backend = readScopedMetadata(store.appendingPathComponent("type"), roots: roots)
+        else { return false }
+        // These are JJ's built-in disk backends. Unknown backend layouts have no read grant.
+        if backend == "Simple" { return true }
+        guard backend == "git",
+              let path = readScopedMetadata(store.appendingPathComponent("git_target"), roots: roots)
+        else { return false }
+        let target = path.hasPrefix("/") ? URL(fileURLWithPath: path) : store.appendingPathComponent(path)
+        guard isScopedJJMetadataPath(target, roots: roots),
+              FileManager.default.fileExists(atPath: target.path, isDirectory: &isDirectory)
+        else { return false }
+        if !isDirectory.boolValue {
+            // A colocated linked checkout may use its reciprocally registered .git file.
+            return target.lastPathComponent == ".git"
+                && GitRepositoryLayoutResolver.resolveForRead(
+                    atWorkTreeRoot: target.deletingLastPathComponent(),
+                    authorizedRoots: roots.map { URL(fileURLWithPath: $0) }
+                ) != nil
+        }
+        let commonFile = target.appendingPathComponent("commondir")
+        if FileManager.default.fileExists(atPath: commonFile.path) {
+            guard let commonPath = readScopedMetadata(commonFile, roots: roots, trimLineEndings: true) else { return false }
+            let common = commonPath.hasPrefix("/") ? URL(fileURLWithPath: commonPath) : target.appendingPathComponent(commonPath)
+            return isScopedJJMetadataPath(common, roots: roots)
+        }
+        return true
+    }
+
+    private static func isScopedJJMetadataPath(_ url: URL, roots: [String]) -> Bool {
+        // JJ metadata contains literal paths. Do not trim path whitespace or expand
+        // '~' as a selector: either would authorize a different filesystem entry.
+        let candidate = url.resolvingSymlinksInPath().standardizedFileURL.path
+        return roots.contains { path in
+            let root = URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
+            return candidate == root || candidate.hasPrefix(root.hasSuffix("/") ? root : root + "/")
+        }
+    }
+
+    private static func readScopedMetadata(_ url: URL, roots: [String], trimLineEndings: Bool = false) -> String? {
+        guard isScopedJJMetadataPath(url, roots: roots),
+              let data = try? VCSMetadataFileReader.contents(of: url),
+              var text = String(data: data, encoding: .utf8)
+        else { return nil }
+        if trimLineEndings {
+            while text.last == "\r" || text.last == "\n" {
+                text.removeLast()
+            }
+        }
+        guard !text.isEmpty, !text.contains("\0"), !text.contains("\n"), !text.contains("\r") else { return nil }
+        return text
     }
 
     /// Get the backend for a known repository root.
@@ -625,9 +721,10 @@ public extension VCSService {
     /// Create a Git worktree for a repository.
     func createGitWorktree(
         request: GitWorktreeCreateRequest,
-        at repoURL: URL
+        at repoURL: URL,
+        beforeCommit: (@Sendable () async throws -> Void)? = nil
     ) async throws -> GitWorktreeDescriptor {
-        let result = try await createGitWorktreeWithResult(request: request, at: repoURL)
+        let result = try await createGitWorktreeWithResult(request: request, at: repoURL, beforeCommit: beforeCommit)
         if let warning = result.includeCopyResult?.warningText {
             NSLog("RepoPrompt .worktreeinclude copy warning for worktree %@: %@", result.descriptor.path, warning)
         }
@@ -638,7 +735,8 @@ public extension VCSService {
     internal func createGitWorktreeWithResult(
         request: GitWorktreeCreateRequest,
         at repoURL: URL,
-        initializationContext: GitWorktreeInitializationContext? = nil
+        initializationContext: GitWorktreeInitializationContext? = nil,
+        beforeCommit: (@Sendable () async throws -> Void)? = nil
     ) async throws -> GitWorktreeCreateResult {
         let resolved = await resolveRepo(from: repoURL)
         guard let resolved else {
@@ -653,7 +751,8 @@ public extension VCSService {
             result = try await gitBackend().createWorktreeWithResult(
                 request: request,
                 at: resolved.rootURL,
-                initializationContext: initializationContext
+                initializationContext: initializationContext,
+                beforeCommit: beforeCommit
             )
         } catch {
             // `git worktree add` may have succeeded before a later step threw.
@@ -671,7 +770,10 @@ public extension VCSService {
         return try await gitBackend().inspectWorktreeMerge(request)
     }
 
-    func previewGitWorktreeMerge(_ request: GitWorktreeMergePreviewRequest) async throws -> GitWorktreeMergePreview {
+    func previewGitWorktreeMerge(
+        _ request: GitWorktreeMergePreviewRequest,
+        beforeWrite: (@Sendable () async throws -> Void)? = nil
+    ) async throws -> GitWorktreeMergePreview {
         let inspection = try await inspectGitWorktreeMerge(.init(
             source: request.source,
             target: request.target,
@@ -682,7 +784,8 @@ public extension VCSService {
             try await GitWorktreeMergePreviewPublisher.shared.publish(
                 request: request,
                 inspection: inspection,
-                operationID: operationID
+                operationID: operationID,
+                beforeWrite: beforeWrite
             )
         } else {
             GitWorktreeMergePreviewArtifacts?.none
@@ -690,7 +793,10 @@ public extension VCSService {
         return GitWorktreeMergePreview(operationID: operationID, inspection: inspection, artifacts: artifacts)
     }
 
-    func applyGitWorktreeMerge(_ request: GitWorktreeMergeApplyRequest) async throws -> GitWorktreeMergeApplyResult {
+    func applyGitWorktreeMerge(
+        _ request: GitWorktreeMergeApplyRequest,
+        beforeCommit: (@Sendable () async throws -> Void)? = nil
+    ) async throws -> GitWorktreeMergeApplyResult {
         let inspection = request.preview.inspection
         try await requireGitMergeEndpoints(source: inspection.source, target: inspection.target)
         guard inspection.blockers.isEmpty else {
@@ -735,7 +841,8 @@ public extension VCSService {
             source: inspection.source,
             target: inspection.target,
             sourceHead: inspection.sourceHead,
-            message: message
+            message: message,
+            beforeCommit: beforeCommit
         )
         if !applied.state.conflictFiles.isEmpty {
             return GitWorktreeMergeApplyResult(
@@ -769,7 +876,10 @@ public extension VCSService {
         )
     }
 
-    func continueGitWorktreeMerge(_ request: GitWorktreeMergeContinueRequest) async throws -> GitWorktreeMergeApplyResult {
+    func continueGitWorktreeMerge(
+        _ request: GitWorktreeMergeContinueRequest,
+        beforeCommit: (@Sendable () async throws -> Void)? = nil
+    ) async throws -> GitWorktreeMergeApplyResult {
         try await requireGitMergeEndpoints(source: request.source, target: request.target)
         let message = mergeCommitMessage(
             request.commitMessage,
@@ -781,7 +891,8 @@ public extension VCSService {
             let commit = try await gitBackend().continueWorktreeMerge(
                 source: request.source,
                 target: request.target,
-                message: message
+                message: message,
+                beforeCommit: beforeCommit
             )
             invalidateCache(for: request.target.url)
             return GitWorktreeMergeApplyResult(
@@ -794,6 +905,9 @@ public extension VCSService {
                 mergeCommit: commit
             )
         } catch {
+            // A fenced caller owns the durable preparation and physical-attempt receipt. Do not
+            // collapse its admission refusal or an uncertain post-dispatch error into `.failed`.
+            if beforeCommit != nil { throw error }
             let state = try? await gitBackend().inspectMergeState(at: request.target.url)
             return GitWorktreeMergeApplyResult(
                 status: .failed,
@@ -807,11 +921,30 @@ public extension VCSService {
         }
     }
 
-    func abortGitWorktreeMerge(_ request: GitWorktreeMergeAbortRequest) async throws -> GitWorktreeMergeAbortResult {
+    internal struct WorktreeMergeAbortCompletionFailure: LocalizedError {
+        let target: GitWorktreeMergeEndpoint
+        let aborted: Bool
+        let detail: String
+
+        var errorDescription: String? {
+            "Git abort completed at \(target.path) (aborted=\(aborted)), but its final HEAD could not be read. \(detail)"
+        }
+    }
+
+    func abortGitWorktreeMerge(
+        _ request: GitWorktreeMergeAbortRequest,
+        beforeCommit: (@Sendable () async throws -> Void)? = nil
+    ) async throws -> GitWorktreeMergeAbortResult {
         try await requireGitMergeEndpoint(request.target, operation: "abort_worktree_merge")
-        let aborted = try await gitBackend().abortWorktreeMerge(target: request.target)
-        let targetHead = try await gitBackend().getHeadID(at: request.target.url)
+        let aborted = try await gitBackend().abortWorktreeMerge(target: request.target, beforeCommit: beforeCommit)
         invalidateCache(for: request.target.url)
+        let targetHead: String
+        do {
+            targetHead = try await gitBackend().getHeadID(at: request.target.url)
+        } catch {
+            guard beforeCommit != nil else { throw error }
+            throw WorktreeMergeAbortCompletionFailure(target: request.target, aborted: aborted, detail: error.localizedDescription)
+        }
         return GitWorktreeMergeAbortResult(
             aborted: aborted,
             target: request.target,

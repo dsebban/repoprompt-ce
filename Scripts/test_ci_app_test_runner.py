@@ -4,9 +4,14 @@
 from __future__ import annotations
 
 import io
+import contextlib
 import hashlib
 import json
 import os
+import re
+import signal
+import socket
+import time
 import tarfile
 import subprocess
 import sys
@@ -21,6 +26,329 @@ sys.path.insert(0, str(SCRIPT_DIR))
 import ci_app_test_runner as runner  # noqa: E402
 import modularization_ci_artifact as artifact  # noqa: E402
 import swift_imports  # noqa: E402
+
+_REAL_INHERITED_STORAGE_READER = runner.read_inherited_storage_preference
+
+
+def setUpModule() -> None:
+    # Pure self-tests never read the machine's real defaults; the reader has dedicated fakes below.
+    runner.read_inherited_storage_preference = lambda *args, **kwargs: None
+
+
+def tearDownModule() -> None:
+    runner.read_inherited_storage_preference = _REAL_INHERITED_STORAGE_READER
+
+
+class LoggedSuiteDeadlineTests(unittest.TestCase):
+    def assert_process_stopped(self, pid):
+        result = subprocess.run(['ps', '-o', 'stat=', '-p', str(pid)], capture_output=True, text=True)
+        self.assertFalse(result.stderr, 'process inspection must succeed: ' + result.stderr)
+        self.assertTrue(result.returncode != 0 or result.stdout.strip().startswith('Z'), result.stdout)
+
+    def run_logged(self, source, *, seconds='1'):
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / 'suite.log'
+            started = time.monotonic()
+            command = [sys.executable, '-u', '-c', source]
+            with contextlib.redirect_stdout(io.StringIO()):
+                status, transcript = runner.execute_logged(
+                    command, None, {**os.environ, 'CI_SUITE_TIMEOUT_SECONDS': seconds}, log,
+                )
+            self.assertEqual(log.read_text(), '$ ' + ' '.join(command) + '\n' + transcript)
+            self.assertLess(time.monotonic() - started, 10)
+            return status, transcript
+
+    def test_silent_suite_has_a_wall_deadline(self):
+        status, transcript = self.run_logged('import time; time.sleep(60)')
+        self.assertEqual(status, 124)
+        self.assertIn('exceeded 1s', transcript)
+        self.assertIn('no test case start observed', transcript)
+
+    def test_timeout_reports_last_start_and_kills_pipe_holding_descendant(self):
+        # Foundation Process children own a process group but share their parent's session.
+        source = '''
+import os, signal, sys, time
+reader, writer = os.pipe()
+pid = os.fork()
+if pid == 0:
+    os.close(reader)
+    os.setpgrp()
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    os.write(1, ('grandchild=' + str(os.getpid()) + '\\n').encode())
+    os.write(writer, b'ready')
+    os.close(writer)
+    while True: signal.pause()
+os.close(writer)
+os.read(reader, 5)
+os.close(reader)
+print('leader=' + str(os.getpid()), flush=True)
+print("Test Case '-[Fixture testHung]' started.", flush=True)
+print('partial output', end='', flush=True)
+while True: signal.pause()
+'''
+        status, transcript = self.run_logged(source)
+        self.assertEqual(status, 124)
+        self.assertIn("last started: Test Case '-[Fixture testHung]' started.", transcript)
+        self.assertIn('partial output', transcript)
+        pids = []
+        for line in transcript.splitlines():
+            if line.startswith(('leader=', 'grandchild=')):
+                pid = int(line.split('=')[1])
+                pids.append(pid)
+                # A killed orphan can briefly remain a zombie pending init's reap;
+                # it must never be executing or retain the group's output pipe.
+                self.assert_process_stopped(pid)
+        self.assertEqual(len(set(pids)), 2, 'both owned processes must be observed and checked')
+
+    def test_ordinary_exit_stops_own_group_descendant_without_signaling_another_session(self):
+        source = '''
+import os, signal
+reader, writer = os.pipe()
+if os.fork() == 0:
+    os.close(reader)
+    os.setpgrp()
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    print('grandchild=' + str(os.getpid()), flush=True)
+    os.close(1)
+    os.close(2)
+    os.write(writer, b'ready')
+    os.close(writer)
+    while True: signal.pause()
+os.close(writer)
+os.read(reader, 5)
+os.close(reader)
+os._exit(7)
+'''
+        unrelated = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'],
+                                     start_new_session=True)
+        child_pid = None
+        try:
+            status, transcript = self.run_logged(source)
+            child_pid = int(next(line.split('=')[1] for line in transcript.splitlines()
+                                 if line.startswith('grandchild=')))
+            self.assertEqual(status, 7)
+            self.assertIsNone(unrelated.poll(), 'a suite must not signal another session')
+            self.assert_process_stopped(child_pid)
+        finally:
+            unrelated.kill()
+            unrelated.wait(timeout=5)
+            if child_pid is not None:
+                try:
+                    os.kill(child_pid, 9)
+                except ProcessLookupError:
+                    pass
+
+    def test_leader_exit_does_not_disable_deadline_for_inherited_pipe(self):
+        status, transcript = self.run_logged('''
+import os, signal
+if os.fork() == 0:
+    os.setpgrp()
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    while True: signal.pause()
+os._exit(0)
+''')
+        self.assertEqual(status, 124)
+        self.assertIn('exceeded 1s', transcript)
+
+    def test_ordinary_exit_preserves_status_stdout_stderr_and_partial_line(self):
+        status, transcript = self.run_logged(
+            "import sys; print('stdout', flush=True); print('stderr', file=sys.stderr, flush=True); "
+            "sys.stdout.write('tail'); sys.exit(7)", seconds='5')
+        self.assertEqual(status, 7)
+        self.assertEqual(transcript, 'stdout\nstderr\ntail')
+
+    def test_runner_sigterm_cleans_up_detached_suite_and_descendant(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / 'suite.log'
+            source = '''
+import os, signal
+pid = os.fork()
+if pid == 0:
+    os.setpgrp()
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    os.write(1, ('grandchild=' + str(os.getpid()) + '\\n').encode())
+    while True: signal.pause()
+os.write(1, ('leader=' + str(os.getpid()) + '\\n').encode())
+while True: signal.pause()
+'''
+            wrapper = (
+                'import ci_app_test_runner as r, os; from pathlib import Path; '
+                f'r.execute_logged({[sys.executable, "-u", "-c", source]!r}, None, '
+                f'dict(os.environ), Path({str(log)!r}))'
+            )
+            process = subprocess.Popen(
+                [sys.executable, '-c', wrapper], cwd=SCRIPT_DIR,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            )
+            try:
+                # Every child prints before parking. A bounded pipe wait, not a timing sleep.
+                import selectors
+                with selectors.DefaultSelector() as selector:
+                    selector.register(process.stdout, selectors.EVENT_READ)
+                    observed = ''
+                    deadline = time.monotonic() + 5
+                    pids = {}
+                    while pids.keys() != {'leader', 'grandchild'}:
+                        self.assertGreater(deadline, time.monotonic(), observed)
+                        for key, _ in selector.select(max(0, deadline - time.monotonic())):
+                            observed += os.read(key.fd, 65536).decode()
+                        # Pipe reads may split records. Require the terminating newline so a
+                        # partial PID (or just its label) cannot satisfy the readiness barrier.
+                        pids = dict(re.findall(r'(leader|grandchild)=(\d+)\n', observed))
+                process.terminate()
+                output, _ = process.communicate(timeout=5)
+                self.assertEqual(process.returncode, 143, observed + output)
+                for pid in pids.values():
+                    self.assert_process_stopped(int(pid))
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                process.communicate(timeout=5)
+
+    def test_repeated_cancellation_cannot_interrupt_owned_session_cleanup(self):
+        cases = ((True, signal.SIGTERM, 143), (True, signal.SIGINT, 143),
+                 (False, signal.SIGTERM, 143), (False, signal.SIGINT, 130))
+        for already_cancelling, repeated_signal, expected_status in cases:
+            with self.subTest(already_cancelling=already_cancelling, repeated_signal=repeated_signal), \
+                    tempfile.TemporaryDirectory() as directory:
+                log = Path(directory) / 'suite.log'
+                control, barrier = socket.socketpair()
+                control.settimeout(5)
+                source = (
+                    "import os, signal; print('leader=' + str(os.getpid()), flush=True); "
+                    "os.close(1); os.close(2); " + ("signal.pause()" if already_cancelling else "os._exit(7)")
+                )
+                wrapper = f'''
+import ci_app_test_runner as runner, os, socket
+from pathlib import Path
+barrier = socket.socket(fileno={barrier.fileno()})
+inventory = runner.process_session.session_process_groups
+def gated_inventory(session_id):
+    runner.process_session.session_process_groups = inventory
+    barrier.sendall(b'R')
+    barrier.recv(1)
+    return inventory(session_id)
+runner.process_session.session_process_groups = gated_inventory
+runner.execute_logged({[sys.executable, '-u', '-c', source]!r}, None,
+                      dict(os.environ), Path({str(log)!r}))
+'''
+                process = subprocess.Popen([sys.executable, '-c', wrapper], cwd=SCRIPT_DIR,
+                                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                           pass_fds=(barrier.fileno(),))
+                barrier.close()
+                child_pid = None
+                try:
+                    import selectors
+                    with selectors.DefaultSelector() as selector:
+                        selector.register(process.stdout, selectors.EVENT_READ)
+                        observed = b''
+                        deadline = time.monotonic() + 5
+                        while b'\n' not in observed:
+                            self.assertGreater(deadline, time.monotonic(), observed)
+                            for key, _ in selector.select(max(0, deadline - time.monotonic())):
+                                observed += os.read(key.fd, 65536)
+                    child_pid = int(observed.split(b'leader=')[1].splitlines()[0])
+                    if already_cancelling:
+                        process.terminate()
+                    self.assertEqual(control.recv(1), b'R')
+                    os.kill(process.pid, repeated_signal)
+                    control.sendall(b'G')
+                    output, _ = process.communicate(timeout=5)
+                    self.assertEqual(process.returncode, expected_status, observed + output)
+                    self.assert_process_stopped(child_pid)
+                finally:
+                    control.close()
+                    if process.poll() is None:
+                        process.kill()
+                    process.communicate(timeout=5)
+                    if child_pid is not None:
+                        try:
+                            os.kill(child_pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+
+    def test_timed_out_suite_removes_stale_success_receipt(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            receipt = root / 'shard-1.json'
+            receipt.write_text('stale success')
+            command = (sys.executable, '-c', 'import time; time.sleep(60)')
+            with mock.patch.object(runner, 'command_for_suite', return_value=command), \
+                    mock.patch.dict(os.environ, {'CI_SUITE_TIMEOUT_SECONDS': '0.1'}), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                status = runner.run_selected_suites(
+                    ['Fixture.Suite'], swift_binary='unused', cwd=None,
+                    bundle_selection=runner.BundleSelection(None, {}, None),
+                    sandbox_root=root / 'sandbox', suite_methods={'Fixture.Suite': ['Fixture.Suite/testHung']},
+                    receipt_path=receipt, output=io.StringIO(),
+                )
+            self.assertEqual(status, 124)
+            self.assertFalse(receipt.exists(), 'a timeout must never attest successful execution')
+            self.assertIn('exceeded 0.1s', receipt.with_suffix('.log').read_text())
+
+    def test_invalid_deadline_is_rejected_before_spawn(self):
+        for value in ('0', '-1', 'nan', 'inf', '1201', 'not-a-number'):
+            with self.subTest(value=value), mock.patch.object(runner.subprocess, 'Popen') as spawn:
+                with self.assertRaisesRegex(ValueError, 'CI_SUITE_TIMEOUT_SECONDS'):
+                    runner.execute_logged(['unused'], None, {'CI_SUITE_TIMEOUT_SECONDS': value}, Path('unused'))
+                spawn.assert_not_called()
+
+    def test_unverified_cleanup_stops_the_shard_without_a_success_receipt(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            receipt = root / 'shard-1.json'
+            receipt.write_text('stale success')
+            with mock.patch.object(runner, 'command_for_suite',
+                                   return_value=(sys.executable, '-c', 'pass')) as commands, \
+                    mock.patch.object(runner.process_session, 'session_process_groups',
+                                      side_effect=RuntimeError('inventory failed')), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaisesRegex(RuntimeError, 'inventory failed'):
+                    runner.run_selected_suites(
+                        ['Fixture.First', 'Fixture.Second'], swift_binary='unused', cwd=None,
+                        bundle_selection=runner.BundleSelection(None, {}, None),
+                        sandbox_root=root / 'sandbox',
+                        suite_methods={'Fixture.First': ['Fixture.First/testClean'],
+                                       'Fixture.Second': ['Fixture.Second/testClean']},
+                        receipt_path=receipt, output=io.StringIO(),
+                    )
+            commands.assert_called_once()
+            self.assertFalse(receipt.exists())
+
+
+class InheritedStoragePreferenceTests(unittest.TestCase):
+    """The pre-run storage preference is read, never written, and handed to the test process."""
+
+    @staticmethod
+    def fake_defaults(returncode: int, stdout: str):
+        calls: list[list[str]] = []
+
+        def run(command, **_kwargs):
+            calls.append(list(command))
+            return subprocess.CompletedProcess(command, returncode, stdout=stdout, stderr="")
+
+        return run, calls
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS defaults only")
+    def test_reader_only_reads_the_preference(self) -> None:
+        run, calls = self.fake_defaults(0, "/var/folders/x/T/old-run/Workspaces\n")
+        self.assertEqual(_REAL_INHERITED_STORAGE_READER(run=run), "/var/folders/x/T/old-run/Workspaces")
+        self.assertEqual([call[1] for call in calls], ["read"], "never writes or deletes defaults")
+        run, _ = self.fake_defaults(1, "")
+        self.assertIsNone(_REAL_INHERITED_STORAGE_READER(run=run))
+
+    def test_suite_environment_hands_the_inherited_value_to_the_test_process(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            environment = runner.isolated_suite_environment(
+                Path(directory), "local", {runner.INHERITED_STORAGE_PREFERENCE_ENV: "stale-parent-value"},
+                inherited_storage_preference=lambda: "/var/folders/x/T/old-run/Workspaces",
+            )
+            self.assertEqual(environment[runner.INHERITED_STORAGE_PREFERENCE_ENV], "/var/folders/x/T/old-run/Workspaces")
+            cleared = runner.isolated_suite_environment(
+                Path(directory), "local", {runner.INHERITED_STORAGE_PREFERENCE_ENV: "stale-parent-value"},
+                inherited_storage_preference=lambda: None,
+            )
+            self.assertNotIn(runner.INHERITED_STORAGE_PREFERENCE_ENV, cleared)
 
 
 class InterpreterCompatibilityTests(unittest.TestCase):
@@ -632,6 +960,69 @@ class TestDiscoveryTests(unittest.TestCase):
             (shards, loads),
         )
 
+class SuiteCostPlannerTests(unittest.TestCase):
+    def test_sparse_costs_spread_slow_low_count_owners_without_changing_coverage(self):
+        heavy = ['RepoPromptTests.' + name for name in (
+            'AgentSidebarRowInvalidationTests', 'SessionAdminInventoryReadTests',
+            'SessionAdminWorktreeRecoveryTests', 'WorkspaceRootCatalogDeltaTests')]
+        counts = {**{suite: 1 for suite in heavy},
+                  **{f'NewTarget.Cheap{i}': 100 for i in range(8)}}
+        shards, loads = runner.assign_suites_to_shards(counts, 4)
+        self.assertEqual([len(set(row) & set(heavy)) for row in shards], [1] * 4)
+        self.assertEqual(sorted(suite for row in shards for suite in row), sorted(counts))
+        self.assertEqual(loads, tuple(sum(counts[s] for s in row) for row in shards))
+        self.assertEqual(sum(loads), 804)  # Returned loads remain METHOD counts.
+        self.assertEqual(runner.assign_suites_to_shards(dict(reversed(counts.items())), 4),
+                         (shards, loads))
+        for index, row in enumerate(shards, 1):
+            self.assertEqual(runner.select_shard(counts, shard_count=4, shard_index=index),
+                             runner.ShardSelection(row, loads))
+
+    def test_weight_scaling_unknown_renamed_and_cross_target_symbols(self):
+        estimates = {'Target.Same.Nested': (1001, 3), 'Removed.Old': (99999, 1)}
+        weight = lambda suite, count: runner._suite_weight_ms(suite, count, estimates)
+        self.assertEqual(weight('Target.Same.Nested', 3), 1001)
+        self.assertEqual(weight('Target.Same.Nested', 4), 1335)  # Integer ceil.
+        self.assertEqual(weight('Target.Same.Nested', 1), 1001)  # No removal discount.
+        for suite in ('OtherTarget.Same.Nested', 'Target.Renamed', 'New.Suite'):
+            self.assertEqual(weight(suite, 1), 250)
+            self.assertEqual(weight(suite, 4), 1000)
+        # An obsolete row cannot add a suite; keys include target and nested class.
+        with mock.patch.object(runner, 'SLOW_SUITE_ESTIMATES', tuple(
+                (suite, ms, count) for suite, (ms, count) in estimates.items())):
+            shards, loads = runner.assign_suites_to_shards({'OtherTarget.Same.Nested': 1}, 2)
+        self.assertEqual(shards, (('OtherTarget.Same.Nested',), ()))
+        self.assertEqual(loads, (1, 0))
+
+    def test_integer_weight_count_lexical_and_shard_load_ties(self):
+        rows = (('T.A', 1000, 1), ('T.B', 1000, 4), ('T.C', 500, 2), ('T.D', 500, 1))
+        with mock.patch.object(runner, 'SLOW_SUITE_ESTIMATES', rows):
+            self.assertEqual(runner.assign_suites_to_shards(
+                {'T.D': 1, 'T.C': 2, 'T.A': 1, 'T.B': 4}, 2),
+                ((('T.B', 'T.D'), ('T.A', 'T.C')), (5, 3)))
+        # Equal cost/count: full lexical key first; equal shard loads: index first.
+        self.assertEqual(runner.assign_suites_to_shards({'Z.Same': 1, 'A.Same': 1}, 3),
+                         ((('A.Same',), ('Z.Same',), ()), (1, 1, 0)))
+        self.assertEqual(runner.assign_suites_to_shards({}, 4), (((), (), (), ()), (0, 0, 0, 0)))
+
+    def test_source_estimates_fail_closed_on_bad_or_duplicate_rows(self):
+        valid = ('Target.Suite', 1000, 2)
+        variants = [(valid, valid), (('Unqualified', 1000, 2),),
+                    (('Target..Suite', 1000, 2),), ((None, 1000, 2),),
+                    (('Target.Suite', 1000),), (None,)]
+        for value in (True, False, 0, -1, 1.5, '1000', None):
+            variants.extend([(('Target.Suite', value, 2),),
+                             (('Target.Suite', 1000, value),)])
+        for rows in variants:
+            with self.subTest(rows=rows), mock.patch.object(runner, 'SLOW_SUITE_ESTIMATES', rows), \
+                    self.assertRaises(ValueError):
+                runner.assign_suites_to_shards({}, 4)  # Even unused bad rows are rejected.
+        self.assertEqual(len(runner._validated_suite_estimates()), 20)
+        for count in (True, False, 0, -1, 1.5, '1'):
+            with self.subTest(count=count), self.assertRaises(ValueError):
+                runner.assign_suites_to_shards({'Target.Suite': count}, 4)
+
+
 class TestBundleResolutionTests(unittest.TestCase):
     def test_discover_test_bundles_parses_show_bin_path(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -806,27 +1197,32 @@ class TestExecutionTests(unittest.TestCase):
                 self.assertTrue(Path(first[key]).is_dir(), key)
                 self.assertNotEqual(first[key], inherited[key])
 
-    def test_runner_stops_on_first_failure(self) -> None:
+    def test_runner_attempts_each_isolated_suite_once_and_preserves_first_failure(self) -> None:
         calls: list[tuple[str, ...]] = []
+        statuses = iter([9, 3, 0])
 
         def executor(command, _cwd, _environment) -> int:
             calls.append(tuple(command))
-            return 9
+            return next(statuses)
 
+        output = io.StringIO()
         with tempfile.TemporaryDirectory() as directory:
             result = runner.run_selected_suites(
-                ("RepoPromptTests.FirstTests", "RepoPromptTests.SecondTests"),
+                ("RepoPromptTests.FirstTests", "RepoPromptTests.SecondTests", "RepoPromptTests.ThirdTests"),
                 swift_binary="swift",
                 cwd=None,
                 bundle_selection=self.empty_bundle_selection(),
                 sandbox_root=Path(directory),
                 executor=executor,
-                output=io.StringIO(),
+                output=output,
             )
 
         self.assertEqual(result, 9)
-        self.assertEqual(len(calls), 1)
-        self.assertEqual(calls[0][-1], "RepoPromptTests.FirstTests")
+        self.assertEqual([call[-1] for call in calls], [
+            "RepoPromptTests.FirstTests", "RepoPromptTests.SecondTests", "RepoPromptTests.ThirdTests",
+        ])
+        self.assertIn('2 of 3 suites failed', output.getvalue())
+        self.assertEqual(output.getvalue().count('::endgroup::'), 3)
 
 if __name__ == "__main__":
     unittest.main()

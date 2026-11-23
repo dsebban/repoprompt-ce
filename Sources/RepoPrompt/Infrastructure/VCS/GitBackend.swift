@@ -1,4 +1,6 @@
 import Foundation
+import RepoPromptVCS
+import RepoPromptWorkspaceContext
 
 // MARK: - Git Backend
 
@@ -16,6 +18,10 @@ actor GitBackend: VCSBackend {
 
     init(gitService: GitService = GitService()) {
         self.gitService = gitService
+    }
+
+    func invalidateUntrackedStats(at root: URL) async {
+        await gitService.invalidateUntrackedStats(at: root)
     }
 
     /// The environment this backend's Git subprocesses inherit.
@@ -144,12 +150,14 @@ actor GitBackend: VCSBackend {
     func createWorktreeWithResult(
         request: GitWorktreeCreateRequest,
         at repoURL: URL,
-        initializationContext: GitWorktreeInitializationContext? = nil
+        initializationContext: GitWorktreeInitializationContext? = nil,
+        beforeCommit: (@Sendable () async throws -> Void)? = nil
     ) async throws -> GitWorktreeCreateResult {
         try await gitService.createWorktreeWithResult(
             request: request,
             at: repoURL,
-            initializationContext: initializationContext
+            initializationContext: initializationContext,
+            beforeCommit: beforeCommit
         )
     }
 
@@ -183,13 +191,15 @@ actor GitBackend: VCSBackend {
         source: GitWorktreeMergeEndpoint,
         target: GitWorktreeMergeEndpoint,
         sourceHead: String,
-        message: String
+        message: String,
+        beforeCommit: (@Sendable () async throws -> Void)? = nil
     ) async throws -> (state: GitWorktreeMergeState, commit: String?) {
         try await gitService.applyAndCommitWorktreeMerge(
             sourceEndpoint: source,
             targetEndpoint: target,
             sourceHead: sourceHead,
-            message: message
+            message: message,
+            beforeCommit: beforeCommit
         )
     }
 
@@ -204,12 +214,14 @@ actor GitBackend: VCSBackend {
     func continueWorktreeMerge(
         source: GitWorktreeMergeEndpoint,
         target: GitWorktreeMergeEndpoint,
-        message: String
+        message: String,
+        beforeCommit: (@Sendable () async throws -> Void)? = nil
     ) async throws -> String {
         try await gitService.continueWorktreeMerge(
             sourceEndpoint: source,
             targetEndpoint: target,
-            message: message
+            message: message,
+            beforeCommit: beforeCommit
         )
     }
 
@@ -217,8 +229,11 @@ actor GitBackend: VCSBackend {
         try await gitService.abortWorktreeMerge(at: targetRepoURL)
     }
 
-    func abortWorktreeMerge(target: GitWorktreeMergeEndpoint) async throws -> Bool {
-        try await gitService.abortWorktreeMerge(targetEndpoint: target)
+    func abortWorktreeMerge(
+        target: GitWorktreeMergeEndpoint,
+        beforeCommit: (@Sendable () async throws -> Void)? = nil
+    ) async throws -> Bool {
+        try await gitService.abortWorktreeMerge(targetEndpoint: target, beforeCommit: beforeCommit)
     }
 
     // MARK: - Remote Operations

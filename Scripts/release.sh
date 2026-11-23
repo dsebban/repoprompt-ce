@@ -51,10 +51,8 @@ fail() {
     exit 1
 }
 
-# release.sh builds legacy/preparer application artifacts only. The reviewed
-# release-rollout.json declaration is the single role authority: transition or
-# successor declarations, sibling predecessors, and the successor identity all
-# fail here before signing or GitHub mutation.
+# The reviewed declaration remains the activation authority. Archived adoption
+# is a separate no-build operation and is never admitted here.
 require_dormant_rollout_declaration() {
     require_file "$ROLLOUT_DECLARATION"
     require_file "$APPLE_IDENTITY_POLICY"
@@ -112,6 +110,31 @@ prepare_dist() {
 }
 
 run_preflight() {
+    require_dormant_rollout_declaration
+    run_source_preflight
+}
+
+# Tip owns its rollout independently of Stable's adoption/build authorization.
+# This read-only entry point cannot admit any Stable build or publish operation.
+run_tip_preflight() {
+    local context
+    require_file "$STABLE_ROLLOUT_TOOL"
+    require_file "$APPLE_IDENTITY_POLICY"
+    require_file "$APPROVED_SOURCE_ROOT/tip-rollout.json"
+    context="$(python3 "$STABLE_ROLLOUT_TOOL" packaging-context \
+        --declaration "$APPROVED_SOURCE_ROOT/tip-rollout.json" \
+        --policy "$APPLE_IDENTITY_POLICY" \
+        --version-env "$APPROVED_SOURCE_ROOT/version.env")" || return 1
+    (
+        eval "$context"
+        [[ "$ROLLOUT_CHANNEL" == tip ]] || fail "Tip preflight requires a Tip rollout declaration"
+        run_source_preflight
+    )
+}
+
+# Shared source, legal, vendor, installer-launcher and CLI checks. Channel
+# authorization belongs to the explicit wrappers above, never an environment flag.
+run_source_preflight() {
     require_command plutil
     require_command shasum
     require_file "$CONTROL_PLANE_SCRIPTS_DIR/swiftpm_notice_guardrails.sh"
@@ -138,14 +161,15 @@ run_preflight() {
     require_file "$CONTROL_PLANE_SCRIPTS_DIR/patch_keyboard_shortcuts_resource_lookup.sh"
     require_file "$CONTROL_PLANE_SCRIPTS_DIR/patches/keyboardshortcuts-2.3.0-resource-lookup.patch"
     require_file "$CONTROL_PLANE_SCRIPTS_DIR/validate_app_architectures.sh"
+    require_file "$CONTROL_PLANE_SCRIPTS_DIR/validate_macos_runtime_symbols.py"
     require_file "$CONTROL_PLANE_SCRIPTS_DIR/write_app_artifact_manifest.py"
     require_file "$CONTROL_PLANE_SCRIPTS_DIR/codex_runtime_artifact.py"
     require_file "$CODEX_MANIFEST"
     require_file "$ROOT_DIR/ThirdPartyLicenses/codex/LICENSE"
     require_file "$ROOT_DIR/ThirdPartyLicenses/codex/NOTICE"
-    require_file "$ROOT_DIR/ThirdPartyLicenses/codex/ZSH-LICENCE"
     require_file "$CONTROL_PLANE_SCRIPTS_DIR/extract_staged_release.py"
     require_file "$CONTROL_PLANE_SCRIPTS_DIR/validate_staged_release.sh"
+    require_file "$CONTROL_PLANE_SCRIPTS_DIR/validate_sparkle_installer_launcher.py"
     require_file "$RUN_WITHOUT_GITHUB_TOKENS"
     require_file "$CONTROL_PLANE_SCRIPTS_DIR/verify_remote_release_commit.sh"
     require_file "$CONTROL_PLANE_SCRIPTS_DIR/verify_sparkle_vendor.sh"
@@ -153,13 +177,16 @@ run_preflight() {
     require_file "$SIGN_UPDATE"
     require_file "$SPARKLE_FRAMEWORK_INFO"
     require_file "$CONTROL_PLANE_SCRIPTS_DIR/build_identity_transition_pkg.sh"
-    require_dormant_rollout_declaration
 
     local sparkle_version feed_url
     sparkle_version="$(plutil -extract CFBundleShortVersionString raw "$SPARKLE_FRAMEWORK_INFO")"
     feed_url="$(plutil -extract SUFeedURL raw "$ROOT_DIR/AppBundle/Info.plist.template")"
     [[ "$sparkle_version" == "2.9.2" ]] || fail "Expected vendored Sparkle 2.9.2, got $sparkle_version"
     [[ "$feed_url" == "$EXPECTED_FEED_URL" ]] || fail "Expected CE Sparkle feed $EXPECTED_FEED_URL, got $feed_url"
+    python3 "$CONTROL_PLANE_SCRIPTS_DIR/validate_sparkle_installer_launcher.py" \
+        --info-plist "$ROOT_DIR/AppBundle/Info.plist.template" \
+        --entitlements "$ROOT_DIR/AppBundle/RepoPrompt.entitlements.template" \
+        --label "Release source Sparkle installer launcher"
     REPOPROMPT_RELEASE_SOURCE_ROOT="$ROOT_DIR" \
         "$CONTROL_PLANE_SCRIPTS_DIR/verify_sparkle_vendor.sh"
     REPOPROMPT_RELEASE_SOURCE_ROOT="$ROOT_DIR" \
@@ -203,6 +230,7 @@ validate_public_app() {
     local signed_team_identifier="${4:-}"
     "$CONTROL_PLANE_SCRIPTS_DIR/validate_embedded_mcp_helper_layout.sh" "$app_bundle" "$label MCP helper layout"
     "$CONTROL_PLANE_SCRIPTS_DIR/validate_app_architectures.sh" "$app_bundle" "arm64,x86_64" "$label architectures"
+    python3 "$CONTROL_PLANE_SCRIPTS_DIR/validate_macos_runtime_symbols.py" "$app_bundle"
     local codex_verification_args=(
         --manifest "$CODEX_MANIFEST" verify-bundle
         --arch all
@@ -616,24 +644,50 @@ submit_notarization() {
         --timeout "${NOTARYTOOL_TIMEOUT:-30m}"
 }
 
-stage_publish_release() {
+# The secret-free stage runs as five phases so the Publish Release workflow can
+# show each one as its own step. `stage-publish` runs the same phases in the
+# same order in one process; the phases share state only through files on disk
+# (dist/, .build/release, and the Sentry symbol directory).
+require_stage_inputs() {
     sentry_linking_enabled ||
         fail "Official release staging requires REPOPROMPT_ENABLE_SENTRY=1"
     require_env RELEASE_TAG
     require_env RELEASE_COMMIT
     require_command ditto
+}
+
+# Phase 1: the only staging phase that may use a GitHub token.
+stage_verify_source() {
+    require_stage_inputs
     "$CONTROL_PLANE_SCRIPTS_DIR/verify_remote_release_commit.sh" "$RELEASE_TAG" "$RELEASE_COMMIT"
     require_release_tag_matches_metadata
+}
+
+# Phase 2: lockfile-stable dependency resolution, preflight, and a fresh dist/.
+stage_prepare() {
+    require_stage_inputs
     unset GH_TOKEN GITHUB_TOKEN SOURCE_GH_TOKEN
     resolve_without_lockfile_drift
     run_preflight
     prepare_dist
+}
+
+# Phase 3: the long universal (arm64 + x86_64) ad-hoc release build.
+stage_package() {
+    require_stage_inputs
+    unset GH_TOKEN GITHUB_TOKEN SOURCE_GH_TOKEN
     "$RUN_WITHOUT_GITHUB_TOKENS" env -u SIGN_IDENTITY \
         REPOPROMPT_RELEASE_SOURCE_ROOT="$ROOT_DIR" \
         REPOPROMPT_CONTROL_PLANE_SCRIPTS_DIR="$CONTROL_PLANE_SCRIPTS_DIR" \
         REPOPROMPT_ENABLE_SENTRY=1 \
         RELEASE_ALLOW_ADHOC_SIGNING=1 \
         "$CONTROL_PLANE_SCRIPTS_DIR/package_app.sh" release
+}
+
+# Phase 4: validate the packaged app and its Sentry debug symbols.
+stage_validate() {
+    require_stage_inputs
+    unset GH_TOKEN GITHUB_TOKEN SOURCE_GH_TOKEN
     run_preflight
     validate_packaged_legal "$APP_BUNDLE"
     validate_public_app "$APP_BUNDLE" "$BUILD_ARTIFACT_MANIFEST" "Release staging"
@@ -643,6 +697,12 @@ stage_publish_release() {
         "$APP_NAME" \
         "repoprompt-mcp.dSYM" \
         "repoprompt-mcp"
+}
+
+# Phase 5: write the secret-free staged archive and its checksum into dist/.
+stage_archive() {
+    require_stage_inputs
+    unset GH_TOKEN GITHUB_TOKEN SOURCE_GH_TOKEN
     TMP_DIR="$(mktemp -d)"
     local stage_root="$TMP_DIR/release-stage"
     mkdir -p "$stage_root/.build/release"
@@ -667,6 +727,26 @@ stage_publish_release() {
     printf 'Created staged release artifact: %s\n' "$STAGE_ARCHIVE"
 }
 
+stage_publish_release() {
+    stage_verify_source
+    stage_prepare
+    stage_package
+    stage_validate
+    stage_archive
+}
+
+build_notarized_stable_transition_package() {
+    local output="$1"
+    REPOPROMPT_ENABLE_IDENTITY_TRANSITION_PKG=1 \
+        "$CONTROL_PLANE_SCRIPTS_DIR/build_identity_transition_pkg.sh" build \
+        --app "$APP_BUNDLE" --output "$output" --installer-identity "$EXPECTED_INSTALLER_IDENTITY"
+    submit_notarization "$output"
+    REPOPROMPT_ENABLE_IDENTITY_TRANSITION_PKG=1 \
+        "$CONTROL_PLANE_SCRIPTS_DIR/build_identity_transition_pkg.sh" staple "$output"
+    REPOPROMPT_ENABLE_IDENTITY_TRANSITION_PKG=1 \
+        "$CONTROL_PLANE_SCRIPTS_DIR/build_identity_transition_pkg.sh" validate "$output" --expected-app "$APP_BUNDLE"
+}
+
 publish_staged_release() {
     require_command ditto
     require_command gh
@@ -675,6 +755,16 @@ publish_staged_release() {
     verify_publish_inputs
     require_env REPOPROMPT_APPROVED_SOURCE_ROOT
     TMP_DIR="$(mktemp -d)"
+    # Resolve reviewed predecessors before signing/notarization or Sentry mutation.
+    source "$CONTROL_PLANE_SCRIPTS_DIR/release_observation.sh"
+    local predecessor_args=(--declaration "$ROLLOUT_DECLARATION") predecessor_role predecessor_tag predecessor_digest predecessor_channel repository
+    while IFS=$'\t' read -r predecessor_role predecessor_tag predecessor_digest predecessor_channel; do
+        [[ -n "$predecessor_tag" ]] || continue
+        repository="$(python3 -c 'import json,sys; p=json.load(open(sys.argv[1])); print(p["sparkle"]["tipUpdateRepository" if sys.argv[2] == "tip" else "updateRepository"])' "$APPLE_IDENTITY_POLICY" "${predecessor_channel:-stable}")"
+        OBSERVATION_GH_TOKEN="$GH_TOKEN" fetch_observed_rollout_pair "$repository" "$predecessor_tag" "${predecessor_channel:-stable}" "$TMP_DIR/predecessor-$predecessor_role"
+        [[ "$(shasum -a 256 "$TMP_DIR/predecessor-$predecessor_role/manifest.json" | awk '{print $1}')" == "$predecessor_digest" ]] || fail "Predecessor manifest digest mismatch"
+        predecessor_args+=(--predecessor-manifest "$TMP_DIR/predecessor-$predecessor_role/manifest.json")
+    done < <(python3 "$STABLE_ROLLOUT_TOOL" predecessor-values --declaration "$ROLLOUT_DECLARATION")
     preflight_sentry_release_access
 
     [[ -d "$APP_BUNDLE" ]] || fail "Missing secret-free staged app bundle: $APP_BUNDLE"
@@ -702,41 +792,48 @@ publish_staged_release() {
     prepare_sentry_release
     upload_required_sentry_symbols
 
+    local role primary_artifact
+    role="$(python3 "$STABLE_ROLLOUT_TOOL" current-role --declaration "$ROLLOUT_DECLARATION")"
+    primary_artifact="$UPDATE_ZIP"
     local distribution_dir="$TMP_DIR/distribution"
     mkdir -p "$distribution_dir"
     ditto "$APP_BUNDLE" "$distribution_dir/$DISTRIBUTION_APP_BUNDLE_NAME"
-    ditto -c -k --norsrc --keepParent "$distribution_dir/$DISTRIBUTION_APP_BUNDLE_NAME" "$UPDATE_ZIP"
-    validate_distribution_zip "$UPDATE_ZIP" "$FINAL_ARTIFACT_MANIFEST" "Final distribution" "$SIGNING_TEAM_ID"
+    if [[ "$role" == transition ]]; then
+        primary_artifact="$DIST_DIR/$ARCHIVE_BASENAME.pkg"
+        build_notarized_stable_transition_package "$primary_artifact"
+    else
+        ditto -c -k --norsrc --keepParent "$distribution_dir/$DISTRIBUTION_APP_BUNDLE_NAME" "$UPDATE_ZIP"
+        validate_distribution_zip "$UPDATE_ZIP" "$FINAL_ARTIFACT_MANIFEST" "Final distribution" "$SIGNING_TEAM_ID"
 
-    hdiutil create -volname "$DISPLAY_NAME" -srcfolder "$distribution_dir" -ov -format UDZO "$DMG"
-    submit_notarization "$DMG"
-    xcrun stapler staple "$DMG"
-    xcrun stapler validate "$DMG"
+        hdiutil create -volname "$DISPLAY_NAME" -srcfolder "$distribution_dir" -ov -format UDZO "$DMG"
+        submit_notarization "$DMG"
+        xcrun stapler staple "$DMG"
+        xcrun stapler validate "$DMG"
+    fi
 
     local enclosure_signature
     enclosure_signature="$(printf '%s' "$SPARKLE_PRIVATE_KEY" |
-        "$SIGN_UPDATE" --ed-key-file - -p "$UPDATE_ZIP" |
+        "$SIGN_UPDATE" --ed-key-file - -p "$primary_artifact" |
         tr -d '\r\n')"
     [[ -n "$enclosure_signature" ]] || fail "Unable to produce the Sparkle EdDSA signature for the update archive"
     python3 "$STABLE_ROLLOUT_TOOL" generate \
-        --declaration "$ROLLOUT_DECLARATION" \
         --policy "$APPLE_IDENTITY_POLICY" \
         --version-env "$ROOT_DIR/version.env" \
         --release-tag "$RELEASE_TAG" \
         --release-commit "$RELEASE_COMMIT" \
         --migration-phase "${REPOPROMPT_IDENTITY_MIGRATION_PHASE:-disabled}" \
-        --allowed-roles legacy,preparer \
-        --enclosure "$UPDATE_ZIP" \
+        "${predecessor_args[@]}" \
+        --enclosure "$primary_artifact" \
         --enclosure-signature "$enclosure_signature" \
         --app-artifact-manifest "$FINAL_ARTIFACT_MANIFEST" \
         --appcast-output "$APPCAST" \
         --manifest-output "$ROLLOUT_MANIFEST"
 
+    local checksum_extras=("$(basename "$primary_artifact")")
+    [[ "$role" == transition ]] || checksum_extras+=("$(basename "$DMG")")
     (
         cd "$DIST_DIR"
-        shasum -a 256 \
-            "$(basename "$UPDATE_ZIP")" \
-            "$(basename "$DMG")" \
+        shasum -a 256 "${checksum_extras[@]}" \
             "$(basename "$APPCAST")" \
             "$(basename "$FINAL_ARTIFACT_MANIFEST")" \
             "$(basename "$ROLLOUT_MANIFEST")" \
@@ -746,8 +843,7 @@ publish_staged_release() {
     "$CONTROL_PLANE_SCRIPTS_DIR/verify_remote_release_commit.sh" "$RELEASE_TAG" "$RELEASE_COMMIT"
     local release_args=(
         "$RELEASE_TAG"
-        "$UPDATE_ZIP"
-        "$DMG"
+        "$primary_artifact"
         "$APPCAST"
         "$CHECKSUMS"
         "$FINAL_ARTIFACT_MANIFEST"
@@ -760,6 +856,7 @@ publish_staged_release() {
         --draft
         --target "$RELEASE_COMMIT"
     )
+    [[ "$role" == transition ]] || release_args+=("$DMG")
     local existing_release_state=""
     if existing_release_state="$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null)"; then
         fail "GitHub release $RELEASE_TAG already exists (isDraft=$existing_release_state). Refusing to repeat publish-staged; inspect the existing release, then run release.sh finalize-sentry to idempotently recover Sentry finalization."
@@ -776,10 +873,16 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
     case "$MODE" in
         sync-cli-version) sync_mcp_cli_version ;;
         preflight) run_preflight ;;
+        preflight-tip) run_tip_preflight ;;
         artifact) package_release_candidate ;;
         stage-publish) stage_publish_release ;;
+        stage-verify-source) stage_verify_source ;;
+        stage-prepare) stage_prepare ;;
+        stage-package) stage_package ;;
+        stage-validate) stage_validate ;;
+        stage-archive) stage_archive ;;
         publish-staged) publish_staged_release ;;
         finalize-sentry) recover_sentry_finalization ;;
-        *) fail "Usage: $0 sync-cli-version|preflight|artifact|stage-publish|publish-staged|finalize-sentry" ;;
+        *) fail "Usage: $0 sync-cli-version|preflight|preflight-tip|artifact|stage-publish|stage-verify-source|stage-prepare|stage-package|stage-validate|stage-archive|publish-staged|finalize-sentry" ;;
     esac
 fi

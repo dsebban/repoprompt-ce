@@ -1,59 +1,14 @@
 import Foundation
+import RepoPromptAIContracts
+import RepoPromptDomainRuntime
+import RepoPromptHTTPProviders
 
 /// Per-stream identifier for cancellation.
 public typealias ChatStreamID = UUID
 
-/// Groups all token-usage info so we can extend it later.
-public struct ChatTokenInfo: Codable, Equatable {
-    public let promptTokens: Int?
-    public let completionTokens: Int?
-    public let cost: Double?
-
-    public init(
-        promptTokens: Int? = nil,
-        completionTokens: Int? = nil,
-        cost: Double? = nil
-    ) {
-        self.promptTokens = promptTokens
-        self.completionTokens = completionTokens
-        self.cost = cost
-    }
-}
-
-public enum ChatStreamTerminalOutcome: Sendable, Equatable {
-    case completed
-    case incomplete(reason: String)
-}
-
-/// A normalized provider stream event. A terminal outcome exists only when the provider explicitly reports completion or incomplete termination; ordinary stream exhaustion remains non-terminal.
-public struct ChatStreamOutput {
-    public let text: String
-    public let reasoning: String?
-    public let tokens: ChatTokenInfo
-    public let terminalOutcome: ChatStreamTerminalOutcome?
-    public let cleanupHandle: ProviderConversationCleanupHandle?
-    public let isTransportActivity: Bool
-
-    public var isFinal: Bool {
-        terminalOutcome == .completed
-    }
-
-    public init(
-        text: String,
-        reasoning: String?,
-        tokens: ChatTokenInfo,
-        terminalOutcome: ChatStreamTerminalOutcome? = nil,
-        cleanupHandle: ProviderConversationCleanupHandle? = nil,
-        isTransportActivity: Bool = false
-    ) {
-        self.text = text
-        self.reasoning = reasoning
-        self.tokens = tokens
-        self.terminalOutcome = terminalOutcome
-        self.cleanupHandle = cleanupHandle
-        self.isTransportActivity = isTransportActivity
-    }
-}
+public typealias ChatTokenInfo = RepoPromptDomainRuntime.ChatTokenInfo
+public typealias ChatStreamTerminalOutcome = RepoPromptDomainRuntime.ChatStreamTerminalOutcome
+public typealias ChatStreamOutput = RepoPromptDomainRuntime.ChatStreamOutput
 
 struct PartialBuffer {
     var chunks: [String] = []
@@ -620,7 +575,7 @@ public class AIQueriesService {
         }
     }
 
-    func testOpenAIAPI(with apiKey: String? = nil, baseURL: String? = nil) async throws -> Bool {
+    func testOpenAIAPI(with apiKey: String? = nil, baseURL: String? = nil, httpCredentialConsentEndpoint: String? = nil) async throws -> Bool {
         let key: String? = if let apiKey {
             apiKey
         } else {
@@ -633,16 +588,21 @@ public class AIQueriesService {
         let overrideRaw = baseURL ?? UserDefaults.standard.string(forKey: "customBaseURLOpenAI")
         let split = OpenAIURLHelper.splitBaseURLAndVersion(overrideRaw)
         let base = split.base
+        if let overrideRaw, !overrideRaw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, base == nil {
+            throw ProviderEndpointConsent.ValidationError.invalidEndpoint
+        }
         // If a version is present in the override string, prefer it; otherwise look for stored override
         let storedVersion = UserDefaults.standard.string(forKey: "customOpenAIVersionOverride")
         let version = split.version ?? storedVersion
 
         // Build a one-off provider that uses the override + version
         let provider = OpenAIProvider(
+            host: OpenAIProviderAppHost(),
             apiKey: key,
             baseURL: base,
             configuredMaxTokens: nil,
-            overrideVersion: version
+            overrideVersion: version,
+            httpCredentialConsentEndpoint: baseURL == nil ? UserDefaults.standard.string(forKey: "openAIHTTPConsentEndpoint") : httpCredentialConsentEndpoint
         )
         return try await withTimeout(seconds: 30) { try await provider.testAPIKey() }
     }
@@ -750,13 +710,13 @@ public class AIQueriesService {
         } else {
             try await keyManager.getAPIKey(for: .zAI) ?? ""
         }
-        let provider = ZAIProvider(apiKey: key, endpoint: .codingPlan)
+        let provider = ZAIProvider(host: OpenAIProviderAppHost(), apiKey: key, endpoint: .codingPlan)
         let hasCodingPlanAccess = try await withTimeout(seconds: 30) { try await provider.testAPIKey(model: .zaiGLM47) }
         if hasCodingPlanAccess {
             return true
         }
 
-        let generalProvider = ZAIProvider(apiKey: key, endpoint: .generalAPI)
+        let generalProvider = ZAIProvider(host: OpenAIProviderAppHost(), apiKey: key, endpoint: .generalAPI)
         let hasGeneralAccess = try await withTimeout(seconds: 30) { try await generalProvider.testAPIKey() }
         if hasGeneralAccess {
             throw AIProviderError.invalidConfiguration(
@@ -784,12 +744,13 @@ public class AIQueriesService {
 
     struct TimeoutError: Error {}
 
-    func testCustomProviderAPI(url: String, apiKey: String, model: String) async throws -> Bool {
+    func testCustomProviderAPI(url: String, apiKey: String, model: String, httpCredentialConsentEndpoint: String? = nil) async throws -> Bool {
         try await OpenAIProvider.testCustomProviderAPI(
             url: url,
             apiKey: apiKey,
             model: model,
-            timeout: 30.0
+            timeout: 30.0,
+            httpCredentialConsentEndpoint: httpCredentialConsentEndpoint
         )
     }
 }
@@ -808,7 +769,8 @@ extension OpenAIProvider {
         url: String,
         apiKey: String,
         model: String,
-        timeout: TimeInterval = 8.0
+        timeout: TimeInterval = 8.0,
+        httpCredentialConsentEndpoint: String? = nil
     ) async throws -> Bool {
         // ── 1. Normalize and split base + version ────────────────────────────────
         let split = OpenAIURLHelper.splitBaseURLAndVersion(url)
@@ -818,10 +780,12 @@ extension OpenAIProvider {
 
         // ── 2. Spin-up a throw-away provider with optional overrideVersion ───
         let provider = OpenAIProvider(
+            host: OpenAIProviderAppHost(),
             apiKey: apiKey,
             baseURL: baseURL,
             configuredMaxTokens: 16, // keep the test cheap
-            overrideVersion: split.version
+            overrideVersion: split.version,
+            httpCredentialConsentEndpoint: httpCredentialConsentEndpoint
         )
 
         // ── 3. Perform a tiny completion call ───────────────────────────────

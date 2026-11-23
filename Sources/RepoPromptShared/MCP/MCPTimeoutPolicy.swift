@@ -141,11 +141,18 @@ public enum MCPTimeoutPolicy {
     /// Long-running tools whose provider/run cancellation contract is authoritative.
     public static let cliDefaultUnboundedToolNames: Set<String> = [
         "ask_oracle",
+        "oracle_send",
         "context_builder"
     ]
     /// Extra time after a caller-requested server-side wait for response encoding
     /// and transport delivery before the CLI cancels the request.
     public static let cliSemanticWaitResponseMarginSeconds: TimeInterval = .init(responseSendDeadlineSeconds)
+
+    /// Bounds queueing behind another bootstrap, not end-to-end agent_run execution (#1583).
+    public static let headlessAgentConnectionAcquireDeadlineSeconds: TimeInterval = 120
+    public static let headlessAgentConnectionAcquireDeadline: Duration = .seconds(
+        headlessAgentConnectionAcquireDeadlineSeconds
+    )
 
     /// Factory default for otherwise-quiet RP-managed subagent lifecycle waits
     /// (start post-launch, wait, steer-and-wait). Not a startup, execution, or notification interval.

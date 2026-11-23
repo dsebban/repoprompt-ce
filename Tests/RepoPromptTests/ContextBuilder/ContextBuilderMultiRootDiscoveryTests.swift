@@ -1,11 +1,184 @@
 import Foundation
 import MCP
+import RepoPromptAIContracts
 @testable import RepoPromptApp
+import RepoPromptSettingsCore
+@testable import RepoPromptWorkspaceContext
+import RepoPromptWorkspaceCore
 import XCTest
 
 #if DEBUG
     @MainActor
     final class ContextBuilderMultiRootDiscoveryTests: XCTestCase {
+        func testMissingOracleRejectsPlanBeforeDiscoveryAndOffersContextOnlyFallback() async throws {
+            try await ContextBuilderMultiRootDiscoveryDriver.withDriver(routedRuntime: true) { driver in
+                let settings = GlobalSettingsStore.shared
+                let previousExposure = settings.mcpShowModelPresets()
+                settings.setMCPShowModelPresets(false, commit: false)
+                defer { settings.setMCPShowModelPresets(previousExposure, commit: false) }
+
+                settings.setWorkspaceAgentModelsProfile(workspaceID: driver.fixture.workspace.id, profile: .init(
+                    contextBuilderAgentRaw: AgentProviderKind.claudeCode.rawValue
+                ))
+                XCTAssertNil(settings.effectiveAgentModelsProfile(workspaceID: driver.fixture.workspace.id).planningModelRaw)
+                let context = try await driver.resolve()
+                let parent = try await driver.connectInvokingAgent(context)
+                let rejected = try await driver.fixture.perform("missing Oracle rejection") {
+                    try await driver.invoke(using: parent, responseType: "plan")
+                }
+                let error = ContextBuilderMultiRootDiscoveryDriver.text(rejected)
+                XCTAssertEqual(rejected.isError, true, error)
+                XCTAssertTrue(error.contains("[-32602] Invalid params:"), error)
+                XCTAssertTrue(error.contains("omit response_type, oracle_preset, and export_response"), error)
+                XCTAssertEqual(driver.constructed, 0, "Oracle admission must fail before discovery starts")
+
+                driver.streamBody = { runID in
+                    let child = try await driver.connectChild(runID: runID)
+                    try await driver.discover(using: child, loadUnrelatedRoot: false)
+                }
+                let contextOnly = try await driver.fixture.perform("context-only fallback") {
+                    try await parent.client.callTool(name: "context_builder", arguments: [
+                        "instructions": .string("Collect context for the plan"), "_rawJSON": .bool(true)
+                    ])
+                }
+                XCTAssertNotEqual(contextOnly.isError, true, ContextBuilderMultiRootDiscoveryDriver.text(contextOnly))
+                XCTAssertEqual(driver.constructed, 1)
+                let committed = try XCTUnwrap(driver.committed)
+                try await driver.assertReleased(runID: committed.nestedRunID)
+            }
+        }
+
+        func testAgentModePromptQualifiesContextBuilderOracleResponses() {
+            let prompt = SystemPromptService.agentModePrompt()
+            XCTAssertTrue(prompt.contains("require a configured Oracle model or an exposed compatible Model Preset"))
+            XCTAssertTrue(prompt.contains("If Oracle is unavailable, gather context with `context_builder` without a `response_type`"))
+        }
+
+        func testActualContextBuilderReviewPackagesSiblingRootsOrReturnsLocalizedOwnershipRefusal() async throws {
+            for isGit in [true, false] {
+                try await ContextBuilderMultiRootDiscoveryDriver.withDriver(routedRuntime: true) { driver in
+                    let git = try ReviewGitRepositoryFixture(parentDirectory: driver.fixture.base)
+                    if isGit {
+                        try git.initializeRepository(at: driver.fixture.base)
+                        try git.stage("A/README.md", at: driver.fixture.base)
+                        try git.stage("B/README.md", at: driver.fixture.base)
+                        try git.write("original", to: "A/other.md", at: driver.fixture.base)
+                        try git.stage("A/other.md", at: driver.fixture.base)
+                        try git.commit("Initial review fixture", at: driver.fixture.base)
+                        try git.write("fixture SELECTED_A_REVIEW", to: "A/README.md", at: driver.fixture.base)
+                        try git.write("fixture SELECTED_B_REVIEW", to: "B/README.md", at: driver.fixture.base)
+                        try git.write("UNSELECTED_REVIEW_SENTINEL", to: "A/other.md", at: driver.fixture.base)
+                    }
+                    let settings = GlobalSettingsStore.shared
+                    settings.setWorkspaceAgentModelsProfile(workspaceID: driver.fixture.workspace.id, profile: .init(
+                        planningModelRaw: AIModel.gpt54Mini.rawValue
+                    ))
+                    driver.window.apiSettingsViewModel.openAIApiKey = "test-key"
+                    driver.window.apiSettingsViewModel.isOpenAIKeyValid = true
+                    var packages: [String] = []
+                    let oracle = driver.window.oracleViewModel
+                    oracle.setOraclePostPackagingTransportOverrideForTesting { message, _ in
+                        packages.append(ContextBuilderFrozenOraclePack.render(message))
+                        return (UUID(), AsyncThrowingStream<ChatStreamOutput, Error> { continuation in
+                            continuation.yield(ChatStreamOutput(text: "REVIEW_COMPLETE", reasoning: nil, tokens: ChatTokenInfo(), terminalOutcome: .completed))
+                            continuation.finish()
+                        })
+                    }
+                    defer { oracle.setOraclePostPackagingTransportOverrideForTesting(nil) }
+                    let context = try await driver.resolve()
+                    let parent = try await driver.connectInvokingAgent(context)
+                    driver.streamBody = { runID in
+                        let child = try await driver.connectChild(runID: runID)
+                        try await driver.discover(using: child, loadUnrelatedRoot: false)
+                    }
+                    let reply = try await driver.fixture.perform("registered review outcome") {
+                        try await driver.invoke(using: parent, responseType: "review")
+                    }
+                    let text = ContextBuilderMultiRootDiscoveryDriver.text(reply)
+                    if isGit {
+                        XCTAssertNotEqual(reply.isError, true, text)
+                        XCTAssertEqual(packages.count, 1, text)
+                        let package = try XCTUnwrap(packages.first)
+                        XCTAssertTrue(package.contains("diff --git a/A/README.md b/A/README.md"), package)
+                        XCTAssertTrue(package.contains("diff --git a/B/README.md b/B/README.md"), package)
+                        XCTAssertTrue(package.contains("+fixture SELECTED_A_REVIEW"), package)
+                        XCTAssertTrue(package.contains("+fixture SELECTED_B_REVIEW"), package)
+                        XCTAssertFalse(package.contains("UNSELECTED_REVIEW_SENTINEL"))
+                    } else {
+                        XCTAssertEqual(reply.isError, true, text)
+                        XCTAssertTrue(text.contains("[-32602] Invalid params:"), text)
+                        XCTAssertTrue(text.contains(ContextBuilderReviewTargetUnavailableReason.nonGitSelection(count: 2).localizedDescription), text)
+                        XCTAssertFalse(text.contains("nonGitSelection("), text)
+                        XCTAssertFalse(text.contains(driver.fixture.base.path), text)
+                        XCTAssertTrue(packages.isEmpty)
+                    }
+                    let committed = try XCTUnwrap(driver.committed)
+                    try await driver.assertReleased(runID: committed.nestedRunID)
+                }
+            }
+        }
+
+        func testActualContextBuilderReviewRefusesAutomaticDiffAuthorizationFailureBeforeTransport() async throws {
+            try await ContextBuilderMultiRootDiscoveryDriver.withDriver(routedRuntime: true) { driver in
+                let git = try ReviewGitRepositoryFixture(parentDirectory: driver.fixture.base)
+                try git.initializeRepository(at: driver.fixture.base)
+                try git.stage("A/README.md", at: driver.fixture.base)
+                try git.stage("B/README.md", at: driver.fixture.base)
+                try git.commit("Initial authorization fixture", at: driver.fixture.base)
+                try git.write("fixture SELECTED_REVIEW_CHANGE", to: "A/README.md", at: driver.fixture.base)
+                GlobalSettingsStore.shared.setWorkspaceAgentModelsProfile(workspaceID: driver.fixture.workspace.id, profile: .init(
+                    planningModelRaw: AIModel.gpt54Mini.rawValue
+                ))
+                driver.window.apiSettingsViewModel.openAIApiKey = "test-key"
+                driver.window.apiSettingsViewModel.isOpenAIKeyValid = true
+                let oracle = driver.window.oracleViewModel
+                let store = driver.files.workspaceFileContextStore
+                var diffRequestCount = 0
+                var transportCount = 0
+                oracle.promptViewModel.setAutomaticReviewGitDiffProviderOverrideForTesting { request in
+                    diffRequestCount += 1
+                    if case let .finalized(authorization) = request.source {
+                        let reason = await ContextBuilderReviewTargetResolver().revalidate(authorization.target, store: store)
+                        XCTAssertNil(reason, "The injected diff failure must not depend on stale root authority")
+                    } else {
+                        XCTFail("Expected finalized review authorization")
+                    }
+                    return AutomaticReviewGitDiffResult(
+                        text: nil, completeness: .failed, outcomes: [], pathIssues: [],
+                        authorizationFailure: .staleWorkspaceRoot
+                    )
+                }
+                oracle.setOraclePostPackagingTransportOverrideForTesting { _, _ in
+                    transportCount += 1
+                    return (UUID(), AsyncThrowingStream<ChatStreamOutput, Error> { continuation in
+                        continuation.yield(ChatStreamOutput(text: "UNEXPECTED_REVIEW", reasoning: nil, tokens: ChatTokenInfo(), terminalOutcome: .completed))
+                        continuation.finish()
+                    })
+                }
+                defer {
+                    oracle.promptViewModel.setAutomaticReviewGitDiffProviderOverrideForTesting(nil)
+                    oracle.setOraclePostPackagingTransportOverrideForTesting(nil)
+                }
+                let context = try await driver.resolve()
+                let parent = try await driver.connectInvokingAgent(context)
+                driver.streamBody = { runID in
+                    let child = try await driver.connectChild(runID: runID)
+                    try await driver.discover(using: child, loadUnrelatedRoot: false)
+                }
+                let reply = try await driver.fixture.perform("registered diff authorization refusal") {
+                    try await driver.invoke(using: parent, responseType: "review")
+                }
+                let text = ContextBuilderMultiRootDiscoveryDriver.text(reply)
+                XCTAssertEqual(diffRequestCount, 1)
+                XCTAssertEqual(reply.isError, true, text)
+                XCTAssertTrue(text.contains("[-32602] Invalid params:"), text)
+                XCTAssertTrue(text.contains(ContextBuilderReviewTargetUnavailableReason.staleWorkspaceRoot.localizedDescription), text)
+                XCTAssertEqual(transportCount, 0, "A refused diff must never reach Oracle transport")
+                let committed = try XCTUnwrap(driver.committed)
+                try await driver.assertReleased(runID: committed.nestedRunID)
+            }
+        }
+
         func testActualSocketMultiRootDiscoveryCommitsRoutedSelectionAndPrompt() async throws {
             try await ContextBuilderMultiRootDiscoveryDriver.withDriver(rootNames: ["A", "B", "Unrelated"], routedRuntime: true) { driver in
                 let context = try await driver.resolve()
@@ -16,7 +189,7 @@ import XCTest
                 ))
                 driver.streamBody = { runID in
                     let connection = try await driver.connectChild(runID: runID)
-                    let binding = driver.window.mcpServer.connectionBindingSnapshot(forConnection: connection.connectionID)
+                    let binding = driver.window.mcpServer.connectionBindingSnapshot(route: driver.window.mcpServer.routeResources, forConnection: connection.connectionID)
                     XCTAssertEqual(binding.runID, runID)
                     XCTAssertEqual(binding.workspaceID, driver.fixture.workspace.id)
                     try await driver.discover(using: connection)
@@ -1592,6 +1765,878 @@ import XCTest
                     storage.append(event)
                     lock.unlock()
                 }
+            }
+        }
+
+        // MARK: - Worktree-bound nested discovery authority
+
+        func testActualSocketFullyBoundDiscoveryReadsWorktree() async throws {
+            try await ContextBuilderMultiRootDiscoveryDriver.withDriver(
+                rootNames: ["A", "Worktree"], routedRuntime: true, readmeContent: BoundSentinel.canonical,
+                configuration: { Array($0.prefix(1)) }
+            ) { driver in
+                let paths = driver.fixture.rootPaths
+                let discovery = try await self.prepareBoundDiscovery(driver, worktreeIndex: 1, retainedCanonicalPaths: [])
+                let ledger = BoundCallbackLedger()
+                self.installBoundStreamBody(driver, ledger: ledger) { runID in
+                    let child = try await driver.connectChild(runID: runID)
+                    try self.assertNestedFrozenState(driver, child: child, discovery: discovery, runID: runID)
+                    let readme = try await self.readFile(child, path: paths[0] + "/README.md")
+                    try self.assertReadSucceeded(readme, contains: BoundSentinel.worktree, excludes: BoundSentinel.canonical)
+                    ledger.toolCalls += 1
+                    let only = try await self.readFile(child, path: paths[0] + "/" + BoundSentinel.worktreeOnlyFile)
+                    try self.assertReadSucceeded(only, contains: BoundSentinel.worktreeOnlyContent, excludes: BoundSentinel.canonical)
+                    ledger.toolCalls += 1
+                    try await self.assertWorktreeSearchAndTree(child, expectedRootCount: 1, ledger: ledger)
+                    let after = try driver.promotedSnapshot(for: child)
+                    XCTAssertEqual(after.frozenLookupContext, discovery.context.lookupContext, "Stable binding revoked nested scope")
+                    XCTAssertNil(after.frozenFileToolAuthority)
+                }
+                let completion = try await driver.fixture.perform("fully bound nested discovery") {
+                    try await driver.run(discovery.context, authority: discovery.authority)
+                }
+                XCTAssertEqual(completion.terminalDisposition, .completed)
+                try self.assertBoundCommitSafety(completion, driver: driver)
+                try await self.assertBoundRunSettled(driver, completion: completion, ledger: ledger, toolCalls: 4)
+            }
+        }
+
+        func testActualSocketMixedBoundDiscoveryReadsWorktreeAndCanonicalSibling() async throws {
+            try await ContextBuilderMultiRootDiscoveryDriver.withDriver(
+                rootNames: ["A", "B", "Worktree"], routedRuntime: true, readmeContent: BoundSentinel.canonical
+            ) { driver in
+                let paths = driver.fixture.rootPaths
+                let discovery = try await self.prepareBoundDiscovery(driver, worktreeIndex: 2, retainedCanonicalPaths: [paths[1]])
+                let ledger = BoundCallbackLedger()
+                self.installBoundStreamBody(driver, ledger: ledger) { runID in
+                    let child = try await driver.connectChild(runID: runID)
+                    try self.assertNestedFrozenState(driver, child: child, discovery: discovery, runID: runID)
+                    let bound = try await self.readFile(child, path: paths[0] + "/README.md")
+                    try self.assertReadSucceeded(bound, contains: BoundSentinel.worktree, excludes: BoundSentinel.canonical)
+                    ledger.toolCalls += 1
+                    let sibling = try await self.readFile(child, path: paths[1] + "/README.md")
+                    try self.assertReadSucceeded(sibling, contains: BoundSentinel.canonical, excludes: BoundSentinel.worktree)
+                    ledger.toolCalls += 1
+                    try await self.assertWorktreeSearchAndTree(child, expectedRootCount: 2, ledger: ledger)
+                    let after = try driver.promotedSnapshot(for: child)
+                    XCTAssertEqual(after.frozenLookupContext, discovery.context.lookupContext, "Stable binding revoked nested scope")
+                    XCTAssertNil(after.frozenFileToolAuthority)
+                }
+                let completion = try await driver.fixture.perform("mixed bound nested discovery") {
+                    try await driver.run(discovery.context, authority: discovery.authority)
+                }
+                XCTAssertEqual(completion.terminalDisposition, .completed)
+                try self.assertBoundCommitSafety(completion, driver: driver)
+                try await self.assertBoundRunSettled(driver, completion: completion, ledger: ledger, toolCalls: 4)
+            }
+        }
+
+        func testActualSocketBoundDiscoveryRejectsSamePathRootReplacement() async throws {
+            try await ContextBuilderMultiRootDiscoveryDriver.withDriver(
+                rootNames: ["A", "B", "Worktree"], routedRuntime: true, readmeContent: BoundSentinel.canonical
+            ) { driver in
+                let paths = driver.fixture.rootPaths
+                let discovery = try await self.prepareBoundDiscovery(driver, worktreeIndex: 2, retainedCanonicalPaths: [paths[1]])
+                let ledger = BoundCallbackLedger()
+                self.installBoundStreamBody(driver, ledger: ledger) { runID in
+                    let child = try await driver.connectChild(runID: runID)
+                    try self.assertNestedFrozenState(driver, child: child, discovery: discovery, runID: runID)
+                    let store = driver.files.workspaceFileContextStore
+                    let originalB = try XCTUnwrap(discovery.logicalCatalog.first { $0.standardizedFullPath == paths[1] })
+                    await store.unloadRoot(id: originalB.id)
+                    try BoundSentinel.replacement.write(toFile: paths[1] + "/README.md", atomically: true, encoding: .utf8)
+                    let reloaded = try await store.loadRoot(path: paths[1], kind: .primaryWorkspace)
+                    XCTAssertNotEqual(reloaded.id, originalB.id, "Same-path reload must mint a new root identity")
+                    XCTAssertEqual(reloaded.standardizedFullPath, originalB.standardizedFullPath)
+                    let live = await store.rootRefs(scope: .visibleWorkspace)
+                    XCTAssertEqual(
+                        Set(live.map(\.id)),
+                        Set(discovery.logicalCatalog.map(\.id)).subtracting([originalB.id]).union([reloaded.id])
+                    )
+                    let read = try await self.readFile(child, path: paths[1] + "/README.md")
+                    self.assertReadDenied(read, path: paths[1] + "/README.md", failure: .superseded)
+                    ledger.toolCalls += 1
+                    XCTAssertNil(try driver.promotedSnapshot(for: child).frozenLookupContext, "Root replacement must revoke nested scope")
+                }
+                let completion = try await driver.fixture.perform("bound same-path replacement") {
+                    try await driver.run(discovery.context, authority: discovery.authority)
+                }
+                XCTAssertEqual(completion.terminalDisposition, .completed)
+                try self.assertBoundCommitSafety(completion, driver: driver, deniedPaths: [paths[1] + "/README.md"])
+                try await self.assertBoundRunSettled(driver, completion: completion, ledger: ledger, toolCalls: 1)
+            }
+        }
+
+        func testActualSocketBoundDiscoveryRevokesOnAdditionalRootAndCannotRecover() async throws {
+            try await ContextBuilderMultiRootDiscoveryDriver.withDriver(
+                rootNames: ["A", "B", "Worktree", "Unrelated"], routedRuntime: true, readmeContent: BoundSentinel.canonical
+            ) { driver in
+                let paths = driver.fixture.rootPaths
+                let discovery = try await self.prepareBoundDiscovery(driver, worktreeIndex: 2, retainedCanonicalPaths: [paths[1]])
+                let ledger = BoundCallbackLedger()
+                self.installBoundStreamBody(driver, ledger: ledger) { runID in
+                    let child = try await driver.connectChild(runID: runID)
+                    try self.assertNestedFrozenState(driver, child: child, discovery: discovery, runID: runID)
+                    let store = driver.files.workspaceFileContextStore
+                    let unrelated = try await store.loadRoot(path: paths[3], kind: .primaryWorkspace)
+                    let grown = await store.rootRefs(scope: .visibleWorkspace)
+                    XCTAssertEqual(Set(grown.map(\.id)), Set(discovery.logicalCatalog.map(\.id)).union([unrelated.id]))
+                    let first = try await self.readFile(child, path: paths[0] + "/README.md")
+                    self.assertReadDenied(first, path: paths[0] + "/README.md", failure: .superseded)
+                    ledger.toolCalls += 1
+                    XCTAssertNil(try driver.promotedSnapshot(for: child).frozenLookupContext, "Catalog addition must revoke nested scope")
+
+                    await store.unloadRoot(id: unrelated.id)
+                    let restored = await store.rootRefs(scope: .visibleWorkspace)
+                    XCTAssertEqual(Set(restored), discovery.logicalCatalog, "Original logical catalog must be restored exactly")
+                    _ = try await driver.manager.awaitWorkspaceSearchReadiness(timeout: .seconds(5), admission: .rootCatalog)
+                    let retry = try await self.readFile(child, path: paths[0] + "/README.md")
+                    self.assertReadDenied(retry, path: paths[0] + "/README.md", failure: .superseded)
+                    ledger.toolCalls += 1
+                    XCTAssertNil(try driver.promotedSnapshot(for: child).frozenLookupContext, "Restored catalog must not restore authority")
+                }
+                let completion = try await driver.fixture.perform("bound catalog addition") {
+                    try await driver.run(discovery.context, authority: discovery.authority)
+                }
+                XCTAssertEqual(completion.terminalDisposition, .completed)
+                try self.assertBoundCommitSafety(completion, driver: driver, deniedPaths: [paths[0] + "/README.md"])
+                try await self.assertBoundRunSettled(driver, completion: completion, ledger: ledger, toolCalls: 2)
+            }
+        }
+
+        func testActualSocketBoundDiscoveryRevokesWhenBoundLogicalRootUnloads() async throws {
+            try await ContextBuilderMultiRootDiscoveryDriver.withDriver(
+                rootNames: ["A", "B", "Worktree"], routedRuntime: true, readmeContent: BoundSentinel.canonical
+            ) { driver in
+                let paths = driver.fixture.rootPaths
+                let discovery = try await self.prepareBoundDiscovery(driver, worktreeIndex: 2, retainedCanonicalPaths: [paths[1]])
+                let ledger = BoundCallbackLedger()
+                self.installBoundStreamBody(driver, ledger: ledger) { runID in
+                    let child = try await driver.connectChild(runID: runID)
+                    try self.assertNestedFrozenState(driver, child: child, discovery: discovery, runID: runID)
+                    let store = driver.files.workspaceFileContextStore
+                    let logicalA = try XCTUnwrap(discovery.logicalCatalog.first { $0.standardizedFullPath == paths[0] })
+                    await store.unloadRoot(id: logicalA.id)
+                    let live = await store.rootRefs(scope: .visibleWorkspace)
+                    XCTAssertEqual(Set(live), discovery.logicalCatalog.subtracting([logicalA]))
+                    XCTAssertEqual(live.map(\.standardizedFullPath), [paths[1]])
+                    let records = await store.roots()
+                    XCTAssertTrue(records.contains { $0.id == discovery.physicalRoot.id && $0.kind == .sessionWorktree })
+                    var isDirectory: ObjCBool = false
+                    XCTAssertTrue(FileManager.default.fileExists(atPath: paths[2], isDirectory: &isDirectory) && isDirectory.boolValue)
+                    let read = try await self.readFile(child, path: paths[0] + "/README.md")
+                    self.assertReadDenied(read, path: paths[0] + "/README.md", failure: .superseded)
+                    ledger.toolCalls += 1
+                    XCTAssertNil(try driver.promotedSnapshot(for: child).frozenLookupContext, "Bound logical unload must revoke nested scope")
+                }
+                let completion = try await driver.fixture.perform("bound logical root unload") {
+                    try await driver.run(discovery.context, authority: discovery.authority)
+                }
+                XCTAssertEqual(completion.terminalDisposition, .completed)
+                try self.assertBoundCommitSafety(completion, driver: driver, deniedPaths: [paths[0] + "/README.md"])
+                try await self.assertBoundRunSettled(driver, completion: completion, ledger: ledger, toolCalls: 1)
+            }
+        }
+
+        func testActualSocketBoundDiscoveryRevokesCatalogChangeAfterRootCapture() async throws {
+            try await ContextBuilderMultiRootDiscoveryDriver.withDriver(
+                rootNames: ["A", "B", "Worktree", "Unrelated"], routedRuntime: true, readmeContent: BoundSentinel.canonical
+            ) { driver in
+                let paths = driver.fixture.rootPaths
+                let discovery = try await self.prepareBoundDiscovery(driver, worktreeIndex: 2, retainedCanonicalPaths: [paths[1]])
+                let ledger = BoundCallbackLedger()
+                self.installBoundStreamBody(driver, ledger: ledger) { runID in
+                    let child = try await driver.connectChild(runID: runID)
+                    try self.assertNestedFrozenState(driver, child: child, discovery: discovery, runID: runID)
+                    let manager = driver.manager
+                    let store = driver.files.workspaceFileContextStore
+                    let ticket = try await manager.awaitWorkspaceSearchReadiness(timeout: .seconds(5), admission: .rootCatalog)
+                    let originalCatalog = await Set(store.rootRefs(scope: .visibleWorkspace))
+                    XCTAssertEqual(originalCatalog, discovery.logicalCatalog)
+                    let configuredPaths = manager.workspace(withID: driver.fixture.workspace.id)?.repoPaths
+
+                    // One-shot: clears itself on entry, so only the target read can be held here.
+                    let gate = driver.fixture.makeGate()
+                    let progressed = XCTestExpectation(description: "post-capture hook entered or target read finished")
+                    progressed.assertForOverFulfill = false
+                    var hookEntries = 0
+                    manager.setWorkspaceRootCatalogDidCaptureRootsHandlerForTesting { [weak manager] in
+                        manager?.setWorkspaceRootCatalogDidCaptureRootsHandlerForTesting(nil)
+                        hookEntries += 1
+                        progressed.fulfill()
+                        await gate.wait()
+                    }
+                    let readDone = XCTestExpectation(description: "post-capture target read finished")
+                    var readResult: Result<BoundReadOutcome, Error>?
+                    driver.fixture.startOwnedTask {
+                        do { readResult = try await .success(self.readFile(child, path: paths[0] + "/README.md")) }
+                        catch { readResult = .failure(error) }
+                        progressed.fulfill()
+                        readDone.fulfill()
+                    }
+                    try await driver.fixture.awaitGateEvent(progressed)
+                    XCTAssertEqual(hookEntries, 1, "Target read did not reach the post-root-capture point")
+                    var unrelatedID: UUID?
+                    if hookEntries == 1 {
+                        let unrelated = try await store.loadRoot(path: paths[3], kind: .primaryWorkspace)
+                        unrelatedID = unrelated.id
+                        let grown = await store.rootRefs(scope: .visibleWorkspace)
+                        XCTAssertEqual(Set(grown.map(\.id)), Set(originalCatalog.map(\.id)).union([unrelated.id]))
+                        XCTAssertEqual(manager.workspace(withID: driver.fixture.workspace.id)?.repoPaths, configuredPaths)
+                        let held = try driver.promotedSnapshot(for: child)
+                        XCTAssertEqual(held.runID, runID)
+                        XCTAssertEqual(held.activeAgentSessionID, discovery.context.parentAgentSessionID)
+                        XCTAssertEqual(held.frozenLookupContext, discovery.context.lookupContext)
+                        XCTAssertNoThrow(try manager.validateWorkspaceSearchReadiness(ticket, admission: .rootCatalog))
+                    }
+                    gate.release()
+                    try await driver.fixture.awaitGateEvent(readDone)
+                    let read = try XCTUnwrap(readResult).get()
+                    self.assertReadDenied(read, path: paths[0] + "/README.md", failure: .superseded)
+                    ledger.toolCalls += 1
+                    XCTAssertNil(try driver.promotedSnapshot(for: child).frozenLookupContext, "Post-capture catalog change must revoke nested scope")
+                    if let unrelatedID { await store.unloadRoot(id: unrelatedID) }
+                    let restored = await store.rootRefs(scope: .visibleWorkspace)
+                    XCTAssertEqual(Set(restored), originalCatalog, "Original logical catalog must be restored before callback completion")
+                    manager.setWorkspaceRootCatalogDidCaptureRootsHandlerForTesting(nil)
+                }
+                let completion = try await driver.fixture.perform("bound post-capture catalog change") {
+                    try await driver.run(discovery.context, authority: discovery.authority)
+                }
+                XCTAssertEqual(completion.terminalDisposition, .completed)
+                try self.assertBoundCommitSafety(completion, driver: driver, deniedPaths: [paths[0] + "/README.md"])
+                try await self.assertBoundRunSettled(driver, completion: completion, ledger: ledger, toolCalls: 1)
+            }
+        }
+
+        func testActualSocketBoundDiscoveryRejectsRetiredWorktreeLifetime() async throws {
+            try await ContextBuilderMultiRootDiscoveryDriver.withDriver(
+                rootNames: ["A", "B", "Worktree"], routedRuntime: true, readmeContent: BoundSentinel.canonical
+            ) { driver in
+                let paths = driver.fixture.rootPaths
+                let discovery = try await self.prepareBoundDiscovery(driver, worktreeIndex: 2, retainedCanonicalPaths: [paths[1]])
+                let ledger = BoundCallbackLedger()
+                self.installBoundStreamBody(driver, ledger: ledger) { runID in
+                    let child = try await driver.connectChild(runID: runID)
+                    try self.assertNestedFrozenState(driver, child: child, discovery: discovery, runID: runID)
+                    let store = driver.files.workspaceFileContextStore
+                    await store.unloadRoot(id: discovery.physicalRoot.id)
+                    let availability = await store.rootScopeAvailability(discovery.scope)
+                    XCTAssertEqual(availability, .sessionWorktreeUnavailable(missingPhysicalRootPaths: [discovery.physicalRoot.standardizedFullPath]))
+                    var isDirectory: ObjCBool = false
+                    XCTAssertTrue(FileManager.default.fileExists(atPath: paths[2], isDirectory: &isDirectory) && isDirectory.boolValue)
+                    let live = await store.rootRefs(scope: .visibleWorkspace)
+                    XCTAssertEqual(Set(live), discovery.logicalCatalog, "Physical retirement must leave the logical catalog unchanged")
+                    let read = try await self.readFile(child, path: paths[0] + "/README.md")
+                    self.assertReadDenied(read, path: paths[0] + "/README.md", failure: .worktreeScopeUnavailable)
+                    ledger.toolCalls += 1
+                    XCTAssertEqual(
+                        try driver.promotedSnapshot(for: child).frozenLookupContext, discovery.context.lookupContext,
+                        "Physical lifetime failure must not revoke the catalog-valid nested scope"
+                    )
+                }
+                let completion = try await driver.fixture.perform("bound retired worktree lifetime") {
+                    try await driver.run(discovery.context, authority: discovery.authority)
+                }
+                XCTAssertEqual(completion.terminalDisposition, .completed)
+                try self.assertBoundCommitSafety(completion, driver: driver, deniedPaths: [paths[0] + "/README.md"])
+                try await self.assertBoundRunSettled(driver, completion: completion, ledger: ledger, toolCalls: 1)
+            }
+        }
+
+        private enum BoundSentinel {
+            static let canonical = "CANONICAL_CHECKOUT_SENTINEL"
+            static let worktree = "WORKTREE_CHECKOUT_SENTINEL"
+            static let worktreeOnlyFile = "WORKTREE_ONLY_FILE.md"
+            static let worktreeOnlyContent = "WORKTREE_ONLY_CONTENT_SENTINEL"
+            static let replacement = "REPLACEMENT_SENTINEL_MUST_NOT_LEAK"
+            static let all = [canonical, worktree, worktreeOnlyContent, replacement]
+        }
+
+        private struct BoundDiscovery {
+            let binding: AgentSessionWorktreeBinding
+            let context: ContextBuilderWorkspaceContext
+            let authority: ContextBuilderResolvedRunAuthority
+            /// L: the full captured logical primary-root catalog.
+            let logicalCatalog: Set<WorkspaceRootRef>
+            let physicalRoot: WorkspaceRootRef
+            let scope: WorkspaceLookupRootScope
+        }
+
+        private struct BoundReadOutcome {
+            let reply: ToolResultDTOs.ReadFileReply
+            let text: String
+            let isError: Bool?
+        }
+
+        private enum BoundDiscoveryFailure: Error {
+            case unexpectedToolError(String)
+            case unexpectedRootScope
+        }
+
+        /// Callback entry and successful completion are counted separately: a skipped or
+        /// throwing stream body must not look like a successful nested tool sequence.
+        @MainActor
+        private final class BoundCallbackLedger {
+            var entries = 0
+            var completions = 0
+            var toolCalls = 0
+        }
+
+        /// Real linked worktree with distinct same-path README content and a worktree-only file,
+        /// written after worktree creation and before materialization.
+        private func prepareBoundDiscovery(
+            _ driver: ContextBuilderMultiRootDiscoveryDriver,
+            worktreeIndex: Int,
+            retainedCanonicalPaths: Set<String>
+        ) async throws -> BoundDiscovery {
+            let paths = driver.fixture.rootPaths
+            let worktree = paths[worktreeIndex]
+            let binding = try driver.fixture.makeWorktreeBinding(logicalRootIndex: 0, worktreeRootIndex: worktreeIndex)
+            try BoundSentinel.worktree.write(toFile: worktree + "/README.md", atomically: true, encoding: .utf8)
+            try BoundSentinel.worktreeOnlyContent.write(
+                toFile: worktree + "/" + BoundSentinel.worktreeOnlyFile, atomically: true, encoding: .utf8
+            )
+            _ = try await driver.fixture.perform("driver root-catalog readiness") {
+                try await driver.manager.awaitWorkspaceSearchReadiness(timeout: .seconds(5), admission: .rootCatalog)
+            }
+            let context = try await driver.resolve(bindings: [binding])
+            let authority = try await driver.authority(context)
+            XCTAssertNil(context.primaryRootSnapshot)
+            XCTAssertEqual(context.worktreeBindings, [binding])
+            let projection = try XCTUnwrap(context.lookupContext.bindingProjection)
+            guard case let .validatedSessionBoundWorkspace(canonical, physical, _) = context.lookupContext.rootScope else {
+                XCTFail("Bound discovery must use a validated session-bound scope")
+                throw BoundDiscoveryFailure.unexpectedRootScope
+            }
+            let logicalCatalog = Set(projection.visibleLogicalRootRefs)
+            let live = await driver.files.workspaceFileContextStore.rootRefs(scope: .visibleWorkspace)
+            XCTAssertEqual(logicalCatalog, Set(live), "Projection must capture the full logical catalog")
+            let configured = try XCTUnwrap(driver.manager.workspace(withID: driver.fixture.workspace.id)).repoPaths
+            XCTAssertEqual(Set(logicalCatalog.map(\.standardizedFullPath)), Set(configured))
+            XCTAssertFalse(logicalCatalog.contains { $0.standardizedFullPath == worktree }, "Worktree must never be a primary root")
+            XCTAssertEqual(Set(canonical.map(\.standardizedFullPath)), retainedCanonicalPaths)
+            XCTAssertTrue(canonical.isSubset(of: logicalCatalog))
+            XCTAssertEqual(physical.map(\.standardizedFullPath), [worktree])
+            return try BoundDiscovery(
+                binding: binding, context: context, authority: authority, logicalCatalog: logicalCatalog,
+                physicalRoot: XCTUnwrap(physical.first), scope: context.lookupContext.rootScope
+            )
+        }
+
+        private func installBoundStreamBody(
+            _ driver: ContextBuilderMultiRootDiscoveryDriver,
+            ledger: BoundCallbackLedger,
+            _ body: @escaping (UUID) async throws -> Void
+        ) {
+            driver.streamBody = { runID in
+                ledger.entries += 1
+                do {
+                    try await body(runID)
+                } catch {
+                    XCTFail("Bound nested discovery callback failed: \(error)")
+                    throw error
+                }
+                ledger.completions += 1
+            }
+        }
+
+        private func assertNestedFrozenState(
+            _ driver: ContextBuilderMultiRootDiscoveryDriver,
+            child: ContextBuilderMultiRootDiscoveryDriver.RoutedConnection,
+            discovery: BoundDiscovery,
+            runID: UUID
+        ) throws {
+            let binding = driver.window.mcpServer.connectionBindingSnapshot(route: driver.window.mcpServer.routeResources, forConnection: child.connectionID)
+            XCTAssertEqual(binding.runID, runID)
+            XCTAssertEqual(binding.workspaceID, driver.fixture.workspace.id)
+            let snapshot = try driver.promotedSnapshot(for: child)
+            XCTAssertEqual(snapshot.runID, runID)
+            XCTAssertNotEqual(snapshot.runID, discovery.context.frozenTabContext.runID, "Nested run must not reuse the invoking run")
+            XCTAssertEqual(snapshot.tabID, driver.tabID)
+            XCTAssertEqual(snapshot.windowID, driver.window.windowID)
+            XCTAssertEqual(snapshot.workspaceID, driver.fixture.workspace.id)
+            XCTAssertEqual(snapshot.activeAgentSessionID, discovery.context.parentAgentSessionID)
+            XCTAssertEqual(snapshot.worktreeBindingState, .hydrated([discovery.binding]))
+            XCTAssertEqual(snapshot.frozenLookupContext, discovery.context.lookupContext)
+            XCTAssertNil(snapshot.frozenFileToolAuthority, "Nested discovery must not carry complete file authority")
+        }
+
+        private func readFile(
+            _ connection: ContextBuilderMultiRootDiscoveryDriver.RoutedConnection,
+            path: String
+        ) async throws -> BoundReadOutcome {
+            let result = try await connection.client.callTool(name: "read_file", arguments: [
+                "path": .string(path), "_rawJSON": .bool(true)
+            ])
+            let text = ContextBuilderMultiRootDiscoveryDriver.text(result)
+            let reply = try JSONDecoder().decode(ToolResultDTOs.ReadFileReply.self, from: Data(text.utf8))
+            return BoundReadOutcome(reply: reply, text: text, isError: result.isError)
+        }
+
+        private func assertReadSucceeded(_ outcome: BoundReadOutcome, contains expected: String, excludes forbidden: String) throws {
+            XCTAssertNotEqual(outcome.isError, true, outcome.text)
+            guard outcome.reply.errorCode == nil else {
+                XCTFail("Nested read rejected: \(outcome.reply.errorCode ?? "") \(outcome.reply.displayPath ?? "")")
+                throw BoundDiscoveryFailure.unexpectedToolError(outcome.reply.errorCode ?? "")
+            }
+            XCTAssertTrue(outcome.reply.content.contains(expected), outcome.text)
+            XCTAssertFalse(outcome.text.contains(forbidden), "Read fell back to the wrong checkout")
+        }
+
+        private func assertReadDenied(_ outcome: BoundReadOutcome, path: String, failure: MCPFileToolAuthorityFailure) {
+            let reply = outcome.reply
+            XCTAssertEqual(reply.errorCode, failure.errorCode, outcome.text)
+            XCTAssertEqual(reply.errorMessage, failure.localizedDescription)
+            XCTAssertEqual(reply.message, failure.localizedDescription)
+            XCTAssertEqual(reply.content, "")
+            XCTAssertEqual(reply.totalLines, 0)
+            XCTAssertEqual(reply.firstLine, 0)
+            XCTAssertEqual(reply.lastLine, 0)
+            XCTAssertEqual(reply.displayPath, path)
+            XCTAssertEqual(reply.retryable, true)
+            XCTAssertEqual(reply.retryAfterMilliseconds, MCPFileToolAuthorityFailure.retryAfterMilliseconds)
+            XCTAssertEqual(reply.retryAfterMilliseconds, 1000)
+            for sentinel in BoundSentinel.all {
+                XCTAssertFalse(outcome.text.contains(sentinel), "Denied read leaked \(sentinel)")
+            }
+        }
+
+        private func assertWorktreeSearchAndTree(
+            _ child: ContextBuilderMultiRootDiscoveryDriver.RoutedConnection,
+            expectedRootCount: Int,
+            ledger: BoundCallbackLedger
+        ) async throws {
+            let search = try await child.client.callTool(name: "file_search", arguments: [
+                "pattern": .string(BoundSentinel.worktreeOnlyContent), "mode": .string("content"),
+                "regex": .bool(false), "_rawJSON": .bool(true)
+            ])
+            let searchText = ContextBuilderMultiRootDiscoveryDriver.text(search)
+            XCTAssertNotEqual(search.isError, true, searchText)
+            let searchReply = try JSONDecoder().decode(ToolResultDTOs.SearchResultDTO.self, from: Data(searchText.utf8))
+            guard searchReply.errorCode == nil else {
+                XCTFail("Nested search rejected: \(searchReply.errorCode ?? "")")
+                throw BoundDiscoveryFailure.unexpectedToolError(searchReply.errorCode ?? "")
+            }
+            XCTAssertEqual(
+                searchReply.contentMatchGroups.map { ($0.path as NSString).lastPathComponent },
+                [BoundSentinel.worktreeOnlyFile], searchText
+            )
+            XCTAssertTrue(searchReply.contentMatchGroups.flatMap(\.lines).contains { $0.lineText.contains(BoundSentinel.worktreeOnlyContent) })
+            ledger.toolCalls += 1
+
+            let tree = try await child.client.callTool(name: "get_file_tree", arguments: [
+                "type": .string("files"), "mode": .string("full"), "_rawJSON": .bool(true)
+            ])
+            let treeText = ContextBuilderMultiRootDiscoveryDriver.text(tree)
+            XCTAssertNotEqual(tree.isError, true, treeText)
+            let treeReply = try JSONDecoder().decode(ToolResultDTOs.FileTreeDTO.self, from: Data(treeText.utf8))
+            guard treeReply.errorCode == nil else {
+                XCTFail("Nested tree rejected: \(treeReply.errorCode ?? "")")
+                throw BoundDiscoveryFailure.unexpectedToolError(treeReply.errorCode ?? "")
+            }
+            XCTAssertEqual(treeReply.rootsCount, expectedRootCount, treeText)
+            XCTAssertTrue(treeReply.tree.contains(BoundSentinel.worktreeOnlyFile), treeText)
+            ledger.toolCalls += 1
+        }
+
+        /// Commit safety for bound runs: a completed run commits no selection at all (so none of the
+        /// denied files); any other disposition commits nothing.
+        private func assertBoundCommitSafety(
+            _ completion: ContextBuilderAgentViewModel.MCPContextBuilderRunCompletion,
+            driver: ContextBuilderMultiRootDiscoveryDriver,
+            deniedPaths: [String] = []
+        ) throws {
+            if completion.terminalDisposition == .completed {
+                let selection = try XCTUnwrap(completion.committedTab).tab.selection
+                XCTAssertTrue(selection.selectedPaths.isEmpty)
+                XCTAssertTrue(selection.manualCodemapPaths.isEmpty)
+                XCTAssertTrue(selection.slices.isEmpty)
+                let committedPaths = Set(selection.selectedPaths + selection.manualCodemapPaths + selection.slices.keys)
+                XCTAssertTrue(committedPaths.isDisjoint(with: deniedPaths), "Denied file reached the committed selection")
+            } else {
+                XCTAssertNil(completion.committedTab)
+                XCTAssertNil(driver.committed)
+            }
+        }
+
+        private func assertBoundRunSettled(
+            _ driver: ContextBuilderMultiRootDiscoveryDriver,
+            completion: ContextBuilderAgentViewModel.MCPContextBuilderRunCompletion,
+            ledger: BoundCallbackLedger,
+            toolCalls: Int
+        ) async throws {
+            XCTAssertEqual(ledger.entries, 1, "Stream callback entry count")
+            XCTAssertEqual(ledger.completions, 1, "Stream callback successful completion count")
+            XCTAssertEqual(ledger.toolCalls, toolCalls, "Completed nested tool calls")
+            try await driver.assertReleased(runID: completion.runID)
+            try await driver.assertRoutedLeaseReleasedExactlyOnce(runID: completion.runID)
+            XCTAssertEqual(driver.constructed, 1)
+            XCTAssertEqual(driver.streamStarts, 1)
+            XCTAssertEqual(driver.disposed, 1)
+            for connection in driver.connections {
+                await connection.cleanup()
+                XCTAssertEqual(connection.cleanupCount, 1)
+            }
+        }
+    }
+
+    /// Context Builder results account tokens for their own result tab, not the window's active tab.
+    @MainActor
+    final class ContextBuilderResultTokenAttributionTests: XCTestCase {
+        func testBackgroundResultLineRangeIsAccountedFromResultTab() async throws {
+            try await withDriver { driver in
+                let path = Self.sharedPath(driver)
+                let backgroundTabID = try await driver.installAdditionalTab(name: "Attribution")
+                let baseline = try await Self.prepareActiveTab(driver, selecting: path)
+                let activeInfo = try XCTUnwrap(baseline.info, "The active tab must publish per-file tokens for the shared file")
+                XCTAssertEqual(activeInfo.count, activeInfo.fullCount, "The active tab selects the shared file in full")
+                XCTAssertGreaterThan(activeInfo.fullCount, 100)
+
+                let result = try await Self.runContextBuilder(driver, onTab: backgroundTabID) { child in
+                    try await Self.call(child, "read_file", ["path": .string(path)])
+                    try await Self.call(child, "manage_selection", [
+                        "op": .string("add"),
+                        "slices": .array([.object([
+                            "path": .string(path),
+                            "ranges": .array([.object(["start_line": .int(1), "end_line": .int(2)])])
+                        ])])
+                    ])
+                    try await Self.call(child, "prompt", ["op": .string("set"), "text": .string(Self.resultPrompt)])
+                }
+
+                XCTAssertEqual(result.activeTabIDAtRender, driver.tabID, "The result must render while another tab is active")
+                XCTAssertEqual(result.renderedSelection, result.committed.tab.selection)
+                XCTAssertEqual(result.fileCount, 1)
+                let row = try XCTUnwrap(result.reply.files?.first)
+                XCTAssertEqual(result.reply.files?.count, 1)
+                XCTAssertEqual(row.renderMode, "slice")
+
+                let accounting = try XCTUnwrap(result.reply.tokenAccounting)
+                XCTAssertTrue(Self.resultTabSources.contains(accounting.source), "Accounting source: \(accounting.source)")
+                XCTAssertNotEqual(row.tokens, activeInfo.count, "The slice row reused the active tab's full-file display count")
+                XCTAssertLessThan(row.tokens, activeInfo.fullCount / 4, "A two-line slice must not be accounted as the full file")
+                if accounting.incompleteComponents?.contains("files") != true {
+                    XCTAssertGreaterThan(row.tokens, 0, "A complete slice row needs its own token count")
+                }
+                XCTAssertFalse(result.selectionText.contains("from active_tab_published"), result.selectionText)
+            }
+        }
+
+        /// Prompt-attribution regression for two tabs with the same whole selection and different
+        /// prompts. Unfixed, the result reported the active tab's prompt tokens under a `stale` label;
+        /// the settled `fresh` label depends on recount timing, so it is neither reproduced nor asserted.
+        func testBackgroundResultWithEqualSelectionReportsResultTabPromptTokens() async throws {
+            try await withDriver { driver in
+                let path = Self.sharedPath(driver)
+                let backgroundTabID = try await driver.installAdditionalTab(name: "Attribution")
+                let baseline = try await Self.prepareActiveTab(driver, selecting: path)
+                let promptVM = driver.window.mcpServer.promptVM
+                let resultPromptTokens = Self.promptTokens(Self.resultPrompt, promptVM: promptVM)
+                XCTAssertNotEqual(resultPromptTokens, Self.promptTokens(Self.activePrompt, promptVM: promptVM))
+
+                let result = try await Self.runContextBuilder(driver, onTab: backgroundTabID) { child in
+                    try await Self.call(child, "read_file", ["path": .string(path)])
+                    try await Self.call(child, "manage_selection", [
+                        "op": .string("set"), "paths": .array([.string(path)]), "mode": .string("full")
+                    ])
+                    try await Self.call(child, "prompt", ["op": .string("set"), "text": .string(Self.resultPrompt)])
+                }
+
+                XCTAssertEqual(result.activeTabIDAtRender, driver.tabID, "The result must render while another tab is active")
+                XCTAssertEqual(result.committed.tab.selection, baseline.selection, "Both tabs hold the same whole selection")
+                XCTAssertEqual(result.renderedSelection, result.committed.tab.selection)
+                XCTAssertEqual(result.fileCount, 1)
+
+                let accounting = try XCTUnwrap(result.reply.tokenAccounting)
+                XCTAssertTrue(Self.resultTabSources.contains(accounting.source), "Accounting source: \(accounting.source)")
+                XCTAssertEqual(result.reply.tokenStats?.prompt, resultPromptTokens, "The prompt component must describe the result tab")
+                XCTAssertFalse(result.selectionText.contains("from active_tab_published"), result.selectionText)
+            }
+        }
+
+        /// An active publication that could not load a file carries a placeholder full count for it.
+        /// A background result must not present that placeholder as a complete count of its own.
+        func testBackgroundResultDoesNotAcceptActiveTabPlaceholderFullCount() async throws {
+            try await withDriver { driver in
+                let path = Self.sharedPath(driver)
+                let backgroundTabID = try await driver.installAdditionalTab(name: "Attribution")
+                // Unreadable before anything loads it, so neither tab ever holds the file's content.
+                try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: path)
+                defer { try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: path) }
+                let baseline = try await Self.prepareActiveTab(driver, selecting: path)
+                let activeInfo = try XCTUnwrap(baseline.info, "The active tab must publish per-file tokens for the shared file")
+                let activeMetric = try XCTUnwrap(baseline.metric, "The active tab must publish an entry metric for the shared file")
+                XCTAssertEqual(activeMetric.renderMode, .full)
+                XCTAssertNil(activeMetric.includedLineCount, "The active publication never loaded the shared file")
+                XCTAssertEqual(activeInfo.fullCount, 0, "The active full count is the unread placeholder")
+
+                let result = try await Self.runContextBuilder(driver, onTab: backgroundTabID) { child in
+                    try await Self.call(child, "manage_selection", [
+                        "op": .string("set"), "paths": .array([.string(path)]), "mode": .string("full")
+                    ])
+                    try await Self.call(child, "prompt", ["op": .string("set"), "text": .string(Self.resultPrompt)])
+                }
+
+                XCTAssertEqual(result.activeTabIDAtRender, driver.tabID, "The result must render while another tab is active")
+                XCTAssertEqual(result.renderedSelection, result.committed.tab.selection)
+                XCTAssertEqual(result.fileCount, 1)
+                let row = try XCTUnwrap(result.reply.files?.first)
+                XCTAssertEqual(result.reply.files?.count, 1)
+                XCTAssertEqual(row.renderMode, "full")
+
+                let accounting = try XCTUnwrap(result.reply.tokenAccounting)
+                XCTAssertTrue(Self.resultTabSources.contains(accounting.source), "Accounting source: \(accounting.source)")
+                XCTAssertEqual(
+                    accounting.incompleteComponents?.contains("files"),
+                    true,
+                    "Without the file's content its count must stay pending, not take the active placeholder"
+                )
+            }
+        }
+
+        func testActiveTabResultKeepsActivePublishedAccounting() async throws {
+            try await withDriver { driver in
+                let path = Self.sharedPath(driver)
+                XCTAssertEqual(driver.window.mcpServer.promptVM.activeComposeTabID, driver.tabID)
+
+                let result = try await Self.runContextBuilder(driver, onTab: driver.tabID) { child in
+                    try await Self.call(child, "read_file", ["path": .string(path)])
+                    try await Self.call(child, "manage_selection", [
+                        "op": .string("set"), "paths": .array([.string(path)]), "mode": .string("full")
+                    ])
+                    try await Self.call(child, "prompt", ["op": .string("set"), "text": .string(Self.resultPrompt)])
+                }
+
+                XCTAssertEqual(result.activeTabIDAtRender, driver.tabID)
+                XCTAssertEqual(result.renderedSelection, result.committed.tab.selection)
+                XCTAssertEqual(result.reply.tokenAccounting?.source, "active_tab_published")
+                XCTAssertTrue(result.selectionText.contains("from active_tab_published"), result.selectionText)
+            }
+        }
+
+        // MARK: - Fixture
+
+        private static let resultTabSources: Set = ["bound_tab_cached_state", "bound_tab_cache"]
+        private static let resultPrompt = "Result tab prompt."
+        private static let activePrompt = Array(
+            repeating: "Active tab prompt words that a background result must never report as its own.",
+            count: 40
+        ).joined(separator: " ")
+        /// Long enough that a two-line slice and the full file have clearly different token counts.
+        private static let sharedFileContent = (1 ... 80)
+            .map { "fixture line \($0): shared attribution content that only a full-file selection includes." }
+            .joined(separator: "\n")
+
+        private struct ActiveBaseline {
+            let selection: StoredSelection
+            let info: TokenInfo?
+            let metric: PromptContextEntryMetric?
+        }
+
+        private struct RenderedResult {
+            let reply: ToolResultDTOs.SelectionReply
+            let renderedSelection: StoredSelection
+            let activeTabIDAtRender: UUID?
+            let committed: MCPServerViewModel.ContextBuilderCommittedTabSnapshot
+            let fileCount: Int?
+            let selectionText: String
+        }
+
+        @MainActor
+        private final class ReplyCapture {
+            var rendered: [(selection: StoredSelection, reply: ToolResultDTOs.SelectionReply, activeTabID: UUID?)] = []
+        }
+
+        private func withDriver(
+            _ body: @escaping (ContextBuilderMultiRootDiscoveryDriver) async throws -> Void
+        ) async throws {
+            try await ContextBuilderMultiRootDiscoveryDriver.withDriver(
+                routedRuntime: true,
+                readmeContent: Self.sharedFileContent,
+                body
+            )
+        }
+
+        private static func sharedPath(_ driver: ContextBuilderMultiRootDiscoveryDriver) -> String {
+            driver.fixture.rootPaths[0] + "/README.md"
+        }
+
+        /// Selects the shared file in full on the window's active tab and publishes a complete
+        /// baseline for that tab, whose per-file and prompt values a background result could borrow.
+        private static func prepareActiveTab(
+            _ driver: ContextBuilderMultiRootDiscoveryDriver,
+            selecting path: String
+        ) async throws -> ActiveBaseline {
+            let promptVM = driver.window.mcpServer.promptVM
+            XCTAssertEqual(driver.manager.activeWorkspaceID, driver.fixture.workspace.id)
+            XCTAssertEqual(promptVM.activeComposeTabID, driver.tabID)
+            XCTAssertTrue(promptVM.resolvePromptContext().includeUserPrompt)
+
+            await driver.files.selectFiles(withPaths: [path])
+            promptVM.promptText = activePrompt
+            let counter = promptVM.tokenCountingViewModel
+            await counter.forceImmediateRecount()
+
+            let selection = counter.currentExpectedSelectionForPublishedSnapshot()
+            XCTAssertEqual(selection.selectedPaths, [path])
+            let published = counter.latestPublishedTokenSnapshot(for: nil, scheduleRefreshIfNeeded: false)
+            XCTAssertTrue(published.isComplete)
+            return ActiveBaseline(
+                selection: selection,
+                info: counter.latestPublishedTokenInfo(forFullPath: path),
+                metric: published.entryMetricsSnapshot.metricsByStandardizedFullPath[path]
+            )
+        }
+
+        private static func promptTokens(_ text: String, promptVM: PromptViewModel) -> Int {
+            TokenCalculationService.calculateComponentBreakdown(
+                promptText: text,
+                selectedInstructionsText: "",
+                fileTreeText: "",
+                gitDiffText: nil,
+                metadataText: nil,
+                duplicateUserInstructionsAtTop: promptVM.duplicateUserInstructionsAtTop
+            ).promptDisplay
+        }
+
+        private static func runContextBuilder(
+            _ driver: ContextBuilderMultiRootDiscoveryDriver,
+            onTab tabID: UUID,
+            discovery: @escaping (ContextBuilderMultiRootDiscoveryDriver.RoutedConnection) async throws -> Void
+        ) async throws -> RenderedResult {
+            let server = driver.window.mcpServer
+            let capture = ReplyCapture()
+            server.setContextBuilderSelectionReplyObserverForTesting { selection, _, reply in
+                capture.rendered.append((selection, reply, server.promptVM.activeComposeTabID))
+            }
+            defer { server.setContextBuilderSelectionReplyObserverForTesting(nil) }
+
+            let context = try await driver.resolve(tabID: tabID)
+            let parent = try await driver.fixture.perform("invoking Agent Mode connection") {
+                try await driver.connectInvokingAgent(context)
+            }
+            driver.streamBody = { runID in
+                let child = try await driver.connectChild(runID: runID)
+                try await discovery(child)
+            }
+            let reply = try await driver.fixture.perform("context_builder result") {
+                try await driver.invoke(using: parent)
+            }
+            let text = ContextBuilderMultiRootDiscoveryDriver.text(reply)
+            XCTAssertNotEqual(reply.isError, true, text)
+            let json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any])
+            XCTAssertEqual(json["status"] as? String, "completed")
+            XCTAssertEqual(json["context_id"] as? String, tabID.uuidString)
+            let committed = try XCTUnwrap(driver.committed)
+            XCTAssertEqual(committed.identity.tabID, tabID)
+            XCTAssertEqual(capture.rendered.count, 1)
+            let rendered = try XCTUnwrap(capture.rendered.first)
+            return RenderedResult(
+                reply: rendered.reply,
+                renderedSelection: rendered.selection,
+                activeTabIDAtRender: rendered.activeTabID,
+                committed: committed,
+                fileCount: json["file_count"] as? Int,
+                selectionText: json["selection"] as? String ?? ""
+            )
+        }
+
+        @discardableResult
+        private static func call(
+            _ connection: ContextBuilderMultiRootDiscoveryDriver.RoutedConnection,
+            _ tool: String,
+            _ arguments: [String: Value]
+        ) async throws -> String {
+            let reply = try await connection.client.callTool(name: tool, arguments: arguments)
+            let text = ContextBuilderMultiRootDiscoveryDriver.text(reply)
+            XCTAssertNotEqual(reply.isError, true, "\(tool): \(text)")
+            return text
+        }
+    }
+
+    /// Issue #26: aborting the invoking Agent Mode thread must propagate into Context Builder work
+    /// it owns. This drives the real routed `context_builder` tool from a connection bound to the
+    /// invoking run and aborts through `cancelActiveToolsForRun(runID:)` — the exact entry
+    /// `AgentModeRunService.cancelRun` uses (`cancelMCPToolsForRun`) before stopping the provider.
+    @MainActor
+    final class ContextBuilderAgentRunAbortTests: XCTestCase {
+        func testAbortingInvokingRunDuringDiscoveryDisposesProviderAndLeavesNoSpinnerOrExecution() async throws {
+            try await ContextBuilderMultiRootDiscoveryDriver.withDriver(rootNames: ["A", "B", "Unrelated"], routedRuntime: true) { driver in
+                let context = try await driver.resolve()
+                let parent = try await driver.fixture.perform("actual invoking Agent Mode socket") {
+                    try await driver.connectInvokingAgent(context)
+                }
+                let invokingRunID = try XCTUnwrap(context.frozenTabContext.runID)
+                let observer = try XCTUnwrap(driver.vm.armStartupObservationForTesting(
+                    windowID: driver.window.windowID, workspaceID: driver.fixture.workspace.id,
+                    tabID: driver.tabID, invokingRunID: invokingRunID
+                ))
+
+                // Hold the discovery provider mid-stream: the thread is aborted *during* discovery.
+                let streaming = XCTestExpectation(description: "discovery provider stream held")
+                let gate = driver.fixture.makeGate()
+                driver.streamBody = { _ in
+                    streaming.fulfill()
+                    await gate.wait()
+                }
+
+                let settled = XCTestExpectation(description: "aborted context_builder request settled")
+                var outcome = "pending"
+                let request = driver.fixture.startOwnedTask {
+                    do {
+                        let reply = try await driver.invoke(using: parent)
+                        outcome = reply.isError == true ? "error" : "completed"
+                    } catch {
+                        outcome = "thrown"
+                    }
+                    settled.fulfill()
+                }
+                try await driver.fixture.awaitGateEvent(streaming)
+                let nestedRunID = try XCTUnwrap(driver.vm.activeRunIDForTesting(tabID: driver.tabID))
+                XCTAssertEqual(driver.streamStarts, 1)
+                XCTAssertEqual(driver.disposed, 0)
+                let session = try XCTUnwrap(driver.vm.sessions[driver.tabID])
+                XCTAssertTrue(session.agentRunState.isRunning, "discovery must be live before the abort")
+
+                // Abort the owning Agent Mode run. The routed tool execution is registered under the
+                // invoking run, so this is the same cancellation `AgentModeRunService.cancelRun` issues.
+                let cancelledExecutions = driver.window.mcpServer.cancelActiveToolsForRun(runID: invokingRunID, reason: "thread aborted")
+                XCTAssertEqual(cancelledExecutions, 1, "the live context_builder execution must be owned by the invoking run")
+
+                try await driver.fixture.awaitGateEvent(settled)
+                XCTAssertNotEqual(outcome, "completed", "an aborted request must not return a completion")
+                XCTAssertNotEqual(outcome, "pending")
+
+                // No leaked process: the discovery provider is disposed exactly once even though its
+                // stream body is still parked behind the gate.
+                XCTAssertEqual(driver.disposed, 1)
+                XCTAssertEqual(observer.runTerminalCount, 1)
+                XCTAssertNil(driver.vm.activeRunIDForTesting(tabID: driver.tabID))
+
+                // No stale spinner: the tab's run/cancel/plan indicators are all clear.
+                XCTAssertFalse(session.agentRunState.isRunning)
+                XCTAssertFalse(session.isAgentBusy)
+                XCTAssertFalse(session.isCancelling)
+                XCTAssertFalse(session.isBackgroundPlanGenerating)
+
+                // No orphaned tool execution remains registered for the aborted run.
+                try await driver.fixture.perform("invoking run has no active MCP tool executions") {
+                    try await driver.window.mcpServer.awaitNoActiveToolExecutions(runID: invokingRunID)
+                }
+                XCTAssertEqual(driver.window.mcpServer.cancelActiveToolsForRun(runID: invokingRunID, reason: "idempotent"), 0)
+
+                // Late provider progress after the abort cannot resurrect anything.
+                gate.release()
+                await request.value
+                try await driver.assertReleased(runID: nestedRunID)
+                try await driver.assertLeaseFailedExactlyOnce(runID: nestedRunID)
+                // Teardown joins asynchronously after the aborted reply settles; it must complete exactly once.
+                XCTAssertEqual(observer.teardownCount, 1)
+                XCTAssertEqual(driver.streamStarts, 1)
+                XCTAssertEqual(driver.disposed, 1)
+                XCTAssertNil(driver.committed, "an aborted discovery must not commit a routed result")
+                XCTAssertFalse(observer.description.contains("SENSITIVE_DISCOVERY_PROMPT"))
             }
         }
     }

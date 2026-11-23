@@ -1,7 +1,122 @@
 import Darwin
 import Foundation
+import RepoPromptACPProviders
+import RepoPromptAgentProviderContracts
+import RepoPromptAIContracts
 @testable import RepoPromptApp
+import RepoPromptDomainRuntime
+import RepoPromptSettingsCore
 import XCTest
+
+/// Context fixtures must use the real admitted claim, including pending-restoration claims;
+/// a fabricated identity would hide precisely the routing failures these tests exercise.
+@MainActor
+func controlWriterIdentity(
+    for session: AgentTabSession, scope: AgentSessionRuntimeStore.Scope? = nil
+) throws -> AgentSessionRuntimeStore.WriterIdentity {
+    let id = try XCTUnwrap(session.activeAgentSessionID)
+    let resolution = scope?.resolveWriter(sessionID: id) ?? AgentSessionRuntimeStore.shared.resolveWriter(sessionID: id)
+    guard case let .unique(writer) = resolution, writer.session === session else {
+        throw NSError(domain: "Control fixture requires an exact runtime writer", code: 1)
+    }
+    return writer.identity
+}
+
+/// Direct coordinator tests bypass the runner, so supply its real restored admission and
+/// attempt setup explicitly. Invalid fixtures fail rather than gaining an unfenced send path.
+@MainActor
+extension CodexAgentModeCoordinator {
+    @discardableResult
+    func test_sendCodexNativeMessage(
+        session: AgentTabSession,
+        ownership: AgentRunOwnership,
+        text: String,
+        attachments: [AgentFileAttachment],
+        fallbackContext: AgentTabSession.CodexFallbackSubmissionContext? = nil,
+        stopFence: AgentRunStartStopFence? = nil,
+        attachmentReservationID: UUID? = nil,
+        policyAlreadyInstalled: Bool = false,
+        terminalizeRejectedSend: Bool = true,
+        autoEffortSelection: AutoEffortTurnSelection? = nil,
+        selfCompactDispatchID: AgentSelfCompactionDispatchID? = nil,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) async -> NativeSendOutcome {
+        guard let sessionID = session.activeAgentSessionID,
+              case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(sessionID: sessionID),
+              writer.session === session,
+              case let .success(command) = writer.admitCommand(.restored),
+              let receipt = AgentSessionRuntimeStore.WriterReceipt(command)
+        else {
+            XCTFail("Direct Codex send requires an exact restored writer", file: file, line: line)
+            return .preDispatchRejected(message: "Invalid Codex test fixture admission")
+        }
+        XCTAssertEqual(session.activeRunOwnership, ownership, file: file, line: line)
+        return await sendCodexNativeMessage(
+            session: session, writerReceipt: receipt, ownership: ownership, text: text,
+            attachments: attachments, fallbackContext: fallbackContext, stopFence: stopFence,
+            attachmentReservationID: attachmentReservationID, policyAlreadyInstalled: policyAlreadyInstalled,
+            terminalizeRejectedSend: terminalizeRejectedSend, autoEffortSelection: autoEffortSelection,
+            selfCompactDispatchID: selfCompactDispatchID
+        )
+    }
+}
+
+/// Direct Claude coordinator fixtures bypass runner admission. Require the same real restored
+/// writer here before exercising their existing intent/configuration assertions. This helper does
+/// not create a binding, restore a session, or synthesize an active run attempt. Older-attempt
+/// intents intentionally remain allowed here so the production stale-intent checks are exercised.
+@MainActor
+extension ClaudeAgentModeCoordinator {
+    private func test_hasRestoredWriter(_ session: AgentTabSession, file: StaticString, line: UInt) -> Bool {
+        guard let sessionID = session.activeAgentSessionID,
+              case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(sessionID: sessionID),
+              writer.session === session,
+              case .success = writer.admitCommand(.restored)
+        else {
+            XCTFail("Direct Claude operation requires an exact restored writer", file: file, line: line)
+            return false
+        }
+        return true
+    }
+
+    func test_ensureClaudeNativeSession(
+        session: AgentTabSession,
+        intent: NativeSessionIntent,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) async -> EnsureSessionOutcome {
+        guard test_hasRestoredWriter(session, file: file, line: line) else { return .superseded }
+        return await ensureClaudeNativeSession(session: session, intent: intent)
+    }
+
+    @discardableResult
+    func test_sendClaudeNativeMessage(
+        session: AgentTabSession,
+        text: String,
+        attachments: [AgentFileAttachment],
+        intent: NativeSessionIntent,
+        allowsCatalogRouteControllerRecovery: Bool,
+        autoEffortSelection: AutoEffortTurnSelection? = nil,
+        providerControlCommand: AgentProviderControlCommand? = nil,
+        selfCompactDispatchID: AgentSelfCompactionDispatchID? = nil,
+        reinstallRunRoutingPolicy: (@MainActor () async -> Bool)? = nil,
+        inputAttemptChanged: (@MainActor (Bool) -> Void)? = nil,
+        providerLaunchInput: AgentProviderLaunchInput? = nil,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) async -> NativeSendOutcome {
+        guard test_hasRestoredWriter(session, file: file, line: line) else { return .superseded }
+        return await sendClaudeNativeMessage(
+            session: session, text: text, attachments: attachments, intent: intent,
+            allowsCatalogRouteControllerRecovery: allowsCatalogRouteControllerRecovery,
+            autoEffortSelection: autoEffortSelection, providerControlCommand: providerControlCommand,
+            selfCompactDispatchID: selfCompactDispatchID, reinstallRunRoutingPolicy: reinstallRunRoutingPolicy,
+            inputAttemptChanged: inputAttemptChanged,
+            providerLaunchInput: providerLaunchInput
+        )
+    }
+}
 
 /// Runner-level harness for the cross-window oversight prompt supplement.
 ///
@@ -16,12 +131,18 @@ import XCTest
 @MainActor
 final class AgentSessionLinkRunnerHarness {
     let service: AgentModeRunService
+    let resources: AgentRunProviderComposition
+    let workspace: AgentRunWorkspaceInput
+    var composition: AgentModeRunComposition {
+        AgentModeRunComposition(execution: service, resources: resources, workspace: workspace)
+    }
+
     let host: AgentModeViewModel
     let claimStore = AgentSessionLinkOutboundPromptClaimStore()
     let recorder: LifecycleRecorder
     /// The exact hooks the service's runners use, so a test can also build one runner directly.
     ///
-    /// The headless runner is not reachable through `AgentModeRunService.startRun` for any shipping
+    /// The headless runner is not reachable through `AgentModeRunComposition.startRun` for any shipping
     /// agent kind (Codex, Claude-compatible, and ACP kinds each route elsewhere), so its adapter can
     /// only be exercised by constructing the runner itself.
     private(set) var hooks: AgentModeRunService.Hooks!
@@ -31,9 +152,9 @@ final class AgentSessionLinkRunnerHarness {
     /// monitor being added or revoked while a dispatch is suspended.
     private(set) var inventory: AgentSessionLinkPromptInventory
 
-    /// Runs immediately before `prepareForNextTurn()` on the ACP path, inside the window the old
-    /// (buggy) composition point sat in. A test uses it to prove composition reads membership *after*
-    /// that suspension.
+    var onTurnComplete: (() -> Void)?
+    /// Runs after ACP message construction but before dispatch decoration. Controller preparation
+    /// and stream acquisition now precede prompt entry; this hook tests the later projection window.
     var onAttachmentsConsumed: (@MainActor () -> Void)?
 
     /// Runs while the message is being built, i.e. the last synchronous MainActor point before the
@@ -72,15 +193,31 @@ final class AgentSessionLinkRunnerHarness {
     /// view-model seam does. This lets adapter tests exercise required-claim refusal at the physical
     /// provider boundary without duplicating runner logic.
     var forcedAutoWakeID: UUID?
+    /// Fake exact-returned support at reservation and final provider handoff.
+    var routineQuietCheckIn = false
+    private(set) var physicalNotAttemptedCount = 0
+    var beforeProviderInputProof: (() async -> Void)?
+    var providerInputReleaseOverride: (() -> AgentSessionLinkProviderInputRelease.ReleasedDispatchContext)?
+    var pendingHandoffSendOutcome: ((AgentTabSession, Bool) -> Void)?
+    var localInputFixture: AgentSessionLinkTransportLocalInputFixture?
+    private var workspaces: [WorkspaceManagerViewModel] = []
 
     init(
         stubSystemPrompt: String = "BASE INSTRUCTIONS",
         headlessProviderFactory: @escaping AgentModeViewModel.HeadlessProviderFactory,
         acpProviderFactory: @escaping AgentModeViewModel.ACPProviderFactory = { _, _ in nil },
         workspacePath: String = FileManager.default.currentDirectoryPath,
-        sessionLinkHost: AgentModeViewModel? = nil
+        sessionLinkHost: AgentModeViewModel? = nil,
+        replayTranscript: Bool = false,
+        codexController: (any CodexSessionControlling)? = nil,
+        claudeControllerFactory: ClaudeAgentModeCoordinator.ClaudeControllerFactory? = nil,
+        testWindowID: Int = 1,
+        testMCPServer: MCPServerViewModel? = nil,
+        initialWorkspaceTabID: UUID? = nil,
+        attachmentHooks: AgentModeRunService.AttachmentLifecycleHooks? = nil
     ) {
         self.stubSystemPrompt = stubSystemPrompt
+        workspace = AgentRunWorkspaceInput(fallbackWorkspacePath: workspacePath)
         self.headlessProviderFactory = headlessProviderFactory
         let recorder = LifecycleRecorder()
         self.recorder = recorder
@@ -90,35 +227,45 @@ final class AgentSessionLinkRunnerHarness {
             items: []
         )
 
-        let codexController = LifecycleNoopCodexController(recorder: recorder)
+        let codexController = codexController ?? LifecycleNoopCodexController(recorder: recorder)
         let policyInstaller: AgentModeViewModel.ConnectionPolicyInstaller = { _, _, _, _, _, _, _, runID, _, _, _, _, _ in
             // No MCP infrastructure in these suites: signal routing immediately so the bootstrap lease
             // resolves instead of waiting for a connection that will never arrive.
-            if let runID { await MCPRoutingWaiter.notifyRouted(runID: runID) }
+            if let runID {
+                await MCPRoutingWaiter.notifyRouted(runID: runID)
+            }
         }
         let serverEnabler: AgentModeViewModel.MCPServerEnabler = { true }
+        let initialWorkspace = initialWorkspaceTabID.map {
+            AgentSessionLinkEndpointTestSupport.makeWorkspace(tabID: $0, name: "Positive runner authority")
+        }
         let host = AgentModeViewModel(
-            testWindowID: 1,
+            testWindowID: testWindowID,
             testWorkspacePath: workspacePath,
             codexControllerFactory: { _, _, _, _, _, _ in codexController },
+            claudeControllerFactory: claudeControllerFactory,
             headlessProviderFactory: headlessProviderFactory,
             acpProviderFactory: acpProviderFactory,
             connectionPolicyInstaller: policyInstaller,
-            mcpServerEnabler: serverEnabler
+            mcpServerEnabler: serverEnabler,
+            testMCPServer: testMCPServer,
+            testWorkspaceManager: initialWorkspace
         )
         self.host = host
+        if let initialWorkspace { workspaces.append(initialWorkspace) }
+        if let initialWorkspaceTabID { host.test_setCurrentTabIDOverride(initialWorkspaceTabID) }
 
+        resources = AgentRunProviderComposition(
+            headless: headlessProviderFactory, acp: acpProviderFactory,
+            controller: { provider, request in
+                try ACPAgentSessionController(provider: provider, runRequest: request, allowsProviderProcessLaunchForTesting: true)
+            }
+        )
         let dependencies = AgentModeRunService.Dependencies(
             windowID: 1,
-            headlessProviderFactory: headlessProviderFactory,
-            acpProviderFactory: acpProviderFactory,
-            acpControllerFactory: { provider, request in
-                try ACPAgentSessionController(provider: provider, runRequest: request)
-            },
             connectionPolicyInstaller: policyInstaller,
             expectedPIDPolicyArmer: { _ in true },
             mcpServerEnabler: serverEnabler,
-            workspacePathProvider: { _ in workspacePath },
             codexCoordinator: host.test_codexCoordinator,
             claudeCoordinator: host.claudeCoordinator,
             shouldManageCodexTooling: false,
@@ -142,7 +289,7 @@ final class AgentSessionLinkRunnerHarness {
                 startNonCodexTurnAccountingIfNeeded: { _, _ in },
                 finalizeNonCodexTurnUsage: { _, _, _, _ in }
             ),
-            attachments: .init(
+            attachments: attachmentHooks ?? .init(
                 reserveAttachmentsForTurn: { _, _ in nil },
                 markAttachmentsConsumed: { _, _ in
                     MainActor.assumeIsolated { harnessBox?.onAttachmentsConsumed?() }
@@ -154,7 +301,7 @@ final class AgentSessionLinkRunnerHarness {
             presentation: .init(
                 setAgentRunActive: { _, _ in },
                 requestUIRefresh: { _, _ in },
-                notifyAgentTurnComplete: { _ in }
+                notifyAgentTurnComplete: { _ in harnessBox?.onTurnComplete?() }
             ),
             bindingObservation: .init(
                 updateBindings: { _ in }
@@ -166,11 +313,19 @@ final class AgentSessionLinkRunnerHarness {
                 scheduleSave: { _ in }
             ),
             transcript: .init(
-                handleHeadlessStreamResult: { _, _, _, _ in },
-                finalizeStreamingItems: { _ in },
+                handleHeadlessStreamResult: { result, session, runID, attemptID in
+                    if replayTranscript { await harnessBox?.host.test_handleStreamResult(result, session: session, runID: runID, runAttemptID: attemptID) }
+                },
+                finalizeStreamingItems: { session in if replayTranscript { harnessBox?.host.streamRuntime.finalizeStreamingItems(in: session) } },
                 finalizePendingToolCalls: { _, _ in },
                 finalizePendingToolCallsWithUpperBound: { _, _, _ in },
-                flushPendingAssistantDelta: { _ in },
+                flushPendingAssistantDelta: { session in if replayTranscript { harnessBox?.host.streamRuntime.flushPendingAssistantDelta(session) } },
+                beginClaudeProviderOutputSegment: { session in
+                    if replayTranscript {
+                        harnessBox?.host.streamRuntime.flushPendingAssistantDelta(session)
+                        harnessBox?.host.streamRuntime.endActiveAssistantSegment(session)
+                    }
+                },
                 clearPendingAssistantDelta: { _ in }
             ),
             providerInput: .init(
@@ -183,16 +338,16 @@ final class AgentSessionLinkRunnerHarness {
                         )
                     }
                 },
-                augmentUserMessageForProviderSend: { text, _, _, _ in text },
-                stageResumeRecoveryHandoffIfNeeded: { _ in },
+                augmentUserMessageForProviderSend: { text, _, _, _, _, _ in .init(text: text) },
+                stageResumeRecoveryHandoffIfNeeded: { _ in true },
                 prependPendingHandoffIfNeeded: { text, session in
-                    sessionLinkHost?.prependPendingHandoffIfNeeded(text, session: session) ?? text
+                    sessionLinkHost?.handoffRuntime.prependPendingHandoffIfNeeded(text, session: session) ?? text
                 },
-                recordPendingHandoffSendOutcome: { _, _ in },
+                recordPendingHandoffSendOutcome: { session, sent in harnessBox?.pendingHandoffSendOutcome?(session, sent) },
                 claimAgentSessionLinkPrompt: { session, dispatchID in
                     MainActor.assumeIsolated {
-                        if let sessionLinkHost {
-                            return sessionLinkHost.agentSessionLinkPromptClaimOutcome(for: session, dispatchID: dispatchID)
+                        if let sessionLinkHost = harnessBox?.localInputFixture?.viewModel ?? sessionLinkHost {
+                            return sessionLinkHost.linkExecutionRuntime.agentSessionLinkPromptClaimOutcome(for: session, dispatchID: dispatchID)
                         }
                         guard let harnessBox else {
                             // Family-first, exactly like the production fence: a reserved-family
@@ -208,29 +363,59 @@ final class AgentSessionLinkRunnerHarness {
                             dispatchID: effectiveDispatchID,
                             epoch: harnessBox.promptEpoch,
                             inventory: harnessBox.inventory,
-                            passiveNotices: harnessBox.passiveNotices
+                            passiveNotices: harnessBox.passiveNotices,
+                            routineQuietCheckIn: harnessBox.routineQuietCheckIn
                         ) { request in
                             AgentSessionLinkPrompts.rendered(request)
                         }
                     }
                 },
                 acquireAgentSessionLinkPhysicalDispatch: { session, dispatchID in
-                    sessionLinkHost?.agentSessionLinkAcquirePhysicalDispatch(for: session, dispatchID: dispatchID) ?? true
+                    sessionLinkHost?.linkExecutionRuntime.agentSessionLinkAcquirePhysicalDispatch(for: session, dispatchID: dispatchID) ?? true
                 },
                 recordAgentSessionLinkPhysicalDispatchNotAttempted: { session, dispatchID in
-                    sessionLinkHost?.agentSessionLinkRecordPhysicalDispatchNotAttempted(for: session, dispatchID: dispatchID)
+                    MainActor.assumeIsolated { harnessBox?.physicalNotAttemptedCount += 1 }
+                    sessionLinkHost?.linkExecutionRuntime.agentSessionLinkRecordPhysicalDispatchNotAttempted(for: session, dispatchID: dispatchID)
                 },
                 recordAgentSessionLinkPhysicalDispatchFailure: { session, dispatchID in
-                    sessionLinkHost?.agentSessionLinkRecordPhysicalDispatchFailure(for: session, dispatchID: dispatchID)
+                    sessionLinkHost?.linkExecutionRuntime.agentSessionLinkRecordPhysicalDispatchFailure(for: session, dispatchID: dispatchID)
                 },
                 acceptAgentSessionLinkPrompt: { session, context, claim in
                     MainActor.assumeIsolated {
                         harnessBox?.acceptedDispatchCount += 1
-                        sessionLinkHost?.acceptAgentSessionLinkDispatch(session: session, context: context, claim: claim)
+                        (harnessBox?.localInputFixture?.viewModel ?? sessionLinkHost)?.linkExecutionRuntime.acceptAgentSessionLinkDispatch(session: session, context: context, claim: claim)
                         guard let claim else { return }
                         harnessBox?.claimStore.accept(claim)
                         harnessBox?.acceptedClaims.append(claim)
                     }
+                },
+                proveAgentSessionLinkProviderInput: { session, claim in
+                    await harnessBox?.beforeProviderInputProof?()
+                    if let host = harnessBox?.localInputFixture?.viewModel ?? sessionLinkHost {
+                        return await host.linkExecutionRuntime.agentSessionLinkProveProviderInput(for: session, claim: claim)
+                    }
+                    return await AgentSessionLinkProviderInputRelease.prove(claim) { _ in false }
+                },
+                handoffAgentSessionLinkProviderInput: { session, dispatchID, claim, proof in
+                    if let release = harnessBox?.providerInputReleaseOverride { return release() }
+                    if let host = harnessBox?.localInputFixture?.viewModel ?? sessionLinkHost {
+                        return host.linkExecutionRuntime.agentSessionLinkHandoffProviderInput(for: session, dispatchID: dispatchID, claim: claim, proof: proof)
+                    }
+                    return AgentSessionLinkProviderInputRelease.handoff(
+                        original: claim,
+                        proof: proof,
+                        current: {
+                            guard let harnessBox else { return .nothingOwed }
+                            let effectiveID = harnessBox.forcedAutoWakeID.map { AgentSessionLinkPromptDispatchID.autoWake(wakeID: $0) } ?? dispatchID
+                            return harnessBox.claimStore.claimOutcome(
+                                dispatchID: effectiveID, epoch: harnessBox.promptEpoch, inventory: harnessBox.inventory,
+                                passiveNotices: harnessBox.passiveNotices, routineQuietCheckIn: harnessBox.routineQuietCheckIn,
+                                render: AgentSessionLinkPrompts.rendered
+                            )
+                        },
+                        isPending: { _ in true },
+                        consume: { _ in false }
+                    )
                 }
             ),
             interactions: .init(
@@ -259,10 +444,9 @@ final class AgentSessionLinkRunnerHarness {
         harnessBox = self
     }
 
-    /// A `HeadlessAgentModeRunner` wired to the same hooks and provider factory as the service.
+    /// A factory-free runner using the same execution hooks; `resources` fulfills its requests.
     func makeHeadlessRunner() -> HeadlessAgentModeRunner {
         HeadlessAgentModeRunner(
-            headlessProviderFactory: headlessProviderFactory,
             hooks: hooks,
             terminalCommitBarrier: AgentRunTerminalCommitBarrier()
         )
@@ -314,6 +498,31 @@ final class AgentSessionLinkRunnerHarness {
         )
     }
 
+    func startCommand(for session: AgentTabSession) throws -> AgentSessionRuntimeStore.Command {
+        let id = try XCTUnwrap(session.activeAgentSessionID)
+        let command = try XCTUnwrap(host.runtimeCommand(sessionID: id))
+        XCTAssertTrue(command.writer.session === session)
+        return command
+    }
+
+    func makeBoundSession(agent: AgentProviderKind, tabID suppliedTabID: UUID? = nil) throws -> AgentModeViewModel.TabSession {
+        let tabID = suppliedTabID ?? UUID()
+        if suppliedTabID == nil {
+            workspaces.append(AgentSessionLinkEndpointTestSupport.installWorkspace(on: host, tabID: tabID, name: "Positive runner authority"))
+        } else {
+            XCTAssertEqual(host.workspaceManager?.activeWorkspace?.activeComposeTabID, tabID)
+            XCTAssertEqual(host.managedInputEnvironment().workspaceID, host.workspaceManager?.activeWorkspaceID)
+        }
+        let session = host.session(for: tabID)
+        session.selectedAgent = agent
+        session.hasLoadedPersistedState = true
+        _ = try XCTUnwrap(host.test_installPersistentSessionBinding(
+            sessionID: UUID(), on: session, updateWorkspaceMetadata: true
+        ))
+        session.recordRestorationAuthoritative(.persistedPayloadApplied)
+        return session
+    }
+
     func makeSession(agent: AgentProviderKind) -> AgentModeViewModel.TabSession {
         let session = AgentModeViewModel.TabSession(tabID: UUID())
         session.selectedAgent = agent
@@ -330,9 +539,17 @@ actor AgentSessionLinkCapturingHeadlessProvider: HeadlessAgentProvider {
 
     private(set) var messages: [AgentMessage] = []
     private var failuresRemaining: Int
+    private let beforeStream: (@Sendable (UUID?) async -> Void)?
+    private let onDispose: (@Sendable () async -> Void)?
 
-    init(failuresRemaining: Int = 0) {
+    init(
+        failuresRemaining: Int = 0,
+        beforeStream: (@Sendable (UUID?) async -> Void)? = nil,
+        onDispose: (@Sendable () async -> Void)? = nil
+    ) {
         self.failuresRemaining = failuresRemaining
+        self.beforeStream = beforeStream
+        self.onDispose = onDispose
     }
 
     var messageCount: Int {
@@ -341,8 +558,9 @@ actor AgentSessionLinkCapturingHeadlessProvider: HeadlessAgentProvider {
 
     func streamAgentMessage(
         _ message: AgentMessage,
-        runID _: UUID?
+        runID: UUID?
     ) async throws -> AsyncThrowingStream<AIStreamResult, Error> {
+        await beforeStream?(runID)
         messages.append(message)
         if failuresRemaining > 0 {
             failuresRemaining -= 1
@@ -351,7 +569,9 @@ actor AgentSessionLinkCapturingHeadlessProvider: HeadlessAgentProvider {
         return AsyncThrowingStream { $0.finish() }
     }
 
-    func dispose() async {}
+    func dispose() async {
+        await onDispose?()
+    }
 }
 
 // MARK: - ACP provider fake
@@ -365,11 +585,20 @@ final class AgentSessionLinkCapturingACPProvider: ACPAgentProvider, @unchecked S
     /// Normalizes session updates with the shipped default normalizer instead of dropping them, so
     /// `usage_update` reaches the usage estimator in view-model-level suites.
     var usesDefaultNormalizer = false
+    /// Classifies `session/prompt` errors with this provider's shipped rules (for example Devin's).
+    var promptErrorClassifier: (any ACPAgentProvider)?
 
     private let lock = NSLock()
     private var captured: [AgentMessage] = []
+    private var supportChecks = 0
+    private let supportOperation: (@Sendable () async throws -> ACPSupportResult)?
 
-    init(providerID: ACPProviderID, commandPath: String, environment: [String: String] = [:]) {
+    var supportCallCount: Int {
+        lock.withLock { supportChecks }
+    }
+
+    init(providerID: ACPProviderID, commandPath: String, environment: [String: String] = [:], supportOperation: (@Sendable () async throws -> ACPSupportResult)? = nil) {
+        self.supportOperation = supportOperation
         self.providerID = providerID
         self.commandPath = commandPath
         self.environment = environment
@@ -381,8 +610,18 @@ final class AgentSessionLinkCapturingACPProvider: ACPAgentProvider, @unchecked S
         return captured
     }
 
+    var supportsParameterizedModelPicker: Bool {
+        providerID == .devin
+    }
+
+    func modelParameterKind(for input: ACPModelParameterClassificationInput) -> ACPModelParameterKind? {
+        providerID == .devin && input.category == "thought_level" ? .thinking : nil
+    }
+
     func support(for _: ACPRunRequest) async throws -> ACPSupportResult {
-        .supported
+        lock.withLock { supportChecks += 1 }
+        if let supportOperation { return try await supportOperation() }
+        return .supported
     }
 
     func makeLaunchConfiguration(for request: ACPRunRequest) throws -> ACPLaunchConfiguration {
@@ -431,6 +670,10 @@ final class AgentSessionLinkCapturingACPProvider: ACPAgentProvider, @unchecked S
     func normalizeError(_ error: Error) -> Error {
         error
     }
+
+    func sessionPreservingPromptFailure(forResponseError error: [String: Any]) -> ACPSessionPreservingPromptFailure? {
+        promptErrorClassifier?.sessionPreservingPromptFailure(forResponseError: error)
+    }
 }
 
 // MARK: - Fake ACP server
@@ -463,7 +706,9 @@ final class AgentSessionLinkACPResponseGate {
     }
 
     deinit {
-        if !released { try? handle.write(contentsOf: Data([1])) }
+        if !released {
+            try? handle.write(contentsOf: Data([1]))
+        }
         try? handle.close()
     }
 }
@@ -476,8 +721,13 @@ enum AgentSessionLinkACPServerScript {
     /// traffic exists yet, so these are live-unverified):
     /// - `ACP_ADVERTISE_COMMANDS` (comma list): an `available_commands_update` right after
     ///   `session/new`; `__malformed__` sends a non-list `availableCommands`.
+    /// - `ACP_ADVERTISE_BEFORE_NEW_RESPONSE` (`1`): delivers the bootstrap advertisement before
+    ///   the `session/new` response, while the controller's session identity is still unopened.
     /// - `ACP_ADVERTISE_AFTER_PROMPT` (comma list, may be empty): a replacement list during each prompt.
     /// - `ACP_PROMPT_LOG` (path): each `session/prompt` `prompt` array, one JSON line per prompt.
+    /// - `ACP_RPC_LOG` (path): actual JSON-RPC requests and successful responses.
+    /// - `ACP_FAIL_METHOD`: rejects the named RPC after any response gate has released.
+    /// - `ACP_DEVIN_FIXTURE` (`1`): advertises SWE-2 with medium/high/max thinking choices.
     /// - `ACP_USAGE_UPDATE_ON_PROMPT` (`used,size`): a `usage_update` during each prompt.
     /// - `ACP_FOREIGN_ADVERTISE_AFTER_PROMPT` (comma list): a list for another session during each prompt.
     /// - `ACP_UNMATCHED_RESPONSE_ON_PROMPT`: a response with an unknown id during each prompt (a protocol
@@ -485,6 +735,9 @@ enum AgentSessionLinkACPServerScript {
     /// - `ACP_ADVERTISE_ON_CANCEL` (comma list): a list for the cancelled session on each `session/cancel`.
     /// - `ACP_LOAD` (`1`): open the request's `resumeSessionID` with a successful `session/load`, which
     ///   also advertises `ACP_ADVERTISE_COMMANDS`.
+    /// - `ACP_PROMPT_ERROR` (JSON-RPC error object): returned instead of a result for a process's
+    ///   `ACP_PROMPT_ERROR_AT`-th `session/prompt` (default the first), once per script directory,
+    ///   after its prompt is logged.
     static func write(to directory: URL) throws -> URL {
         let scriptURL = directory.appendingPathComponent("monitor_acp_server.py")
         let script = #"""
@@ -495,20 +748,29 @@ enum AgentSessionLinkACPServerScript {
 
         fail_marker = os.environ.get("ACP_FAIL_PROMPTS_CONTAINING")
         prompt_log = os.environ.get("ACP_PROMPT_LOG")
-        current_model = "model-a"
+        devin_fixture = os.environ.get("ACP_DEVIN_FIXTURE") == "1"
+        current_model = "swe-2-high" if devin_fixture else "model-a"
+        current_thinking = "high"
         current_mode = "ask"
+        prompt_count = 0
+
+        def trace(direction, payload):
+            path = os.environ.get("ACP_RPC_LOG")
+            if path:
+                with open(path, "a") as log:
+                    log.write(json.dumps({"direction": direction, "payload": payload}) + "\n")
 
         def config_options():
             # The controller refuses to run against a runtime that does not advertise a modern
             # session-mode select, so both selects are required here.
-            return [
+            options = [
                 {
                     "id": "model",
                     "name": "Model",
                     "category": "model",
                     "type": "select",
                     "currentValue": current_model,
-                    "options": [{"value": "model-a", "name": "Model A"}]
+                    "options": [{"value": "swe-2-high", "name": "SWE-2"}] if devin_fixture else [{"value": "model-a", "name": "Model A"}]
                 },
                 {
                     "id": "mode",
@@ -524,6 +786,13 @@ enum AgentSessionLinkACPServerScript {
                     ]
                 }
             ]
+            if devin_fixture:
+                options.append({
+                    "id": "thought_level", "name": "Thinking", "category": "thought_level",
+                    "type": "select", "currentValue": current_thinking,
+                    "options": [{"value": value, "name": value} for value in ["medium", "high", "max"]]
+                })
+            return options
 
         def notify_update(session_id, update):
             print(json.dumps({
@@ -546,7 +815,9 @@ enum AgentSessionLinkACPServerScript {
             })
 
         def respond(request_id, result=None):
-            print(json.dumps({"jsonrpc": "2.0", "id": request_id, "result": result or {}}), flush=True)
+            response = {"jsonrpc": "2.0", "id": request_id, "result": result or {}}
+            trace("response", response)
+            print(json.dumps(response), flush=True)
 
         def respond_error(request_id, message):
             print(json.dumps({
@@ -560,6 +831,7 @@ enum AgentSessionLinkACPServerScript {
                 request = json.loads(line)
             except Exception:
                 continue
+            trace("request", request)
             method = request.get("method")
             params = request.get("params") or {}
             if method == os.environ.get("ACP_HOLD_METHOD"):
@@ -568,6 +840,9 @@ enum AgentSessionLinkACPServerScript {
                     pass
                 with open(gate_path, "rb", buffering=0) as gate:
                     gate.read(1)
+            if method == os.environ.get("ACP_FAIL_METHOD"):
+                respond_error(request.get("id"), "injected startup failure")
+                continue
             if method == "initialize":
                 respond(request.get("id"), {"agentCapabilities": {"loadSession": True}, "authMethods": []})
             elif method == "session/load" and os.environ.get("ACP_FAIL_LOAD"):
@@ -577,11 +852,14 @@ enum AgentSessionLinkACPServerScript {
                 if os.environ.get("ACP_ADVERTISE_COMMANDS") is not None:
                     advertise(params.get("sessionId"), os.environ["ACP_ADVERTISE_COMMANDS"])
             elif method == "session/new":
+                advertises_before = os.environ.get("ACP_ADVERTISE_BEFORE_NEW_RESPONSE") == "1"
+                if advertises_before and os.environ.get("ACP_ADVERTISE_COMMANDS") is not None:
+                    advertise("monitor-acp-session", os.environ["ACP_ADVERTISE_COMMANDS"])
                 respond(request.get("id"), {
                     "sessionId": "monitor-acp-session",
                     "configOptions": config_options()
                 })
-                if os.environ.get("ACP_ADVERTISE_COMMANDS") is not None:
+                if not advertises_before and os.environ.get("ACP_ADVERTISE_COMMANDS") is not None:
                     advertise("monitor-acp-session", os.environ["ACP_ADVERTISE_COMMANDS"])
             elif method == "session/cancel" and os.environ.get("ACP_ADVERTISE_ON_CANCEL") is not None:
                 advertise(params.get("sessionId"), os.environ["ACP_ADVERTISE_ON_CANCEL"])
@@ -590,11 +868,24 @@ enum AgentSessionLinkACPServerScript {
                     current_model = params.get("value")
                 elif params.get("configId") == "mode":
                     current_mode = params.get("value")
+                elif params.get("configId") == "thought_level":
+                    current_thinking = params.get("value")
                 respond(request.get("id"), {"configOptions": config_options()})
             elif method == "session/prompt":
                 if prompt_log:
                     with open(prompt_log, "a") as log:
                         log.write(json.dumps(params.get("prompt")) + "\n")
+                prompt_count += 1
+                error_sent = os.path.join(os.path.dirname(os.path.abspath(__file__)), "prompt-error-sent")
+                if (os.environ.get("ACP_PROMPT_ERROR") and not os.path.exists(error_sent)
+                        and prompt_count == int(os.environ.get("ACP_PROMPT_ERROR_AT", "1"))):
+                    open(error_sent, "w").close()
+                    print(json.dumps({
+                        "jsonrpc": "2.0",
+                        "id": request.get("id"),
+                        "error": json.loads(os.environ["ACP_PROMPT_ERROR"])
+                    }), flush=True)
+                    continue
                 if os.environ.get("ACP_UNMATCHED_RESPONSE_ON_PROMPT"):
                     respond(987654, {})
                 if os.environ.get("ACP_ADVERTISE_AFTER_PROMPT") is not None:

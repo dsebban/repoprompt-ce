@@ -1,7 +1,7 @@
 import Foundation
 import RepoPromptSecureStorage
 
-actor JevRouterCredentialService: AgentTaskRouterBackendSettingsController {
+actor JevRouterCredentialService: DecisionServiceConfigurationController {
     enum ValidationResult: Equatable {
         case saved(generation: UInt64, supportedModel: String)
         case missingKey
@@ -20,7 +20,7 @@ actor JevRouterCredentialService: AgentTaskRouterBackendSettingsController {
     private var hasValidatedKey = false
     private var isValidating = false
     private var startupValidatedGeneration: UInt64?
-    private var readinessContinuations: [UUID: AsyncStream<AgentTaskRouterBackendReadiness>.Continuation] = [:]
+    private var readinessContinuations: [UUID: AsyncStream<DecisionReadiness>.Continuation] = [:]
 
     init(
         secureKeys: SecureKeysService = SecureKeysService(),
@@ -30,15 +30,15 @@ actor JevRouterCredentialService: AgentTaskRouterBackendSettingsController {
         self.client = client
     }
 
-    func readinessSnapshot() -> AgentTaskRouterBackendReadiness {
+    func readinessSnapshot() -> DecisionReadiness {
         if isValidating { return .validating(generation: generation) }
         guard hasValidatedKey else {
-            return .needsConfiguration(generation: generation, reason: "Validate a TypeSafe API key.")
+            return .needsConfiguration(generation: generation, reason: "Validate a Jev TypeSafe API key first.")
         }
         return .ready(generation: generation, policyVersion: Self.routingPolicyVersion)
     }
 
-    func readinessUpdates() -> AsyncStream<AgentTaskRouterBackendReadiness> {
+    func readinessUpdates() -> AsyncStream<DecisionReadiness> {
         let observationID = UUID()
         return AsyncStream { continuation in
             readinessContinuations[observationID] = continuation
@@ -62,17 +62,9 @@ actor JevRouterCredentialService: AgentTaskRouterBackendSettingsController {
             }
             try secureKeys.saveAPIKey(trimmed, for: .jevRouterAPIKey, accessMode: .interactive)
             guard owns(operationID), !Task.isCancelled else { return .superseded }
-            advanceGeneration(validated: true)
-            startupValidatedGeneration = generation
-            return .saved(generation: generation, supportedModel: supportedModel)
-        } catch is CancellationError {
-            return .superseded
+            return completeValidation(supportedModel: supportedModel)
         } catch {
-            guard owns(operationID), !Task.isCancelled else { return .superseded }
-            if error as? JevRoutingClientError == .authentication {
-                advanceGeneration(validated: false)
-            }
-            return .failed(Self.redactedMessage(for: error))
+            return validationFailure(error, operationID: operationID)
         }
     }
 
@@ -95,18 +87,25 @@ actor JevRouterCredentialService: AgentTaskRouterBackendSettingsController {
                 advanceGeneration(validated: false)
                 return .failed("The account does not expose a supported Jev evaluator.")
             }
-            advanceGeneration(validated: true)
-            startupValidatedGeneration = generation
-            return .saved(generation: generation, supportedModel: supportedModel)
-        } catch is CancellationError {
-            return .superseded
+            return completeValidation(supportedModel: supportedModel)
         } catch {
-            guard owns(operationID), !Task.isCancelled else { return .superseded }
-            if error as? JevRoutingClientError == .authentication {
-                advanceGeneration(validated: false)
-            }
-            return .failed(Self.redactedMessage(for: error))
+            return validationFailure(error, operationID: operationID)
         }
+    }
+
+    private func completeValidation(supportedModel: String) -> ValidationResult {
+        advanceGeneration(validated: true)
+        startupValidatedGeneration = generation
+        return .saved(generation: generation, supportedModel: supportedModel)
+    }
+
+    private func validationFailure(_ error: Error, operationID: UUID) -> ValidationResult {
+        if error is CancellationError { return .superseded }
+        guard owns(operationID), !Task.isCancelled else { return .superseded }
+        if error as? JevRoutingClientError == .authentication {
+            advanceGeneration(validated: false)
+        }
+        return .failed(Self.redactedMessage(for: error))
     }
 
     func delete(operationID: UUID) throws {
@@ -180,8 +179,8 @@ actor JevRouterCredentialService: AgentTaskRouterBackendSettingsController {
     }
 
     func perform(
-        _ action: AgentTaskRouterBackendSettingsAction
-    ) async -> AgentTaskRouterBackendSettingsActionResult {
+        _ action: DecisionServiceSettingsAction
+    ) async -> DecisionServiceSettingsActionResult {
         switch action {
         case let .validateAndSaveSecret(secret):
             return await Self.actionResult(from: validateAndSave(secret, operationID: UUID()))
@@ -252,7 +251,7 @@ actor JevRouterCredentialService: AgentTaskRouterBackendSettingsController {
         readinessContinuations.removeValue(forKey: id)
     }
 
-    private static func actionResult(from result: ValidationResult) -> AgentTaskRouterBackendSettingsActionResult {
+    private static func actionResult(from result: ValidationResult) -> DecisionServiceSettingsActionResult {
         switch result {
         case let .saved(_, supportedModel):
             .succeeded("Key verified. \(supportedModel) is available and routing is ready.")

@@ -5,21 +5,35 @@ package struct OracleGroupRuntime: Sendable {
     private let claimManager: OracleGroupClaimManager
     private let coordinator = OracleGroupCoordinator()
     private let now: @Sendable () -> Date
+    private let elapsedNow: @Sendable () -> ContinuousClock.Instant
 
     package init(
         store: any OracleGroupStore,
         claimManager: OracleGroupClaimManager,
-        now: @escaping @Sendable () -> Date = Date.init
+        now: @escaping @Sendable () -> Date = Date.init,
+        elapsedNow: @escaping @Sendable () -> ContinuousClock.Instant = { .now }
     ) {
         self.store = store
         self.claimManager = claimManager
         self.now = now
+        self.elapsedNow = elapsedNow
     }
 
     package func execute(
         _ request: Request,
         callbacks: Callbacks
     ) async throws -> Completion {
+        if let background = request.backgroundExecution {
+            let owner: OracleConversationOwner = switch request.intent {
+            case let .start(start): start.owner
+            case let .continuation(continuation): continuation.owner
+            }
+            guard owner.kind == "app-tab",
+                  background.agentSessionID == request.agentSessionID,
+                  background.agentRunID == request.runID,
+                  background.invocationID == request.invocationID
+            else { throw OracleGroupContractError.invalidGroupResult }
+        }
         switch request.intent {
         case let .start(start):
             return try await executeStart(request, start: start, callbacks: callbacks)
@@ -36,19 +50,25 @@ package extension OracleGroupRuntime {
         package let claimID: UUID
         package let input: OracleInput
         package let intent: Intent
+        package let agentSessionID: UUID?
+        package let backgroundExecution: OracleBackgroundExecution?
 
         package init(
             invocationID: UUID,
             runID: UUID,
             claimID: UUID,
             input: OracleInput,
-            intent: Intent
+            intent: Intent,
+            agentSessionID: UUID? = nil,
+            backgroundExecution: OracleBackgroundExecution? = nil
         ) {
             self.invocationID = invocationID
             self.runID = runID
             self.claimID = claimID
             self.input = input
             self.intent = intent
+            self.agentSessionID = agentSessionID
+            self.backgroundExecution = backgroundExecution
         }
     }
 
@@ -180,7 +200,7 @@ extension OracleGroupRuntime {
             updatedAt: timestamp,
             roster: start.roster,
             members: start.members,
-            turns: [OracleTurnRecord(input: request.input, state: .prepared, startedAt: timestamp)]
+            turns: [OracleTurnRecord(input: request.input, state: .prepared, startedAt: timestamp, backgroundExecution: request.backgroundExecution)]
         )
         let claim = try await claimManager.acquire(
             group: prepared,
@@ -239,10 +259,10 @@ extension OracleGroupRuntime {
             name: current.name,
             revision: current.revision &+ 1,
             createdAt: current.createdAt,
-            updatedAt: timestamp,
+            updatedAt: max(current.updatedAt, timestamp),
             roster: current.roster,
             members: current.members,
-            turns: current.turns + [OracleTurnRecord(input: request.input, state: .prepared, startedAt: timestamp)]
+            turns: current.turns + [OracleTurnRecord(input: request.input, state: .prepared, startedAt: timestamp, backgroundExecution: request.backgroundExecution)]
         )
         try await store.save(prepared, expectedRevision: current.revision)
         return try await finishPrepared(prepared, callbacks: callbacks)
@@ -288,6 +308,7 @@ extension OracleGroupRuntime {
                 turnID: turn.id,
                 input: turn.input,
                 plans: plans,
+                elapsedNow: elapsedNow,
                 progress: callbacks.progress
             )
         } catch {
@@ -333,7 +354,9 @@ extension OracleGroupRuntime {
                 ),
                     current.revision == prepared.revision,
                     current.turns.last?.id == prepared.turns.last?.id,
-                    current.turns.last?.state == .prepared
+                    current.turns.last?.state == .prepared,
+                    current.group == prepared.group,
+                    current.members == prepared.members
                 else { return }
                 let rawMessage = String(executionDescription.prefix(512))
                 let message = rawMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty

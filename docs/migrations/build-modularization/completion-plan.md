@@ -79,6 +79,41 @@ User decision: "seam, then port." The in-app seam PRs that headless depends on m
 - **Why the WorkspaceContext move still waits for Platform.** Index readiness on `7d9cecd2` shows the WorkspaceContext set (101 files) has 126 outbound file references into FileSystem and VCS. Its Features/MCP-ViewModel edges, which PR 3 removes, number about 40.
 - **Claims lists.** Each PR publishes its file claims before it moves or substantially edits any file. The PR-triage overseer sequences open contributor PRs against them.
 
+### PR 4 bounded implementation contract (2026-10-02)
+
+The approved in-app prep uses one new `Infrastructure/MCP/MCPInvocationContext.swift`
+for S5 value declarations and the Sendable S6 carrier. Existing args-only canonical
+bindings remain unchanged: the app ingress scopes the captured packet around the
+DomainRuntime host, and window adapters capture it before their first suspension.
+The existing VM retains live file-authority capture/validation and the atomic
+lifetime mutation fence. Explicit `trustedLocal` compatibility is separate from
+network authorization; a missing network packet is never local authorization.
+
+D3 consumes the existing DomainRuntime admission/settlement values and moves only
+the app client-policy value projection into `MCPToolAdmissionPolicy`. DomainRuntime
+continues owning permits, request identities, cancellation, settlement, delivery,
+and replay. No additional wire-ID deduplication or headless signature change.
+
+The nonthrowing metadata compatibility helper is **not an authorization boundary**:
+absent metadata can classify as administrative in compatibility code. Safety relies
+on mandatory binder/read ingress and the preserved scoped, explicit packet through
+the structured Host Task, runTool/start gate and heartbeat. Carrier-free MCPService
+getters return nil, never live successor metadata. No throwing-signature expansion
+into unclaimed callers or production admission weakening is included.
+
+Local source gates are green on the v8 freeze: broad ticket
+`c6cb5b47-e9e3-4aad-8f6c-42285c5a1296` executed 4,142 tests, with 4,140 passed,
+0 failed and 2 skipped; DomainRuntime 268 and MCPCore 66 passed. Exact regressions
+6, affected 195, repaired exact 11 and affected three-suite 78 passed. Final v8
+format/lint/guardrails passed with no source drift. The prior broad-v7 failure
+(4,129 passed, 11 failed, 2 skipped) remains historical evidence, not erased.
+
+Final acceptance still requires **final-head `make dev-build`**, thorough live CE
+MCP E2E (approval/denial, multiwindow, cancellation, replay), and headless
+initialize/list/read-only coverage; debug packaging/runtime checks are **NOT_RUN**.
+No lifecycle occurs without separate explicit approval through the overseer. The
+local v8 receipt does not certify integration onto a newer main.
+
 ### Soft conflicts and churn rules
 
 | Pair | Overlap | Rule |
@@ -225,7 +260,7 @@ AI                        [==== 8 ====][===== 9 =====]
 | --- | --- | --- |
 | `tests_testable_import_app_files` (non-increasing) | T1 | The regex is exact. Every test move lowers the baseline in the same PR |
 | `app_files_over_2000_lines` | T1 | Exact line counts |
-| `app_target_swift_lines` as a ceiling | T1 | Baseline plus a fixed headroom for feature work; each move PR lowers the ceiling by what it moved |
+| `app_target_swift_lines` advisory reference | T1 (advisory since 2026-10-03) | Baseline plus unchanged headroom is reported, not gated; numeric baselines and all other gates remain unchanged (see ledger policy) |
 | Import check `error` and the allowed-edge matrix | T1 | Covers the existing targets; each new target adds its row in its move PR |
 | Placement guardrail ("new files for a moved family go in its module") | T1, then extended by each move PR | This is the main "no new code in the old app" lever |
 | Per-target guardrails: no SwiftUI/AppKit in logic targets, no `RepoPromptApp` import, `bundle_main_allowed_roots` | Each target's move PR | P0.6 checklist |
@@ -428,6 +463,47 @@ The frozen branch touched these areas (`git diff --stat` [M]): MCP CLI 15 files,
 | Index `report` recorded | — | — | ✓ | ✓ |
 | `make dev-smoke` | MCP, agent, or packaging slices | — | MCP, agent, or packaging slices | ✓ |
 | Release build plus Repo Bench | Hot paths (C, D) | — | Hot paths (C, D) | ✓ (X9) |
+
+### Current benchmark availability (2026-10-29)
+
+The Settings-visible Repo Bench implementation was removed by
+`f861d16bb3a14305d1329e079ed393b317fc0508` ("Remove obsolete model benchmark
+and syntax highlighting"). The generic Repo Bench rows above are historical,
+not a requirement to recreate that removed feature during C3/D4. Report the old
+entry point as **not available**, never as a passing run or as an unrelated
+worktree-startup benchmark.
+
+For C3, retain Release build/peak-memory comparisons and the existing bounded
+workload contracts: graph-index publication proportional to batch size and catalog
+bulk-add scaling from 10,000 to 20,000 files. Record their exact heads, workloads,
+counts, configuration and actual results. These checks do not by themselves prove
+Release runtime or launch-time regression is below 10%; distinguish unavailable
+measurements and incomparable samples from demonstrated improvements. Do not
+weaken a numerical threshold or create a new benchmark framework to close this
+historical documentation gap.
+
+### C3 / M6 checkpoint reconciliation (2026-10-29)
+
+The detailed receipts and limits for source head `3d03fe5f` are in the
+[M6 ledger](ledger.md#exact-source-head-reconciliation-3d03fe5f-2026-10-29).
+The four CI shards cover all 7,600 listed identities, **including 16 skips**;
+15 app-free target parity runs pass 1,190 tests. The 113-file move audit does
+not itself measure discovery parity. Basic live MCP smoke, Debug packaging,
+validation-only universal Release packaging, independent review and hosted CI
+have separate passing receipts. Controlled-provider journey coverage is not a
+real-vendor or standalone-headless acceptance claim.
+
+The earlier monolithic discovery timeouts remain unexplained despite isolated
+case passes. The ledger now records one warm-cache before/after nonsemantic edit
+sample for the selected graph test and incremental app build, with differing owning
+targets, intervening main changes and possible cache reuse limiting comparison.
+Launch/runtime comparison remains unestablished. Both recorded Release builds
+used clean output scratch, but dependency-cache warmth, host load and the
+intervening main changes were not matched; neither comparison establishes the
+10% guardrail. Repo Bench is unavailable, and the graph and catalog workload tests are
+narrow witnesses, not a replacement. Do not treat this checkpoint as closing #1402,
+#1408 or the snapshot-only Q2 requirement. The user's review and merge decision
+remain separate from validation.
 
 ### 4.4 Byte-identical move audit (T0)
 

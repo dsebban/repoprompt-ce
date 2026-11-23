@@ -1,3 +1,4 @@
+import RepoPromptAIContracts
 import RepoPromptSecureStorage
 
 /// Preserve the provider-specific cache key while secure storage owns the cache.
@@ -30,7 +31,7 @@ extension AIProviderType {
         case .cursor: .cursorCLIAPI
         case .grokBuild: .grokAPI
         case .zAI: .zAIAPI
-        case .devin: nil
+        case .antigravity, .devin: nil
         }
     }
 }

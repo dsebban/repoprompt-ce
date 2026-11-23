@@ -1,6 +1,7 @@
 import Foundation
 import MCP
 import RepoPromptDomainRuntime
+import RepoPromptWorkspaceContext
 
 struct ContextBuilderOracleMemberHandle: Equatable {
     let laneID: OracleLaneID
@@ -269,6 +270,12 @@ enum ContextBuilderOraclePrimaryCompletionError: Error, LocalizedError, Equatabl
 
 struct ContextBuilderOracleGroupReply: Codable, Equatable {
     let result: OracleGroupResult
+    let reconciliationGuidance: String?
+
+    init(result: OracleGroupResult, reconciliationGuidance: String? = nil) {
+        self.result = result
+        self.reconciliationGuidance = OracleGroupDeliveryContract.normalizedReconciliationGuidanceOverride(reconciliationGuidance)
+    }
 
     var orderedResults: [OracleLaneResult] {
         result.oracleResults
@@ -293,7 +300,12 @@ struct ContextBuilderOracleGroupReply: Codable, Equatable {
     }
 
     func toMCPFields() -> [String: Value] {
-        OracleGroupMCPCodec.groupFields(result)
+        var fields = OracleGroupMCPCodec.groupFields(result)
+        // Absent or blank overrides omit metadata; explicit nonblank text is preserved.
+        if let reconciliationGuidance {
+            fields["oracle_reconciliation_guidance"] = .string(reconciliationGuidance)
+        }
+        return fields
     }
 }
 

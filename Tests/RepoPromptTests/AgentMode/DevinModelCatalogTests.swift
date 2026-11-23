@@ -1,68 +1,27 @@
 import Foundation
 import MCP
+import RepoPromptACPProviders
+import RepoPromptAIContracts
+import RepoPromptDomainRuntime
+import RepoPromptSettingsCore
 @_spi(TestSupport) @testable import RepoPromptApp
 import XCTest
 
 final class DevinModelCatalogTests: XCTestCase {
     override func setUp() {
         super.setUp()
-        AgentACPModelRegistry.shared.test_reset(providerID: .devin)
+        AgentModelCatalogRuntime.shared.acpRegistry.test_reset(providerID: .devin)
     }
 
     override func tearDown() {
-        AgentACPModelRegistry.shared.test_reset(providerID: .devin)
+        AgentModelCatalogRuntime.shared.acpRegistry.test_reset(providerID: .devin)
         super.tearDown()
     }
 
     // MARK: - Catalog
 
-    func testAdvertisedFamiliesExpandIntoEffortEncodedIDs() {
-        let catalog = DevinModelCatalog(snapshot: Self.snapshot)
-
-        XCTAssertEqual(catalog.entries.map(\.option.rawValue), [
-            "gpt-6-sol-none", "gpt-6-sol-low", "gpt-6-sol-medium", "gpt-6-sol-high",
-            "swe-2-medium", "swe-2-high", "swe-2-max",
-            "swe-1-7-medium",
-            "fusion-a-high-sidekick-b-medium",
-            "claude-opus-4-6"
-        ])
-        let high = try? XCTUnwrap(catalog.entry(matching: " GPT-6-SOL-HIGH "))
-        XCTAssertEqual(high?.option.displayName, "GPT-6 Sol · High")
-        XCTAssertEqual(high?.familyDisplayName, "GPT-6 Sol")
-        XCTAssertEqual(high?.effortDisplayName, "High")
-        XCTAssertEqual(high?.advertisedModelRaw, "gpt-6-sol-medium")
-        XCTAssertEqual(high?.thinking, .init(configID: "thought_level", choiceRaw: "high"))
-        XCTAssertEqual(catalog.entry(matching: "swe-2-max")?.familyDisplayName, "SWE-2")
-        // The advertised ID is itself an encoded selection: choosing it resets the effort.
-        XCTAssertEqual(catalog.entry(matching: "gpt-6-sol-medium")?.thinking?.choiceRaw, "medium")
-        XCTAssertTrue(catalog.entry(matching: "gpt-6-sol-medium")?.option.isProviderDefault == true)
-        XCTAssertFalse(catalog.entry(matching: "gpt-6-sol-high")?.option.isProviderDefault == true)
-    }
-
-    func testNonCLIFamiliesAndOpaqueModelsStayAdvertisedOnly() {
-        let catalog = DevinModelCatalog(snapshot: Self.snapshot)
-
-        for raw in ["swe-1-7-medium", "fusion-a-high-sidekick-b-medium", "claude-opus-4-6"] {
-            let entry = catalog.entry(matching: raw)
-            XCTAssertNil(entry?.thinking, raw)
-            XCTAssertNil(entry?.effortDisplayName, raw)
-        }
-        XCTAssertNil(catalog.entry(matching: "swe-1-7-max"))
-        XCTAssertNil(catalog.entry(matching: "fusion-a-high-sidekick-b-high"))
-        XCTAssertTrue(DevinModelCatalog(snapshot: nil).entries.isEmpty)
-    }
-
-    func testMenuGroupsNestEffortsUnderFamilies() {
-        let catalog = DevinModelCatalog(snapshot: Self.snapshot)
-        let groups = catalog.menuGroups(for: catalog.entries.map(\.option))
-
-        XCTAssertEqual(groups.map(\.displayName), ["GPT-6 Sol", "SWE-2", "SWE-1.7", "Fusion", "Claude Opus 4.6"])
-        XCTAssertEqual(groups.map(\.rendersAsSubmenu), [true, true, false, false, false])
-        XCTAssertEqual(groups[0].entries.map(\.effortDisplayName), ["None", "Low", "Medium", "High"])
-    }
-
     func testAgentModeAndOracleShareTheSameDevinIDs() {
-        AgentACPModelRegistry.shared.updateDiscoveredModels(Self.snapshot, for: .devin)
+        AgentModelCatalogRuntime.shared.acpRegistry.updateDiscoveredModels(Self.snapshot, for: .devin)
         let availability = AgentModelCatalog.AvailabilityContext(devinAvailable: true)
 
         let agentIDs = AgentModelCatalog.options(for: .devin, availability: availability).map(\.rawValue)
@@ -105,7 +64,7 @@ final class DevinModelCatalogTests: XCTestCase {
     }
 
     func testListAgentsGroupsDevinEffortsByCatalogFamily() {
-        AgentACPModelRegistry.shared.updateDiscoveredModels(Self.snapshot, for: .devin)
+        AgentModelCatalogRuntime.shared.acpRegistry.updateDiscoveredModels(Self.snapshot, for: .devin)
         let models: [Value] = DevinModelCatalog.current.entries.map {
             .object(["model_id": .string("devin:\($0.option.rawValue)"), "name": .string($0.option.displayName)])
         }
@@ -133,10 +92,111 @@ final class DevinModelCatalogTests: XCTestCase {
         }
     }
 
+    func testRepeatedWindowPickerWorkload() {
+        // Generic IDs with the current catalog's cardinality: 123 advertisements,
+        // 106 parameter sets, 37 expanding families, and 243 derived rows.
+        // The historical startup profiles did not record provider cardinality.
+        let snapshot = Self.pickerWorkloadSnapshot()
+        let beforePublication = DevinModelCatalog.test_expansionCount
+        XCTAssertTrue(AgentModelCatalogRuntime.shared.acpRegistry.updateDiscoveredModels(snapshot, for: .devin))
+        XCTAssertEqual(DevinModelCatalog.test_expansionCount - beforePublication, 1)
+        let models = ACPAIModelCatalog.devinModelsFromStore()
+        XCTAssertEqual(models.count, 243)
+        let expectedOrder = AIModel.sortedForPicker(models.reversed()).map(\.modelName)
+        let before = DevinModelCatalog.test_expansionCount
+        let start = ContinuousClock.now
+        for _ in 0 ..< 27 {
+            for model in models {
+                XCTAssertEqual(model.displayName, DevinModelCatalog.current.entry(matching: model.modelName)?.option.displayName)
+            }
+            XCTAssertEqual(AIModel.sortedForPicker(models.reversed()).map(\.modelName), expectedOrder)
+        }
+        let expansions = DevinModelCatalog.test_expansionCount - before
+        print("DEVIN_PICKER_WORKLOAD advertisements=123 parameterSets=106 expandingFamilies=37 entries=243 windows=27 expansions=\(expansions) elapsed=\(start.duration(to: .now))")
+        XCTAssertEqual(expansions, 0)
+        XCTAssertFalse(AgentModelCatalogRuntime.shared.acpRegistry.updateDiscoveredModels(snapshot, for: .devin))
+        XCTAssertEqual(DevinModelCatalog.test_expansionCount, before)
+
+        let oldCatalog = DevinModelCatalog.current
+        let changed = Self.pickerWorkloadSnapshot(familyLabel: "Updated Family")
+        XCTAssertTrue(AgentModelCatalogRuntime.shared.acpRegistry.updateDiscoveredModels(changed, for: .devin))
+        XCTAssertEqual(DevinModelCatalog.test_expansionCount - before, 1)
+        XCTAssertEqual(DevinModelCatalog.current.entries.count, 243)
+        XCTAssertEqual(AIModel.devinCustom(name: "gpt-6-family-0-high").displayName, "Updated Family 0 · High")
+        let narrowed = Self.pickerWorkloadSnapshot(familyLabel: "Updated Family", includeUltra: false)
+        XCTAssertTrue(AgentModelCatalogRuntime.shared.acpRegistry.updateDiscoveredModels(narrowed, for: .devin))
+        XCTAssertEqual(DevinModelCatalog.current.entries.count, 237)
+        XCTAssertNil(DevinModelCatalog.current.entry(matching: "gpt-6-family-0-ultra"))
+        XCTAssertEqual(oldCatalog.entry(matching: "gpt-6-family-0-high")?.option.displayName, "GPT-6 Family 0 · High")
+        XCTAssertEqual(oldCatalog.entries.count, 243)
+        XCTAssertEqual(DevinModelCatalog.test_expansionCount - before, 2)
+    }
+
+    private static func pickerWorkloadSnapshot(
+        familyLabel: String = "GPT-6 Family",
+        includeUltra: Bool = true
+    ) -> ACPDiscoveredSessionModels {
+        // Effort-count distributions only; no real provider IDs or labels are copied.
+        let expandingCounts = [(6, 6), (5, 13), (4, 6), (3, 8), (2, 4)]
+            .flatMap { Array(repeating: $0.0, count: $0.1) }
+        let opaqueCounts = [(5, 63), (4, 2), (3, 2), (2, 2), (0, 17)]
+            .flatMap { Array(repeating: $0.0, count: $0.1) }
+        let counts = expandingCounts + opaqueCounts
+        let options = counts.indices.map { index in
+            let raw = index < expandingCounts.count ? "gpt-6-family-\(index)-medium" : "fusion-fixture-\(index)-medium"
+            return AgentModelOption(rawValue: raw, displayName: "\(familyLabel) \(index)", description: nil, isDefault: index == 0)
+        }
+        let parameterSets = counts.indices.compactMap { index -> ACPModelParameterSet? in
+            let count = counts[index]
+            guard count > 0 else { return nil }
+            var choices: [String] = if count == 2 {
+                ["medium", "high"]
+            } else if count == 3 {
+                ["medium", "high", "max"]
+            } else {
+                Array(["none", "low", "medium", "high", "xhigh", "ultra"].prefix(count))
+            }
+            if !includeUltra { choices.removeAll { $0 == "ultra" } }
+            return thinkingSet(options[index].rawValue, choices, current: "medium")
+        }
+        return ACPDiscoveredSessionModels(
+            options: options,
+            currentModelRaw: options[0].rawValue,
+            modelParameterSets: parameterSets
+        )
+    }
+
+    func testStoreWarmKeepsNewerLiveCatalogAndReadsDoNotWarm() async {
+        AgentModelCatalogRuntime.shared.acpRegistry.updateDiscoveredModels(Self.snapshot, for: .devin)
+        AgentModelCatalogRuntime.shared.acpRegistry.test_clearMemoryPreservingStore(providerID: .devin)
+        let before = DevinModelCatalog.test_expansionCount
+        XCTAssertTrue(DevinModelCatalog.current.entries.isEmpty)
+        XCTAssertNil(ACPAIModelCatalog.devinModelOption(for: "gpt-6-sol-high"))
+        XCTAssertEqual(DevinModelCatalog.test_expansionCount, before)
+
+        await AgentModelCatalogRuntime.shared.acpRegistry.test_warmStandardStore()
+        XCTAssertEqual(DevinModelCatalog.test_expansionCount - before, 1)
+        XCTAssertEqual(AIModel.devinCustom(name: "gpt-6-sol-high").displayName, "GPT-6 Sol · High")
+
+        AgentModelCatalogRuntime.shared.acpRegistry.test_clearMemoryPreservingStore(providerID: .devin)
+        let beforeRace = DevinModelCatalog.test_expansionCount
+        await AgentModelCatalogRuntime.shared.acpRegistry.warmStandardStoreIfNeeded {
+            // Store A has finished loading. Install live B before A is committed.
+            AgentModelCatalogRuntime.shared.acpRegistry.updateDiscoveredModels(Self.pickerWorkloadSnapshot(), for: .devin)
+        }
+        XCTAssertEqual(DevinModelCatalog.test_expansionCount - beforeRace, 1)
+        XCTAssertEqual(DevinModelCatalog.current.entries.count, 243)
+        XCTAssertEqual(AIModel.devinCustom(name: "gpt-6-family-0-high").displayName, "GPT-6 Family 0 · High")
+        XCTAssertNil(DevinModelCatalog.current.entry(matching: "gpt-6-sol-high"))
+
+        AgentModelCatalogRuntime.shared.acpRegistry.test_reset(providerID: .devin)
+        XCTAssertTrue(DevinModelCatalog.current.entries.isEmpty)
+    }
+
     // MARK: - ACP boundary
 
     func testEncodedIDSelectsAdvertisedModelThenThoughtLevelBeforePrompt() async throws {
-        AgentACPModelRegistry.shared.updateDiscoveredModels(Self.snapshot, for: .devin)
+        AgentModelCatalogRuntime.shared.acpRegistry.updateDiscoveredModels(Self.snapshot, for: .devin)
         let fixture = try makeFixture()
         _ = try await fixture.controller.bootstrap()
 
@@ -165,7 +225,7 @@ final class DevinModelCatalogTests: XCTestCase {
     }
 
     func testUnadvertisedLiveEffortFailsBeforeThoughtMutationOrPrompt() async throws {
-        AgentACPModelRegistry.shared.updateDiscoveredModels(Self.snapshot, for: .devin)
+        AgentModelCatalogRuntime.shared.acpRegistry.updateDiscoveredModels(Self.snapshot, for: .devin)
         // The live session no longer offers `none` for GPT-6 Sol.
         let fixture = try makeFixture(environment: ["ACP_SOL_CHOICES": "low,medium,high"])
         _ = try await fixture.controller.bootstrap()
@@ -242,7 +302,8 @@ final class DevinModelCatalogTests: XCTestCase {
                 resumeSessionID: nil,
                 attachments: [],
                 taskLabelKind: nil
-            )
+            ),
+            allowsProviderProcessLaunchForTesting: true
         )
         addTeardownBlock { await controller.shutdown() }
         return Fixture(controller: controller, recordURL: recordURL)

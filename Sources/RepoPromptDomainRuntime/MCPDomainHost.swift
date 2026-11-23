@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptShared
 
 package enum MCPDomainHostLifecycle: String, CaseIterable, Sendable {
     case accepting
@@ -56,7 +57,9 @@ package struct MCPDomainAdmittedContext: Equatable, Sendable {
 }
 
 package enum MCPDomainAdmittedContextValues {
-    @TaskLocal package static var current: MCPDomainAdmittedContext?
+    // Boxed: runtime-sized payloads must not use `@TaskLocal` directly (#1039).
+    package static let currentTaskLocal = BoxedTaskLocal<MCPDomainAdmittedContext?>(nil)
+    package static var current: MCPDomainAdmittedContext? { currentTaskLocal.get() }
 }
 
 package struct MCPDomainHostInvocation: Sendable {
@@ -296,11 +299,11 @@ package actor MCPDomainHost {
                 guard resolvedIsActive else {
                     throw MCPDomainHostError.staleRegistration(toolName: toolName)
                 }
-                let value = try await MCPDomainInvocationSecurityContext.$current.withValue(
+                let value = try await MCPDomainInvocationSecurityContext.currentTaskLocal.withValue(
                     securityContext
                 ) {
                     try admissionDeadline?.check()
-                    return try await MCPDomainAdmittedContextValues.$current.withValue(
+                    return try await MCPDomainAdmittedContextValues.currentTaskLocal.withValue(
                         admittedContext
                     ) {
                         try admissionDeadline?.check()
@@ -388,6 +391,16 @@ package actor MCPDomainHost {
         )
         return handle
     }
+
+    #if DEBUG
+        /// Observes the existing progress actor for deterministic test barriers only.
+        package func debugRequestProgressStateForTesting(
+            _ handle: MCPDomainRequestProgressHandle
+        ) -> MCPRequestProgressState? {
+            guard let record = requestProgressByStateID[handle.stateID], record.handle == handle else { return nil }
+            return record.state
+        }
+    #endif
 
     package func sendRequestProgress(
         _ handle: MCPDomainRequestProgressHandle,

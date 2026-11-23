@@ -11,6 +11,9 @@ package enum OracleGroupContractError: Error, LocalizedError, Equatable {
     case invalidConversationOwner
     case invalidPublicChatID
     case modelOverrideOnContinuation
+    case additionalOraclesOnContinuation
+    case duplicateAdditionalOracles
+    case unmatchedAdditionalOracles(unmatched: [String], selectable: [String], primaryOnly: Bool)
     case invalidLaneResult(Int)
     case invalidExecutionProfile
     case invalidGroupResult
@@ -39,6 +42,12 @@ package enum OracleGroupContractError: Error, LocalizedError, Equatable {
             "Oracle public chat identifiers must be non-empty."
         case .modelOverrideOnContinuation:
             "Oracle model overrides are valid only when starting a new conversation."
+        case .additionalOraclesOnContinuation:
+            "additional_oracles is valid only when starting a new conversation."
+        case .duplicateAdditionalOracles:
+            "additional_oracles must not contain duplicate identifiers."
+        case let .unmatchedAdditionalOracles(unmatched, selectable, primaryOnly):
+            "Unmatched additional_oracles: \(unmatched.joined(separator: ", ")). Selectable identifiers: [\(selectable.joined(separator: ", "))].\(primaryOnly ? " The primary is always included; set it with model." : "")"
         case let .invalidLaneResult(index):
             "Oracle lane \(index) has an invalid role, status, or payload."
         case .invalidExecutionProfile:
@@ -89,6 +98,51 @@ package enum OracleRosterContract {
     /// User-facing lane title. Index 0 is "Oracle"; later lanes are "Oracle 2"…"Oracle 5".
     package static func displayLabel(laneIndex: Int) -> String {
         laneIndex <= 0 ? "Oracle" : "Oracle \(laneIndex + 1)"
+    }
+}
+
+package enum OracleAdditionalOraclesContract {
+    package static let argumentName = "additional_oracles"
+
+    package static func schemaProperty() -> Value {
+        .object([
+            "description": .string("Subset of configured additional Oracle model identifiers for a new conversation. Omitted runs all; empty runs primary only."),
+            "anyOf": .array([
+                .object([
+                    "type": .string("array"),
+                    "items": .object(["type": .string("string"), "maxLength": .int(OracleRosterContract.maximumModelIdentifierLength)]),
+                    "maxItems": .int(OracleRosterContract.maximumAdditionalCount),
+                    "uniqueItems": .bool(true)
+                ]),
+                .object(["type": .string("null")])
+            ])
+        ])
+    }
+
+    package static func normalizedIdentifiers(_ identifiers: [String]) throws -> [String] {
+        let normalized = try OracleRosterContract.normalizedAdditionalModelIDs(identifiers)
+        guard Set(normalized).count == normalized.count else {
+            throw OracleGroupContractError.duplicateAdditionalOracles
+        }
+        return normalized
+    }
+
+    package static func parseArguments(_ arguments: [String: Value]) throws -> [String]? {
+        guard let value = arguments[argumentName], value != .null else { return nil }
+        guard case let .array(values) = value else {
+            throw MCPError.invalidParams("additional_oracles must be an array of model identifiers.")
+        }
+        let identifiers = try values.map { value in
+            guard case let .string(identifier) = value else {
+                throw MCPError.invalidParams("additional_oracles entries must be strings.")
+            }
+            return identifier
+        }
+        do {
+            return try normalizedIdentifiers(identifiers)
+        } catch {
+            throw MCPError.invalidParams(error.localizedDescription)
+        }
     }
 }
 
@@ -194,6 +248,23 @@ package struct OracleRoster: Codable, Equatable {
         )
     }
 
+    package func selectingAdditional(_ identifiers: [String]?) throws -> Self {
+        guard let identifiers else { return self }
+        let requested = try OracleAdditionalOraclesContract.normalizedIdentifiers(identifiers)
+        var seen = Set<String>()
+        let selectable = additional.map(\.modelID).filter { seen.insert($0).inserted }
+        let unmatched = requested.filter { !selectable.contains($0) }
+        if !unmatched.isEmpty {
+            throw OracleGroupContractError.unmatchedAdditionalOracles(
+                unmatched: unmatched,
+                selectable: selectable,
+                primaryOnly: unmatched.contains(primary.modelID)
+            )
+        }
+        let selected = Set(requested)
+        return try Self(primary: primary, additional: additional.filter { selected.contains($0.modelID) })
+    }
+
     package var orderedModels: [OracleModelReference] {
         [primary] + additional
     }
@@ -263,6 +334,13 @@ package struct OracleConversationOwner: Hashable, Codable {
         }
         self.kind = kind
         self.identifier = identifier
+    }
+
+    package static func appTab(workspaceID: UUID?, tabID: UUID) throws -> Self {
+        try OracleConversationOwner(
+            kind: "app-tab",
+            identifier: "workspace:\(workspaceID?.uuidString ?? "none"):tab:\(tabID.uuidString)"
+        )
     }
 
     package init(from decoder: Decoder) throws {
@@ -474,6 +552,13 @@ package enum OracleLaneResultStatus: String, Codable {
 }
 
 package struct OracleLaneError: Codable, Equatable {
+    /// Shared by live coverage and bounded persistence so truncation cannot
+    /// turn a known timeout into a generic provider failure.
+    package static func indicatesTimeout(code: String?, message: String?) -> Bool {
+        let text = "\(code ?? "") \(message ?? "")".lowercased()
+        return text.contains("timeout") || text.contains("timed out") || text.contains("timed_out")
+    }
+
     package let code: String
     package let message: String
     package let partialResponse: String?
@@ -531,7 +616,17 @@ package struct OracleExecutionProfile: Codable, Equatable {
     }
 }
 
+/// Invalid optional timing never invalidates an otherwise valid canonical outcome.
+package func normalizedOracleElapsed(_ value: Double?) -> Double? {
+    guard let value, value.isFinite, value >= 0,
+          Int(exactly: value.rounded(.down)) != nil else { return nil }
+    return value == 0 ? 0 : value
+}
+
 package struct OracleLaneResult: Codable, Equatable {
+    /// Exact assistant reply captured at creation; never inferred from message content or dates.
+    package let assistantReplyID: UUID?
+    package let elapsedSeconds: Double?
     package let laneIndex: Int
     package let role: OracleLaneRole
     package let chatID: String
@@ -539,6 +634,8 @@ package struct OracleLaneResult: Codable, Equatable {
     package let modelID: String
     package let status: OracleLaneResultStatus
     package let executionProfile: OracleExecutionProfile?
+    /// Exact assistant-message display text captured by the app; absent for older/direct results.
+    package let capturedModelName: String?
     package let response: String?
     package let error: OracleLaneError?
 
@@ -548,9 +645,12 @@ package struct OracleLaneResult: Codable, Equatable {
         providerID: String?,
         modelID: String,
         status: OracleLaneResultStatus,
+        elapsedSeconds: Double? = nil,
         executionProfile: OracleExecutionProfile? = nil,
+        capturedModelName: String? = nil,
         response: String? = nil,
-        error: OracleLaneError? = nil
+        error: OracleLaneError? = nil,
+        assistantReplyID: UUID? = nil
     ) throws {
         let role: OracleLaneRole = laneIndex == 0 ? .primary : .additional
         try Self.validate(
@@ -570,6 +670,9 @@ package struct OracleLaneResult: Codable, Equatable {
         self.modelID = try OracleRosterContract.normalizedModelID(modelID)
         self.status = status
         self.executionProfile = executionProfile
+        self.capturedModelName = capturedModelName
+        self.elapsedSeconds = normalizedOracleElapsed(elapsedSeconds)
+        self.assistantReplyID = assistantReplyID
         self.response = response
         self.error = error
     }
@@ -582,6 +685,9 @@ package struct OracleLaneResult: Codable, Equatable {
         case modelID = "model_id"
         case status
         case executionProfile = "execution_profile"
+        case capturedModelName = "captured_model_name"
+        case elapsedSeconds = "elapsed_seconds"
+        case assistantReplyID = "assistant_reply_id"
         case response
         case error
     }
@@ -595,6 +701,9 @@ package struct OracleLaneResult: Codable, Equatable {
         let modelID = try container.decode(String.self, forKey: .modelID)
         let status = try container.decode(OracleLaneResultStatus.self, forKey: .status)
         let executionProfile = try container.decodeIfPresent(OracleExecutionProfile.self, forKey: .executionProfile)
+        let capturedModelName = try container.decodeIfPresent(String.self, forKey: .capturedModelName)
+        let elapsedSeconds = try? container.decodeIfPresent(Double.self, forKey: .elapsedSeconds)
+        let assistantReplyID = try? container.decodeIfPresent(UUID.self, forKey: .assistantReplyID)
         let response = try container.decodeIfPresent(String.self, forKey: .response)
         let error = try container.decodeIfPresent(OracleLaneError.self, forKey: .error)
         try Self.validate(
@@ -614,6 +723,9 @@ package struct OracleLaneResult: Codable, Equatable {
         self.modelID = try OracleRosterContract.normalizedModelID(modelID)
         self.status = status
         self.executionProfile = executionProfile
+        self.capturedModelName = capturedModelName
+        self.elapsedSeconds = normalizedOracleElapsed(elapsedSeconds)
+        self.assistantReplyID = assistantReplyID
         self.response = response
         self.error = error
     }
@@ -880,6 +992,18 @@ package enum OracleTurnState: String, Codable {
     case terminal
 }
 
+package struct OracleBackgroundExecution: Codable, Equatable, Sendable {
+    package let agentSessionID: UUID
+    package let agentRunID: UUID
+    package let invocationID: UUID
+
+    package init(agentSessionID: UUID, agentRunID: UUID, invocationID: UUID) {
+        self.agentSessionID = agentSessionID
+        self.agentRunID = agentRunID
+        self.invocationID = invocationID
+    }
+}
+
 package struct OracleTurnRecord: Codable, Equatable {
     package let id: OracleTurnID
     package let input: OracleInput
@@ -889,6 +1013,7 @@ package struct OracleTurnRecord: Codable, Equatable {
     package let status: OracleGroupStatus?
     package let warnings: [OracleGroupWarning]
     package let results: [OracleLaneResult]
+    package let backgroundExecution: OracleBackgroundExecution?
 
     package init(
         id: OracleTurnID = OracleTurnID(),
@@ -898,7 +1023,8 @@ package struct OracleTurnRecord: Codable, Equatable {
         finishedAt: Date? = nil,
         status: OracleGroupStatus? = nil,
         warnings: [OracleGroupWarning] = [],
-        results: [OracleLaneResult] = []
+        results: [OracleLaneResult] = [],
+        backgroundExecution: OracleBackgroundExecution? = nil
     ) {
         self.id = id
         self.input = input
@@ -908,6 +1034,7 @@ package struct OracleTurnRecord: Codable, Equatable {
         self.status = status
         self.warnings = warnings
         self.results = results
+        self.backgroundExecution = backgroundExecution
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -919,19 +1046,21 @@ package struct OracleTurnRecord: Codable, Equatable {
         case status
         case warnings
         case results
+        case backgroundExecution
     }
 
     package init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        self.init(
-            id: try container.decode(OracleTurnID.self, forKey: .id),
-            input: try container.decode(OracleInput.self, forKey: .input),
-            state: try container.decode(OracleTurnState.self, forKey: .state),
-            startedAt: try container.decode(Date.self, forKey: .startedAt),
-            finishedAt: try container.decodeIfPresent(Date.self, forKey: .finishedAt),
-            status: try container.decodeIfPresent(OracleGroupStatus.self, forKey: .status),
-            warnings: try container.decodeIfPresent([OracleGroupWarning].self, forKey: .warnings) ?? [],
-            results: try container.decode([OracleLaneResult].self, forKey: .results)
+        try self.init(
+            id: container.decode(OracleTurnID.self, forKey: .id),
+            input: container.decode(OracleInput.self, forKey: .input),
+            state: container.decode(OracleTurnState.self, forKey: .state),
+            startedAt: container.decode(Date.self, forKey: .startedAt),
+            finishedAt: container.decodeIfPresent(Date.self, forKey: .finishedAt),
+            status: container.decodeIfPresent(OracleGroupStatus.self, forKey: .status),
+            warnings: container.decodeIfPresent([OracleGroupWarning].self, forKey: .warnings) ?? [],
+            results: container.decode([OracleLaneResult].self, forKey: .results),
+            backgroundExecution: container.decodeIfPresent(OracleBackgroundExecution.self, forKey: .backgroundExecution)
         )
     }
 }
@@ -1042,7 +1171,8 @@ package extension OracleGroupDocument {
             finishedAt: finishedAt,
             status: result.status,
             warnings: result.warnings,
-            results: result.oracleResults
+            results: result.oracleResults,
+            backgroundExecution: turn.backgroundExecution
         )
         return try Self(
             schemaVersion: schemaVersion,
@@ -1051,7 +1181,7 @@ package extension OracleGroupDocument {
             name: name,
             revision: revision &+ 1,
             createdAt: createdAt,
-            updatedAt: finishedAt,
+            updatedAt: max(updatedAt, finishedAt),
             roster: roster,
             members: members,
             turns: Array(turns.dropLast()) + [terminalTurn]
@@ -1145,7 +1275,8 @@ package enum OracleConversationRoute: Equatable {
         chatID: String?,
         newChat: Bool,
         modelOverride: String?,
-        whenMissingChatID: OracleMissingConversationBehavior
+        whenMissingChatID: OracleMissingConversationBehavior,
+        additionalOracles: [String]?
     ) throws -> Self {
         let chatID = chatID?.trimmingCharacters(in: .whitespacesAndNewlines)
         if chatID?.isEmpty == true { throw OracleGroupContractError.invalidPublicChatID }
@@ -1154,6 +1285,9 @@ package enum OracleConversationRoute: Equatable {
         if let chatID {
             guard modelOverride == nil else {
                 throw OracleGroupContractError.modelOverrideOnContinuation
+            }
+            guard additionalOracles == nil else {
+                throw OracleGroupContractError.additionalOraclesOnContinuation
             }
             return .continuation(chatID: chatID)
         }
@@ -1164,6 +1298,9 @@ package enum OracleConversationRoute: Equatable {
             guard modelOverride == nil else {
                 throw OracleGroupContractError.modelOverrideOnContinuation
             }
+            guard additionalOracles == nil else {
+                throw OracleGroupContractError.additionalOraclesOnContinuation
+            }
             return .implicitContinuation
         }
     }
@@ -1172,10 +1309,12 @@ package enum OracleConversationRoute: Equatable {
 package struct OracleRosterResolutionRequest: Codable, Equatable {
     package let primaryModelOverride: String?
     package let newChat: Bool
+    package let additionalOracles: [String]?
 
-    package init(primaryModelOverride: String? = nil, newChat: Bool) {
+    package init(primaryModelOverride: String? = nil, newChat: Bool, additionalOracles: [String]? = nil) {
         self.primaryModelOverride = primaryModelOverride
         self.newChat = newChat
+        self.additionalOracles = additionalOracles
     }
 }
 

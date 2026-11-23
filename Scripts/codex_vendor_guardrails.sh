@@ -64,7 +64,6 @@ for path in \
     ThirdPartyLicenses/codex/LICENSE \
     ThirdPartyLicenses/codex/NOTICE \
     ThirdPartyLicenses/codex/README.md \
-    ThirdPartyLicenses/codex/ZSH-LICENCE \
     ThirdPartyLicenses/codex/SHA256SUMS; do
     [[ -f "$path" ]] || fail "Missing Codex legal inventory file: $path"
 done
@@ -84,8 +83,6 @@ done
 
 grep -F "## OpenAI Codex" THIRD_PARTY_NOTICES.md >/dev/null ||
     fail "THIRD_PARTY_NOTICES.md is missing the OpenAI Codex section"
-grep -F "codex-resources/zsh/bin/zsh" THIRD_PARTY_NOTICES.md >/dev/null ||
-    fail "THIRD_PARTY_NOTICES.md is missing the bundled Zsh notice"
 grep -F "codex-resources/voice/" THIRD_PARTY_NOTICES.md >/dev/null ||
     fail "THIRD_PARTY_NOTICES.md is missing the bundled voice-runtime notice"
 codex_manifest_version="$(python3 Scripts/codex_runtime_artifact.py manifest-version)"
@@ -148,9 +145,14 @@ for path in ("bin/codex", "bin/codex-code-mode-host"):
 expected_release_profiles["codex-resources/voice/bin/codex-voice-host"] = AUDIO_INPUT_PROFILE
 if manifest.get("releaseSigningEntitlements") != expected_release_profiles:
     sys.exit("pinned release-signing profiles must grant only the approved V8 and voice audio-input entitlements")
-for policy in manifest.get("signedExecutables", []):
-    if policy.get("entitlements") != V8_PROFILE:
-        sys.exit(f"vendor signature policy for {policy.get('path')} must pin exactly the two approved V8 entitlements")
+expected_vendor_profiles = {
+    "bin/codex": V8_PROFILE,
+    "bin/codex-code-mode-host": V8_PROFILE,
+    "bin/codex-exec-server": {},
+}
+vendor_profiles = {policy["path"]: policy.get("entitlements") for policy in manifest["signedExecutables"]}
+if vendor_profiles != expected_vendor_profiles:
+    sys.exit("pinned vendor signature policies must grant V8 entitlements only to Codex and its code-mode host")
 plist = plistlib.loads(Path("AppBundle/CodexV8JIT.entitlements").read_bytes())
 if plist != V8_PROFILE:
     sys.exit("AppBundle/CodexV8JIT.entitlements must contain exactly the two approved V8 entitlements")

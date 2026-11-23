@@ -1,10 +1,20 @@
 import AppKit
 import RepoPromptInstrumentation
+import RepoPromptSettingsCore
 import SwiftUI
 
 // MARK: - Oracle Pill
 
 enum AgentOraclePillLogic {
+    static func singleOracleModelName(messages: [AIChatMessage], activeQueryID: UUID?, isStreaming: Bool) -> String? {
+        let message: AIChatMessage? = if let activeQueryID {
+            messages.first { $0.id == activeQueryID && !$0.isUser }
+        } else {
+            isStreaming ? nil : messages.last.flatMap { $0.isUser ? nil : $0 }
+        }
+        return message?.modelName.flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
+    }
+
     struct ExplicitOpenRequest: Equatable {
         let generation: UInt64
         let workspaceID: UUID
@@ -121,12 +131,11 @@ enum AgentOraclePillLogic {
     }
 
     static func aggregateOracleCount(configuredAdditionalCount: Int, sessions: [ChatSession]) -> Int {
-        let configured = 1 + configuredAdditionalCount
-        guard let latest = sessions.max(by: { $0.savedAt < $1.savedAt }),
-              latest.oracleGroupID != nil
-        else { return configured }
-        let projected = min(max(latest.oracleGroupSize ?? 1, 1), 5)
-        return max(configured, projected)
+        guard let latest = sessions.max(by: { $0.savedAt < $1.savedAt }) else {
+            return 1 + configuredAdditionalCount
+        }
+        guard latest.oracleGroupID != nil else { return 1 }
+        return min(max(latest.oracleGroupSize ?? 1, 1), 5)
     }
 
     static func latestStreamingSession(
@@ -190,35 +199,6 @@ enum AgentOraclePillLogic {
         }
         guard matches.count == 1 else { return nil }
         return matches[0]
-    }
-
-    enum LaneDotState: Equatable {
-        case streaming
-        case failed
-        case completed
-    }
-
-    static func lastAssistantContent(
-        liveMessages: [AIChatMessage],
-        storedMessages: [StoredMessage]
-    ) -> String? {
-        if let last = liveMessages.last(where: { !$0.isUser }) {
-            return last.content
-        }
-        return storedMessages.last(where: { !$0.isUser })?.rawText
-    }
-
-    static func assistantContentIndicatesFailure(_ content: String?) -> Bool {
-        guard let content else { return false }
-        if content.contains("\n--\nError:\n") { return true }
-        let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.hasPrefix("Error:")
-    }
-
-    static func laneDotState(isStreaming: Bool, lastAssistantContent: String?) -> LaneDotState {
-        if isStreaming { return .streaming }
-        if assistantContentIndicatesFailure(lastAssistantContent) { return .failed }
-        return .completed
     }
 }
 
@@ -316,17 +296,18 @@ struct AgentOraclePill: View {
         return session.name
     }
 
+    func memberDotState(for session: ChatSession) -> OracleMemberPresentation.Status {
+        oracleViewModel.oracleMemberPresentation(for: session).status
+    }
+
     private func laneDotColor(for session: ChatSession) -> Color {
-        switch AgentOraclePillLogic.laneDotState(
-            isStreaming: oracleViewModel.streamingSessions.contains(session.id),
-            lastAssistantContent: AgentOraclePillLogic.lastAssistantContent(
-                liveMessages: oracleViewModel.messagesSnapshot(for: session.id),
-                storedMessages: session.messages
-            )
-        ) {
+        switch memberDotState(for: session) {
         case .streaming: Color.purple
+        case .settled: Color.blue
         case .failed: Color.red
         case .completed: Color.green
+        case .cancelled: Color.orange
+        case .unknown: Color.secondary
         }
     }
 
@@ -430,6 +411,20 @@ struct AgentOraclePill: View {
             .sorted { ($0.oracleLaneIndex ?? .max) < ($1.oracleLaneIndex ?? .max) }
     }
 
+    func popoverModelName(for session: ChatSession) -> String? {
+        if session.oracleGroupID != nil {
+            guard groupMemberSessions(for: session).count > 1 else { return nil }
+            return oracleViewModel.oracleMemberPresentation(for: session).capturedModelName
+                .flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 } ?? "Model unavailable"
+        }
+        _ = oracleViewModel.messageStoreRevision
+        return AgentOraclePillLogic.singleOracleModelName(
+            messages: oracleViewModel.messagesSnapshot(for: session.id),
+            activeQueryID: oracleViewModel.activeQueryId(for: session.id),
+            isStreaming: oracleViewModel.isSessionStreaming(session.id)
+        )
+    }
+
     @ViewBuilder
     private func oraclePopoverContent(_ presentation: PopoverPresentation) -> some View {
         // Popover dimensions scale so chat messages don't feel cramped at
@@ -469,32 +464,67 @@ struct AgentOraclePill: View {
             if let presented = presentedSession(for: presentation) {
                 let members = groupMemberSessions(for: presented)
                 if members.count > 1 {
-                    HStack(spacing: 6) {
-                        ForEach(members) { member in
-                            let laneIndex = member.oracleLaneIndex ?? 0
-                            Button {
-                                openRequestGeneration &+= 1
-                                present(
-                                    sessionID: member.id,
-                                    isExplicit: presentation.isExplicit,
-                                    actionPolicy: presentation.actionPolicy,
-                                    generation: openRequestGeneration
-                                )
-                            } label: {
-                                HStack(spacing: 4) {
-                                    Circle()
-                                        .fill(laneDotColor(for: member))
-                                        .frame(width: 6, height: 6)
-                                    Text(OracleViewModel.oracleLabel(laneIndex: laneIndex))
-                                        .lineLimit(1)
+                    ScrollView(.horizontal) {
+                        HStack(spacing: 6) {
+                            ForEach(members) { member in
+                                let laneIndex = member.oracleLaneIndex ?? 0
+                                let status = oracleViewModel.oracleMemberPresentation(for: member)
+                                let label = "Oracle \(laneIndex + 1)"
+                                let provider = status.providerID.flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 } ?? "Provider unavailable"
+                                let isSelected = member.id == presented.id
+                                Button {
+                                    openRequestGeneration &+= 1
+                                    present(
+                                        sessionID: member.id,
+                                        isExplicit: presentation.isExplicit,
+                                        actionPolicy: presentation.actionPolicy,
+                                        generation: openRequestGeneration
+                                    )
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        if isSelected {
+                                            Image(systemName: "checkmark")
+                                                .accessibilityHidden(true)
+                                        }
+                                        Circle()
+                                            .fill(laneDotColor(for: member))
+                                            .frame(width: 6, height: 6)
+                                            .accessibilityHidden(true)
+                                        Text("\(label) · \(provider) · \(status.status.rawValue)")
+                                            .lineLimit(1)
+                                    }
+                                    .fixedSize(horizontal: true, vertical: false)
                                 }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .accessibilityLabel("\(label): \(provider), \(status.status.rawValue)")
+                                .accessibilityAddTraits(isSelected ? .isSelected : [])
+                                .hoverTooltip(
+                                    [provider, status.status.rawValue, status.errorMessage]
+                                        .compactMap(\.self).joined(separator: "\n")
+                                )
                             }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                            .hoverTooltip(member.oracleModelRaw ?? "Oracle model")
                         }
+                        .padding(.vertical, 2)
+                    }
+                    .fixedSize(horizontal: false, vertical: true)
+                    let selected = oracleViewModel.oracleMemberPresentation(for: presented)
+                    if let errorMessage = selected.errorMessage {
+                        Text(errorMessage)
+                            .font(fontPreset.swiftUIFont(sizeAtNormal: 11))
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
                     }
                 }
+            }
+
+            if let presented = presentedSession(for: presentation),
+               let modelName = popoverModelName(for: presented)
+            {
+                Text(modelName)
+                    .font(fontPreset.swiftUIFont(sizeAtNormal: 12, weight: .semibold))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
             }
 
             ChatMessagesView(
@@ -504,7 +534,10 @@ struct AgentOraclePill: View {
                 showsScrollControls: true,
                 autoScrollOnAppear: true,
                 sessionIDOverride: presentation.sessionID,
-                actionPolicy: presentation.actionPolicy
+                actionPolicy: presentation.actionPolicy,
+                oracleResult: presentedSession(for: presentation).flatMap { session in
+                    AgentOraclePillLogic.canCopyAll(session) ? oracleViewModel.oracleMemberPresentation(for: session) : nil
+                }
             )
             .frame(minHeight: transcriptMinHeight, idealHeight: transcriptIdealHeight, maxHeight: transcriptMaxHeight)
             .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
@@ -565,12 +598,20 @@ struct AgentOraclePill: View {
         actionPolicy: ChatTranscriptActionPolicy,
         generation: UInt64
     ) {
+        let session = currentTabSessions.first { $0.id == sessionID }
+        let previousKey = presentedPopover.flatMap { presentedSession(for: $0) }
+            .flatMap(OracleGroupPresentation.Key.init(session:))
+        let nextKey = session.flatMap(OracleGroupPresentation.Key.init(session:))
+        let shouldLoad = presentedPopover == nil || previousKey != nextKey
         presentedPopover = PopoverPresentation(
             id: generation,
             sessionID: sessionID,
             isExplicit: isExplicit,
             actionPolicy: actionPolicy
         )
+        if shouldLoad, nextKey != nil, let session {
+            Task { await oracleViewModel.loadOracleGroupPresentation(containing: session) }
+        }
     }
 
     private func openLatestStreamingPopover() {

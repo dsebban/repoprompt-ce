@@ -1,8 +1,52 @@
+import Combine
 import Foundation
 import RepoPromptDomainRuntime
+import RepoPromptPersistence
+import RepoPromptSettingsCore
+import RepoPromptWorkspaceContext
+
+extension CodeMapArtifactRuntime {
+    static let processWideProvider: CodeMapArtifactRuntimeProvider = {
+        let identity = WorkspaceContextFilesystemIdentity.identity
+        return makeProcessWideProvider(
+            identity: identity,
+            applicationSupportRootURL: identity.applicationSupportRootURL(),
+            postSuccessfulInitialization: {
+                #if !DEBUG
+                    CodeMapV6CacheDeletionScheduler.schedule()
+                #endif
+            },
+            globalCodeMapsDisabled: {
+                await MainActor.run { GlobalSettingsStore.shared.globalCodeMapsDisabled() }
+            },
+            bindingEngineDidInitialize: { engine in
+                Task { @MainActor in
+                    CodeMapGlobalDisableObservation.processWide = CodeMapGlobalDisableObservation(engine: engine)
+                    await engine.refreshGlobalCodeMapsDisabled()
+                }
+            }
+        )
+    }()
+}
+
+/// Production composition retains settings observation; isolated runtimes have no user-settings dependency.
+@MainActor
+final class CodeMapGlobalDisableObservation {
+    static var processWide: CodeMapGlobalDisableObservation?
+    private var subscription: AnyCancellable?
+
+    init(engine: WorkspaceCodemapBindingEngine) {
+        subscription = GlobalSettingsStore.shared.$codeMapsGloballyDisabled
+            .removeDuplicates()
+            .sink { [weak engine] _ in
+                Task { await engine?.refreshGlobalCodeMapsDisabled() }
+            }
+    }
+}
 
 @MainActor
 struct WindowStateComposition {
+    let workspaceResources: AgentHostWorkspaceResources
     let workspaceFileContextStore: WorkspaceFileContextStore
     let workspaceSearchService: WorkspaceSearchService
     let selectionCoordinator: WorkspaceSelectionCoordinator
@@ -28,6 +72,8 @@ struct WindowStateComposition {
 
 @MainActor
 enum WindowStateCompositionFactory {
+    typealias AgentModeViewModelFactory = (Int, PromptViewModel, WorkspaceManagerViewModel, MCPServerViewModel) -> AgentModeViewModel
+
     static func make(
         windowID: Int,
         deferredInitialAgentSystemWorkspaceRefresh: Bool,
@@ -38,11 +84,16 @@ enum WindowStateCompositionFactory {
         keyManager injectedKeyManager: KeyManager? = nil,
         aiQueriesServiceFactory: ((_ keyManager: KeyManager) -> AIQueriesService)? = nil,
         workspaceFileContextStore injectedWorkspaceFileContextStore: WorkspaceFileContextStore? = nil,
+        workspaceSearchService injectedWorkspaceSearchService: WorkspaceSearchService? = nil,
         storedPromptPersistence: (any StoredPromptPersistenceServing)? = nil,
         workspaceSwitchTimingPolicy: WorkspaceSwitchTimingPolicy = .production,
         loadStoredAPISettingsDataOnInit: Bool = true,
+        automaticProviderModelDiscoveryEnabled: Bool = true,
         codexModelPollingService: CodexModelPollingService = .shared,
-        modelRouterRuntime injectedModelRouterRuntime: AgentTaskRouterRuntime? = nil
+        modelRouterRuntime injectedModelRouterRuntime: AgentTaskRouterRuntime? = nil,
+        agentModeViewModelFactory: AgentModeViewModelFactory? = nil,
+        sessionRuntimeWorkspace: WorkspaceModel? = nil,
+        borrowedAPISettingsViewModel: APISettingsViewModel? = nil
     ) -> WindowStateComposition {
         WorkspaceContextStartupInstrumentation.install(AppWorkspaceStartupEventRecorder())
         WorkspaceExternalReadWorkHooks.install(AppWorkspaceExternalReadWorkRecorder())
@@ -53,30 +104,19 @@ enum WindowStateCompositionFactory {
         #endif
         let modelRouterRuntime = injectedModelRouterRuntime ?? WindowStatesManager.shared.modelRouterRuntime
         // 1) Workspace file context store + visible file-tree UI adapter
-        #if DEBUG
-            let defaultWorkspaceFileContextStore = WorkspaceFileContextStore(
-                startupFeatureFlags: .current(),
-                enableCatalogShardShadowValidation: false,
-                nonGitCodeMapsEnabled: settingsStore.nonGitCodeMapsEnabled,
-                restorePerfRecorder: AppWorkspaceRestorePerfRecorder(),
-                perfRecorder: AppAgentModePerfRecorder()
-            )
-        #else
-            let defaultWorkspaceFileContextStore = WorkspaceFileContextStore(
-                startupFeatureFlags: .current(),
-                nonGitCodeMapsEnabled: settingsStore.nonGitCodeMapsEnabled,
-                restorePerfRecorder: AppWorkspaceRestorePerfRecorder(),
-                perfRecorder: AppAgentModePerfRecorder()
-            )
-        #endif
-        let workspaceFileContextStore = injectedWorkspaceFileContextStore ?? defaultWorkspaceFileContextStore
-        let workspaceSearchService = WorkspaceSearchService()
+        let workspaceResources = AgentHostWorkspaceResources(
+            files: injectedWorkspaceFileContextStore ?? AgentHostWorkspaceResources.makeFiles(settingsStore: settingsStore),
+            contexts: domainRuntime?.contextStore
+        )
+        let workspaceFileContextStore = workspaceResources.files
+        let workspaceSearchService = injectedWorkspaceSearchService ?? WorkspaceSearchService()
         let workspaceFilesViewModel = WorkspaceFilesViewModel(
             workspaceFileContextStore: workspaceFileContextStore,
             restorePerfRecorder: AppWorkspaceRestorePerfRecorder()
         )
         if injectedWorkspaceFileContextStore == nil {
             workspaceFilesViewModel.bindNonGitCodeMapsSetting(settingsStore)
+            workspaceFilesViewModel.bindGlobalCodeMapsSetting(settingsStore)
         }
 
         // 2) AI queries
@@ -85,10 +125,10 @@ enum WindowStateCompositionFactory {
             ?? AIQueriesService(keyManager: keyManager)
 
         // 3) API Settings
-        let apiSettingsViewModel = APISettingsViewModel(
+        let apiSettingsViewModel = borrowedAPISettingsViewModel ?? APISettingsViewModel(
             aiQueriesService: aiQueriesService,
             keyManager: keyManager,
-            loadStoredDataOnInit: loadStoredAPISettingsDataOnInit,
+            loadStoredDataOnInit: loadStoredAPISettingsDataOnInit && automaticProviderModelDiscoveryEnabled,
             codexModelPollingService: codexModelPollingService
         )
 
@@ -103,16 +143,23 @@ enum WindowStateCompositionFactory {
             windowID: windowID,
             settingsManager: settingsManager,
             storedPromptPersistence: storedPromptPersistence,
+            // The borrowed API owner is already live. A second prompt's startup refresh reloads
+            // stored connection flags over it; it must not reset the canonical live connection.
+            refreshAvailableModelsOnInit: sessionRuntimeWorkspace == nil
+                && loadStoredAPISettingsDataOnInit && automaticProviderModelDiscoveryEnabled,
             perfRecorder: AppAgentModePerfRecorder()
         )
 
         // 7) Create the workspace manager with construction-time runtime persistence ownership.
-        let domainWorkspaceClient = domainRuntime.map {
-            DomainWorkspaceAuthorityClient(store: $0.workspaceStore, windowID: windowID)
-        }
+        // A nonvisual runtime shares MCP routing, but never owns or projects the visible workspace
+        // document. Its one-carrier snapshot is read-only placement, not a second workspace writer.
+        let domainWorkspaceClient = sessionRuntimeWorkspace == nil ? domainRuntime.map {
+            DomainWorkspaceAuthorityClient(store: $0.workspaceStore, windowID: windowID, metadataPathPolicy: $0.configuration.metadataPathPolicy)
+        } : nil
         let workspaceManager = WorkspaceManagerViewModel(
             fileManager: workspaceFilesViewModel,
             promptViewModel: promptManager,
+            sessionRuntimeWorkspace: sessionRuntimeWorkspace,
             workspaceSearchService: workspaceSearchService,
             domainWorkspaceAuthorityClient: domainWorkspaceClient,
             switchTimingPolicy: workspaceSwitchTimingPolicy,
@@ -126,6 +173,14 @@ enum WindowStateCompositionFactory {
         )
         let domainWorkspacePresentationBridge = domainWorkspaceClient.map {
             DomainWorkspacePresentationBridge(workspaceManager: workspaceManager, client: $0)
+        }
+        if let bridge = domainWorkspacePresentationBridge {
+            // Weak captures: the Bridge already holds the manager weakly; no retain cycle or new owner.
+            workspaceManager.installDomainCatalogRefresh(
+                request: { [weak bridge] isRetry in bridge?.requestCatalogRefresh(isRetry: isRetry) },
+                cancel: { [weak bridge] in bridge?.cancelCatalogRefresh() },
+                awaitRefresh: { [weak bridge] in await bridge?.refreshForAgentAdmission() ?? false }
+            )
         }
         domainWorkspacePresentationBridge?.start()
         let selectionCoordinator = WorkspaceSelectionCoordinator(
@@ -148,6 +203,10 @@ enum WindowStateCompositionFactory {
 
         // 11) MCP server (one listener app-wide, this window may be owner)
         let applyEditsApprovalStore = ApplyEditsApprovalStore.shared
+        let routeResources = MCPHostRouteResources(
+            identity: .legacyWindow(windowID), coordinator: domainRuntime?.routingCoordinator,
+            runtime: domainRuntime ?? AppDomainRuntimeComposition.shared.runtime
+        )
         let mcpServer = MCPServerViewModel(
             service: sharedMCPService,
             perfRecorder: AppAgentModePerfRecorder(),
@@ -183,6 +242,7 @@ enum WindowStateCompositionFactory {
                 )
             },
             domainRoutingCoordinator: domainRuntime?.routingCoordinator,
+            routeResources: routeResources,
             domainWorkspaceAuthorityClient: domainWorkspaceClient,
             domainReadSideEffectCoordinator: domainRuntime?.readSideEffectCoordinator,
             domainReadRuntimeIdentity: domainRuntime?.identity,
@@ -199,23 +259,58 @@ enum WindowStateCompositionFactory {
             settingsManager: settingsStore,
             providerFactory: contextBuilderProviderFactory,
             codexModelPollingService: codexModelPollingService,
+            automaticModelPollingEnabled: automaticProviderModelDiscoveryEnabled,
             perfRecorder: AppAgentModePerfRecorder()
         )
 
-        // 13) Agent mode (for minimal agent UI)
-        let agentModeViewModel = AgentModeViewModel(
-            windowID: windowID,
-            promptManager: promptManager,
-            workspaceManager: workspaceManager,
-            mcpServer: mcpServer,
-            oracleViewModel: oracleViewModel,
-            applyEditsApprovalStore: applyEditsApprovalStore,
-            modelRouterSettingsStore: settingsStore,
-            modelRouterRuntime: modelRouterRuntime,
-            catalogDiagnosticsSink: AppAgentSessionLinkCatalogEventSink(),
-            restorePerfRecorder: AppWorkspaceRestorePerfRecorder(),
-            perfRecorder: AppAgentModePerfRecorder()
-        )
+        // 13) Allocate the executable owner before constructing its presentation or sessions.
+        // Route/activation migration is separate: this preserves the current legacy route until
+        // independent mapping and originating cleanup can be installed together.
+        let agentModeViewModel: AgentModeViewModel
+        if let agentModeViewModelFactory {
+            agentModeViewModel = agentModeViewModelFactory(windowID, promptManager, workspaceManager, mcpServer)
+        } else {
+            let paths = AgentSessionRuntimeHost.makeSessionWorkspaceProviders { [weak workspaceManager] in
+                workspaceManager?.activeWorkspace?.repoPaths.first
+            }
+            let runtimeHost = AgentSessionRuntimeHost(
+                route: routeResources,
+                workspacePath: paths.sessionWorkspacePath,
+                runtimeWorkspacePaths: paths.codexRuntimeWorkspacePaths,
+                connectionPolicyInstaller: AgentSessionRuntimeHost.defaultConnectionPolicyInstaller,
+                modelRouterSettingsStore: settingsStore,
+                catalogDiagnosticsSink: AppAgentSessionLinkCatalogEventSink(),
+                perfRecorder: AppAgentModePerfRecorder()
+            )
+            agentModeViewModel = AgentModeViewModel(
+                windowID: windowID,
+                runtimeHost: runtimeHost,
+                promptManager: promptManager,
+                workspaceManager: workspaceManager,
+                mcpServer: mcpServer,
+                attachmentPersistenceIsSuppressed: { AppLaunchConfiguration.current.suppressesAgentSessionPersistence },
+                oracleViewModel: oracleViewModel,
+                applyEditsApprovalStore: applyEditsApprovalStore,
+                modelRouterSettingsStore: settingsStore,
+                modelRouterRuntime: modelRouterRuntime,
+                usesProductionAgentDefaultsAndModelPolling: automaticProviderModelDiscoveryEnabled,
+                catalogDiagnosticsSink: AppAgentSessionLinkCatalogEventSink(),
+                restorePerfRecorder: AppWorkspaceRestorePerfRecorder(),
+                perfRecorder: AppAgentModePerfRecorder()
+            )
+        }
+        agentModeViewModel.repromptService = .live(keyManager: keyManager)
+        agentModeViewModel.preparedSessionRuntimes = WindowStatesManager.shared
+        agentModeViewModel.providerSwitchExactOwnerProbe = { session in
+            guard let id = session.activeAgentSessionID else { return false }
+            let census = AgentSessionCarrierResolver.capture(
+                windows: WindowStatesManager.shared.allWindows,
+                sessionIDs: [id],
+                includeRuntimeOwners: true
+            )
+            return census.isCurrent() && !census.ambiguousSessionIDs.contains(id)
+                && !census.placementConflictSessionIDs.contains(id) && census.uniqueRuntimeOwners[id]?.session === session
+        }
         workspaceFilesViewModel.setSessionWorktreeBindingStatesProvider { [weak agentModeViewModel] sessionIDs in
             agentModeViewModel?.worktreeBindingStates(forAgentSessionIDs: sessionIDs) ?? [:]
         }
@@ -257,6 +352,7 @@ enum WindowStateCompositionFactory {
 
         #if DEBUG
             return WindowStateComposition(
+                workspaceResources: workspaceResources,
                 workspaceFileContextStore: workspaceFileContextStore,
                 workspaceSearchService: workspaceSearchService,
                 selectionCoordinator: selectionCoordinator,
@@ -279,6 +375,7 @@ enum WindowStateCompositionFactory {
             )
         #else
             return WindowStateComposition(
+                workspaceResources: workspaceResources,
                 workspaceFileContextStore: workspaceFileContextStore,
                 workspaceSearchService: workspaceSearchService,
                 selectionCoordinator: selectionCoordinator,

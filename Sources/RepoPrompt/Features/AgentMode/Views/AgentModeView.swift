@@ -1,6 +1,28 @@
 import Combine
+import RepoPromptFileSystem
 import RepoPromptInstrumentation
+import RepoPromptWorkspaceContext
 import SwiftUI
+
+extension EnvironmentValues {
+    @Entry var handoffOmittedImageCount: Binding<Int> = .constant(0)
+}
+
+private extension View {
+    func transcriptHistoryActionSurface(verticalPadding: CGFloat) -> some View {
+        frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 10)
+            .padding(.vertical, verticalPadding)
+            .background(
+                RoundedRectangle(cornerRadius: 8)
+                    .fill(Color(nsColor: .controlBackgroundColor).opacity(0.96))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8)
+                    .stroke(Color.secondary.opacity(0.2), lineWidth: 0.5)
+            )
+    }
+}
 
 /// Agent Mode view - a chat-style interface for long-running agent interactions
 /// with per-tab session management, markdown message rendering, and tool call display
@@ -13,6 +35,7 @@ struct AgentModeView: View {
     @StateObject private var navigationController: AgentModeNavigationController
     @StateObject private var rootsSidebarStore: AgentWorkspaceRootsSidebarStore
     @ObservedObject private var fontScale = FontScaleManager.shared
+    @State private var omittedHandoffImageCount = 0
 
     private var currentTabID: UUID? {
         promptManager.activeComposeTabID
@@ -56,6 +79,19 @@ struct AgentModeView: View {
     }
 
     var body: some View {
+        content
+            .environment(\.handoffOmittedImageCount, $omittedHandoffImageCount)
+            .alert("Handoff completed", isPresented: Binding(
+                get: { omittedHandoffImageCount > 0 },
+                set: { if !$0 { omittedHandoffImageCount = 0 } }
+            )) {
+                Button("OK", role: .cancel) { omittedHandoffImageCount = 0 }
+            } message: {
+                Text("\(omittedHandoffImageCount) unavailable image(s) could not be copied. The new chat is ready; conversation history is unchanged.")
+            }
+    }
+
+    private var content: some View {
         GeometryReader { proxy in
             let fontPreset = fontScale.preset
             let sidebarMinWidth = AgentSidebarSizing.minWidth(for: fontPreset)
@@ -80,6 +116,9 @@ struct AgentModeView: View {
                             object: nil,
                             userInfo: ["windowID": windowState.windowID]
                         )
+                    },
+                    onNewSession: {
+                        navigationController.requestNewSession(agentModeVM: agentModeVM)
                     }
                 )
                 .navigationSplitViewColumnWidth(
@@ -135,6 +174,9 @@ struct AgentModeView: View {
         .onDisappear {
             navigationController.onDisappear(windowState: windowState, agentModeVM: agentModeVM)
         }
+        .onChange(of: navigationController.columnVisibility, initial: true) { _, visibility in
+            windowState.setAgentSidebarCollapsed(visibility == .detailOnly)
+        }
         .onChange(of: isSystemWorkspaceMode) { _, isSystem in
             navigationController.onWorkspaceModeChanged(
                 isSystem: isSystem,
@@ -166,6 +208,7 @@ struct AgentModeView: View {
 
     private var codexManagedLoginAction: CodexManagedLoginAction {
         CodexManagedLoginAction(
+            ownerID: ObjectIdentifier(windowState.apiSettingsViewModel),
             browser: { openURL in
                 try await windowState.apiSettingsViewModel.startCodexManagedChatgptLogin(openURL: openURL)
             },
@@ -210,12 +253,14 @@ struct AgentModeChatDetailView: View {
     // MARK: - Consolidated Scroll State
 
     @State private var scrollViewState = AgentTranscriptScrollViewState()
+    @State private var lastPresentedPendingSendByTab: [UUID: UUID] = [:]
     @StateObject private var scrollEngine = AgentTranscriptScrollEngine()
 
-    // Non-grouped state
+    /// Non-grouped state
     @State private var resetTextFieldTrigger = false
+    // Held without observation so drag updates re-render only the overlay, not the pane.
+    @State private var attachmentDropController = AgentAttachmentDropController()
     @State private var isTranscriptWindowExpanded = false
-    @StateObject private var viewportRegistry = AgentTranscriptViewportRegistry()
 
     // MARK: - Computed Shims (bridge existing references to struct members)
 
@@ -252,11 +297,6 @@ struct AgentModeChatDetailView: View {
         nonmutating set { scrollEngine.rehydrate = newValue }
     }
 
-    private var detachedSnapshot: DetachedViewportSnapshotState {
-        get { scrollEngine.detachedSnapshot }
-        nonmutating set { scrollEngine.detachedSnapshot = newValue }
-    }
-
     private var detachedRebase: DetachedRebaseCaptureState {
         get { scrollEngine.detachedRebase }
         nonmutating set { scrollEngine.detachedRebase = newValue }
@@ -275,16 +315,6 @@ struct AgentModeChatDetailView: View {
     private var programmaticScrollGate: ProgrammaticScrollGate {
         get { scrollEngine.programmaticScrollGate }
         nonmutating set { scrollEngine.programmaticScrollGate = newValue }
-    }
-
-    private var pendingProgrammaticRestoreTargetID: AgentTranscriptViewportTargetID? {
-        get { scrollEngine.pendingProgrammaticRestoreTargetID }
-        nonmutating set { scrollEngine.pendingProgrammaticRestoreTargetID = newValue }
-    }
-
-    private var pendingProgrammaticRestoreAnchor: AgentTranscriptAnchor? {
-        get { scrollEngine.pendingProgrammaticRestoreAnchor }
-        nonmutating set { scrollEngine.pendingProgrammaticRestoreAnchor = newValue }
     }
 
     // 2a: TranscriptPresentationViewState shims
@@ -497,58 +527,7 @@ struct AgentModeChatDetailView: View {
         nonmutating set { scrollEngine.rehydrate.currentLayoutSampleKey = newValue }
     }
 
-    // 2f: DetachedViewportSnapshotState shims
-    private var topVisibleBlockID: String? {
-        get { detachedSnapshot.topVisibleBlockID }
-        nonmutating set { detachedSnapshot.topVisibleBlockID = newValue }
-    }
-
-    private var topVisibleBlockAnchor: AgentTranscriptAnchor? {
-        get { detachedSnapshot.topVisibleBlockAnchor }
-        nonmutating set { detachedSnapshot.topVisibleBlockAnchor = newValue }
-    }
-
-    private var topVisibleBlockMinY: CGFloat? {
-        get { detachedSnapshot.topVisibleBlockMinY }
-        nonmutating set { detachedSnapshot.topVisibleBlockMinY = newValue }
-    }
-
-    private var topVisibleViewportTargetID: AgentTranscriptViewportTargetID? {
-        get { detachedSnapshot.topVisibleViewportTargetID }
-        nonmutating set { detachedSnapshot.topVisibleViewportTargetID = newValue }
-    }
-
-    private var topVisibleViewportAnchor: AgentTranscriptAnchor? {
-        get { detachedSnapshot.topVisibleViewportAnchor }
-        nonmutating set { detachedSnapshot.topVisibleViewportAnchor = newValue }
-    }
-
-    private var topVisibleViewportSequenceIndex: Int? {
-        get { detachedSnapshot.topVisibleViewportSequenceIndex }
-        nonmutating set { detachedSnapshot.topVisibleViewportSequenceIndex = newValue }
-    }
-
-    private var topVisibleViewportFallbackBlockID: String? {
-        get { detachedSnapshot.topVisibleViewportFallbackBlockID }
-        nonmutating set { detachedSnapshot.topVisibleViewportFallbackBlockID = newValue }
-    }
-
-    private var topVisibleViewportMinY: CGFloat? {
-        get { detachedSnapshot.topVisibleViewportMinY }
-        nonmutating set { detachedSnapshot.topVisibleViewportMinY = newValue }
-    }
-
     // 2g: DetachedRebaseCaptureState shims
-    private var pendingDetachedAnchorChangeAnchor: AgentTranscriptAnchor? {
-        get { detachedRebase.pendingAnchorChangeAnchor }
-        nonmutating set { detachedRebase.pendingAnchorChangeAnchor = newValue }
-    }
-
-    private var pendingDetachedAnchorChangeBlockID: String? {
-        get { detachedRebase.pendingAnchorChangeBlockID }
-        nonmutating set { detachedRebase.pendingAnchorChangeBlockID = newValue }
-    }
-
     private var detachedPresentationRevisionCheckToken: UInt64 {
         get { detachedRebase.presentationRevisionCheckToken }
         nonmutating set { detachedRebase.presentationRevisionCheckToken = newValue }
@@ -651,7 +630,6 @@ struct AgentModeChatDetailView: View {
     private static let bottomScrollOutcomeViewportHeightMutationThreshold: CGFloat = 2
     private static let restoreScrollResponsivenessSuppressionDuration: TimeInterval = 0.35
     private static let rawScrollHistoryAvailabilityEpsilon: CGFloat = 1
-    private static let viewportSnapshotMinYEpsilon: CGFloat = 1.0
 
     private var isHigherPriorityScrollMaintenanceActive: Bool {
         smoothPinnedSendState != nil
@@ -688,10 +666,6 @@ struct AgentModeChatDetailView: View {
         switch intent {
         case let .bottom(animated, reason):
             "bottom(animated:\(animated),reason:\(reason))"
-        case let .anchor(anchor, placement, animated, reason):
-            "anchor(anchor:\(anchor),placement:\(placement),animated:\(animated),reason:\(reason))"
-        case let .viewportTarget(targetID, placement, animated, reason):
-            "viewportTarget(target:\(targetID),placement:\(placement),animated:\(animated),reason:\(reason))"
         }
     }
 
@@ -1076,11 +1050,6 @@ struct AgentModeChatDetailView: View {
 
     private func clearLiveTranscriptViewportCaptureState(shouldResetDetachedRebaseTracking: Bool) {
         clearPendingDetachedSettleCaptureState()
-        topVisibleBlockID = nil
-        topVisibleBlockAnchor = nil
-        topVisibleBlockMinY = nil
-        clearTrackedViewportCandidateState()
-        viewportRegistry.clearBlockFrames()
         detachedPresentationRevisionCheckToken &+= 1
         if shouldResetDetachedRebaseTracking {
             resetDetachedRebaseTracking()
@@ -1375,13 +1344,12 @@ struct AgentModeChatDetailView: View {
 
     #if DEBUG
         private func debugConsoleStateSummary() -> String {
-            let topAnchor = effectiveStressTopVisibleAnchorDescription ?? "nil"
-            let topTarget = topVisibleViewportTargetID.map(String.init(describing:)) ?? "nil"
+            let topBlock = stressHarness?.readingProbe?.tracker.anchorBlockID ?? "nil"
             let pendingSource = pendingPinnedBottomSource.map(String.init(describing:)) ?? "nil"
             let deferredSource = deferredPinnedCorrectionAfterSmoothSend.map(String.init(describing:)) ?? "nil"
             let lastIntent = stressTelemetryState.lastScrollIntentReason ?? "nil"
             let lastSettled = stressTelemetryState.lastSettledBottomReason ?? "nil"
-            return "tab=\(debugShortID(currentTabID)) pinned=\(isPinnedToLiveBottom) detached=\(userDetachedAutoFollow) nearBottom=\(isNearBottom) distance=\(Int(scrollMetrics.distanceToBottom)) canHistory=\(canScrollTowardHistory) canBottom=\(canScrollTowardLiveBottom) interacting=\(isUserInteractingWithScroll) userPhase=\(currentUserScrollPhase.rawValue) sessionActive=\(activeUserScrollSession != nil) inFlight=\(programmaticScrollGate.isInFlight) blocker=\(isInteractionBlockerVisible) topAnchor=\(topAnchor) topTarget=\(topTarget) pendingSource=\(pendingSource) deferredSource=\(deferredSource) lastIntent=\(lastIntent) lastSettled=\(lastSettled) rows=\(renderedTranscriptRows.count) blocks=\(visibleTranscriptBlocks.count)"
+            return "tab=\(debugShortID(currentTabID)) pinned=\(isPinnedToLiveBottom) detached=\(userDetachedAutoFollow) nearBottom=\(isNearBottom) distance=\(Int(scrollMetrics.distanceToBottom)) canHistory=\(canScrollTowardHistory) canBottom=\(canScrollTowardLiveBottom) interacting=\(isUserInteractingWithScroll) userPhase=\(currentUserScrollPhase.rawValue) sessionActive=\(activeUserScrollSession != nil) inFlight=\(programmaticScrollGate.isInFlight) blocker=\(isInteractionBlockerVisible) topBlock=\(topBlock) pendingSource=\(pendingSource) deferredSource=\(deferredSource) lastIntent=\(lastIntent) lastSettled=\(lastSettled) rows=\(renderedTranscriptRows.count) blocks=\(visibleTranscriptBlocks.count)"
         }
 
         private func debugConsoleLog(_ event: String, details: @autoclosure () -> String = "") {
@@ -1452,6 +1420,44 @@ struct AgentModeChatDetailView: View {
         #endif
     }
 
+    #if DEBUG
+        /// Reading state used by the stress harness reading-position telemetry.
+        private var stressReadingContext: AgentChatStressReadingPositionTracker.Context {
+            .init(
+                isDetachedReading: userDetachedAutoFollow && !isPinnedToLiveBottom,
+                hasUserScrollInput: isUserInteractingWithScroll || activeUserScrollSession != nil,
+                isProgrammaticScrollInFlight: programmaticScrollGate.isInFlight || isRehydrateRestoreActive
+            )
+        }
+
+        private func recordStressReadingFrame(blockID: String, frame: CGRect) {
+            guard let readingProbe = stressHarness?.readingProbe else { return }
+            guard let shift = readingProbe.recordFrame(blockID: blockID, frame: frame, context: stressReadingContext) else {
+                return
+            }
+            noteStressHarness(
+                "Position shift while reading: block=\(blockID) shift=\(String(format: "%.1f", shift)) count=\(readingProbe.tracker.positionShiftWhileReadingCount) distance=\(Int(scrollMetrics.distanceToBottom))"
+            )
+        }
+
+        /// Counts programmatic bottom scrolls that execute while the user is reading detached history.
+        private func recordStressSnapBackIfNeeded(_ intent: AgentTranscriptScrollIntent) {
+            guard isStressHarnessEnabled,
+                  case let .bottom(_, reason) = intent,
+                  userDetachedAutoFollow,
+                  !isPinnedToLiveBottom
+            else {
+                return
+            }
+            // Legitimate bottom scrolls (bottom button, send while detached) call pinToLiveBottom()
+            // before scrolling, so any bottom scroll that runs while still detached is a snap-back.
+            stressTelemetryState.snapBackWhileReadingCount += 1
+            noteStressHarness(
+                "Snap-back while reading: reason=\(reason) distance=\(Int(scrollMetrics.distanceToBottom)) count=\(stressTelemetryState.snapBackWhileReadingCount)"
+            )
+        }
+    #endif
+
     private var stressHarnessCatastrophicJumpThresholdPoints: CGFloat? {
         #if DEBUG
             stressHarness?.configuration.catastrophicJumpThresholdPoints
@@ -1466,12 +1472,6 @@ struct AgentModeChatDetailView: View {
         #else
             nil
         #endif
-    }
-
-    private var markdownFileLinkOpener: MarkdownFileLinkOpener {
-        MarkdownFileLinkOpener { target in
-            await promptManager.fileManager.openFileForMarkdownLink(target)
-        }
     }
 
     private var supportsAutoScroll: Bool {
@@ -1555,10 +1555,6 @@ struct AgentModeChatDetailView: View {
         transcriptPresentation.isCompressedHistoryRevealed && canRevealCompressedHistory
     }
 
-    private var hasTranscriptContent: Bool {
-        !transcriptPresentation.visibleRows.isEmpty || transcriptPresentation.archivedHistoryState.hasArchivedHistory
-    }
-
     private var dynamicSummaryLockTargetTurnID: UUID? {
         transcriptPresentation.metadata.dynamicSummaryLockTargetTurnID
     }
@@ -1636,30 +1632,7 @@ struct AgentModeChatDetailView: View {
 
     private func transcriptRenderMetadata(for rows: [AgentChatItem]) -> AgentTranscriptPresentationMetadata {
         let snapshotMetadata = transcriptPresentation.metadata
-        let latestContextBuilderCall = rows.last(where: { item in
-            item.kind == .toolCall && normalizedToolCardName(item.toolName) == "context_builder"
-        })
-        let latestContextBuilderResult = rows.last(where: { item in
-            item.kind == .toolResult && normalizedToolCardName(item.toolName) == "context_builder"
-        })
-        let activeContextBuilderCallID: UUID? = {
-            guard let call = latestContextBuilderCall else { return nil }
-            if let result = latestContextBuilderResult,
-               result.sequenceIndex > call.sequenceIndex
-            {
-                return nil
-            }
-            return call.id
-        }()
-        let activeContextBuilderResultID: UUID? = {
-            guard let result = latestContextBuilderResult else { return nil }
-            if let call = latestContextBuilderCall,
-               call.sequenceIndex > result.sequenceIndex
-            {
-                return nil
-            }
-            return result.id
-        }()
+        let (activeContextBuilderCallID, activeContextBuilderResultID) = activeContextBuilderItems(in: rows)
         let mostRecentEditID = rows.last(where: isAutoExpandableEditToolResult)?.id
         return .init(
             latestUserMessageID: snapshotMetadata.latestUserMessageID,
@@ -1676,98 +1649,8 @@ struct AgentModeChatDetailView: View {
         transcriptRenderMetadata(for: blocks.flatMap(renderedRows(for:)))
     }
 
-    private var renderedTranscriptRowIDs: Set<UUID> {
-        Set(renderedTranscriptRows.map(\.id))
-    }
-
-    private var detachedViewportTrackingMode: AgentDetachedViewportTrackingMode {
-        guard userDetachedAutoFollow || isUserInteractingWithScroll || isStressHarnessEnabled else {
-            return .off
-        }
-        guard activeUserScrollSession != nil
-            || detachedRestoreRowTrackingTargetID != nil
-            || isStressHarnessEnabled
-        else {
-            return .blockOnly
-        }
-        let trackedBlockIDs = detachedViewportTrackedBlockIDs
-        return trackedBlockIDs.isEmpty ? .blockOnly : .targetedRows(trackedBlockIDs)
-    }
-
-    private var shouldTrackDetachedViewportCandidates: Bool {
-        detachedViewportTrackingMode.shouldTrackCandidates
-    }
-
-    private var detachedViewportTrackedBlockIDs: Set<String> {
-        var blockIDs: Set<String> = []
-        if let topVisibleBlockID {
-            blockIDs.insert(topVisibleBlockID)
-        }
-        if let topVisibleViewportFallbackBlockID {
-            blockIDs.insert(topVisibleViewportFallbackBlockID)
-        }
-        if let pendingDetachedAnchorChangeBlockID {
-            blockIDs.insert(pendingDetachedAnchorChangeBlockID)
-        }
-        if let restoreTargetID = detachedRestoreRowTrackingTargetID,
-           let blockID = resolveVisibleBlockID(containing: restoreTargetID)
-        {
-            blockIDs.insert(blockID)
-        }
-        if blockIDs.isEmpty,
-           let firstVisibleBlockID = visibleTranscriptBlocks.first?.id
-        {
-            blockIDs.insert(firstVisibleBlockID)
-        }
-        return blockIDs.intersection(visibleTranscriptBlockIDs)
-    }
-
-    private var detachedRestoreRowTrackingTargetID: AgentTranscriptViewportTargetID? {
-        guard userDetachedAutoFollow,
-              !isPinnedToLiveBottom,
-              let explicitTargetID = pendingProgrammaticRestoreTargetID,
-              case .row = explicitTargetID
-        else {
-            return nil
-        }
-        return explicitTargetID
-    }
-
-    private func clearTrackedViewportCandidateState() {
-        topVisibleViewportTargetID = nil
-        topVisibleViewportAnchor = nil
-        topVisibleViewportSequenceIndex = nil
-        topVisibleViewportFallbackBlockID = nil
-        topVisibleViewportMinY = nil
-        viewportRegistry.clearViewportCandidates()
-    }
-
-    private var visibleTranscriptBlockIDs: Set<String> {
-        Set(visibleTranscriptBlocks.map(\.id))
-    }
-
-    private func shouldUpdateViewportMinY(_ current: CGFloat?, to next: CGFloat?) -> Bool {
-        switch (current, next) {
-        case (nil, nil):
-            false
-        case let (current?, next?):
-            abs(current - next) >= Self.viewportSnapshotMinYEpsilon
-        default:
-            true
-        }
-    }
-
     private var canScrollTowardHistory: Bool {
-        let effectiveTopVisibleBlockID = userDetachedAutoFollow
-            ? (topVisibleViewportFallbackBlockID ?? topVisibleBlockID)
-            : topVisibleBlockID
-        return AgentTranscriptScrollCapabilityResolver.canScrollTowardHistory(
-            firstVisibleBlockID: visibleTranscriptBlocks.first?.id,
-            effectiveTopVisibleBlockID: effectiveTopVisibleBlockID,
-            rawVisibleMinY: nil,
-            fallbackVisibleMinY: scrollMetrics.visibleMinY,
-            epsilon: Self.rawScrollHistoryAvailabilityEpsilon
-        )
+        scrollMetrics.visibleMinY > Self.rawScrollHistoryAvailabilityEpsilon
     }
 
     private var canScrollTowardLiveBottom: Bool {
@@ -1874,6 +1757,9 @@ struct AgentModeChatDetailView: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            if let currentTabID, let session = agentModeVM.sessions[currentTabID] {
+                AgentSessionRestorationRecoveryView(session: session, viewModel: agentModeVM)
+            }
             // Main content area with floating input bar
             ZStack(alignment: .bottom) {
                 // Background layer: scroll view + fixed spacer for the base bar
@@ -1909,7 +1795,25 @@ struct AgentModeChatDetailView: View {
                 )
             }
             .frame(maxHeight: .infinity)
+            .overlay {
+                AgentAttachmentDropOverlay(controller: attachmentDropController)
+            }
+            .onDrop(of: AgentAttachmentPaneDropDelegate.acceptedTypes, delegate: attachmentPaneDropDelegate)
+            .environment(\.agentAttachmentDropController, attachmentDropController)
+            .environment(\.agentAttachmentDropHandler, attachmentPaneDropDelegate.performDrop(pasteboard:))
         }
+    }
+
+    private var attachmentPaneDropDelegate: AgentAttachmentPaneDropDelegate {
+        let tabID = currentTabID
+        let agentModeVM = agentModeVM
+        return AgentAttachmentPaneDropDelegate(
+            controller: attachmentDropController,
+            currentTabID: { tabID },
+            prepareAttach: { tabID in
+                agentModeVM.prepareAttachmentIntake(tabID: tabID)
+            }
+        )
     }
 
     // MARK: - Chat Transcript
@@ -1919,6 +1823,15 @@ struct AgentModeChatDetailView: View {
             ScrollViewReader { proxy in
                 ZStack(alignment: .bottomTrailing) {
                     versionedScrollableContent(proxy: proxy, viewportHeight: geometry.size.height)
+
+                    #if DEBUG
+                        if let stressHarness {
+                            AgentChatStressFrameProbeView(sampler: stressHarness.frameIntervalSampler)
+                                .frame(width: 0, height: 0)
+                                .allowsHitTesting(false)
+                                .accessibilityHidden(true)
+                        }
+                    #endif
 
                     VStack(spacing: 10) {
                         #if DEBUG
@@ -2217,6 +2130,11 @@ struct AgentModeChatDetailView: View {
         }
 
         syncTranscriptBlockExpansion(for: newSnapshot.visibleBlocks)
+        #if DEBUG
+            if visibleBlocksChanged {
+                stressHarness?.readingProbe?.retainFrames(for: Set(newSnapshot.visibleBlocks.map(\.id)))
+            }
+        #endif
         publishGroupingSnapshot()
         publishStressTelemetrySnapshot()
 
@@ -2282,121 +2200,172 @@ struct AgentModeChatDetailView: View {
         if #available(macOS 15.0, *) {
             modernScrollableContent(proxy: proxy, viewportHeight: viewportHeight)
         } else {
-            legacyScrollableContent(proxy: proxy, viewportHeight: viewportHeight)
+            scrollableContent(proxy: proxy, viewportHeight: viewportHeight)
         }
+    }
+
+    private struct TranscriptScrollMountID: Hashable {
+        let revision: Int
+        let hasTranscript: Bool
     }
 
     @available(macOS 15.0, *)
     private func modernScrollableContent(proxy: ScrollViewProxy, viewportHeight: CGFloat) -> some View {
         // Keep the ScrollView identity stable across pinned/detached transitions.
-        modernScrollableContentBase(proxy: proxy, viewportHeight: viewportHeight)
-    }
-
-    @available(macOS 15.0, *)
-    private func modernScrollableContentBase(proxy: ScrollViewProxy, viewportHeight: CGFloat) -> some View {
         ScrollView {
             messageListContent(viewportHeight: viewportHeight, proxy: proxy)
         }
-        .id(transcriptScrollResetRevision)
+        .defaultScrollAnchor(.bottom, for: .initialOffset)
+        .id(TranscriptScrollMountID(
+            revision: transcriptScrollResetRevision,
+            hasTranscript: transcriptSnapshot.panePresentation == .transcript
+        ))
         .accessibilityIdentifier("agentTranscript.scrollView")
-        .coordinateSpace(name: "AgentTranscriptScrollSpace")
         .transaction { txn in
             if didChatChange { txn.disablesAnimations = true }
         }
         .onScrollGeometryChange(for: AgentTranscriptScrollMetrics.self, of: { geometry in
             scrollMetrics(from: geometry)
         }, action: { _, newMetrics in
-            let oldMetrics = applyScrollMetrics(newMetrics)
-            recordRehydrateLayoutSampleIfNeeded(metrics: newMetrics)
-            recordPendingBottomScrollOutcomeLayoutMutationIfNeeded(oldMetrics: oldMetrics, newMetrics: newMetrics)
-            recordUserScrollProgressIfNeeded(oldMetrics: oldMetrics, newMetrics: newMetrics)
-            recordScrollGeometryTransition(proxy: proxy, oldMetrics: oldMetrics, newMetrics: newMetrics)
-            if isRehydrateRestoreActive {
-                finishRehydrateRestoreIfSettled()
-                return
-            }
-            if !runInteractionSnapshot.runState.isActive,
-               resolveIdleBoundaryDetachIfNeeded(currentMetrics: newMetrics)
-            {
-                return
-            }
-            guard let session = activeUserScrollSession else { return }
-            guard !programmaticScrollGate.isInFlight else { return }
-            guard !isInteractionBlockerVisible else { return }
-            if AgentTranscriptAutoFollowRearmPolicy.shouldDetachFromLiveBottom(
-                runtime: makeScrollRuntimeState(distanceToBottom: newMetrics.distanceToBottom),
-                latestManualIntent: session.latestIntent,
-                progress: makeViewportProgress(
-                    baselineDistanceToBottom: session.baselineMetrics.distanceToBottom,
-                    baselineVisibleMinY: session.baselineMetrics.visibleMinY,
-                    currentDistanceToBottom: newMetrics.distanceToBottom,
-                    currentVisibleMinY: newMetrics.visibleMinY
-                ),
-                minimumViewportEscapeDistance: Self.detachDistanceThreshold,
-                suppressGeometryDetach: shouldSuppressGeometryDrivenPinnedDetach(),
-                suppressRepinGraceDetach: shouldSuppressRepinGraceDetach(newMetrics: newMetrics)
-            ) {
-                detachFromLiveBottom(markUserDetached: true)
-            }
+            handleScrollDriverEvent(.metricsChanged(newMetrics), proxy: proxy)
         })
         .onScrollPhaseChange { oldPhase, newPhase, context in
             debugLog("scrollPhase", details: "old=\(oldPhase) new=\(newPhase)")
-            currentUserScrollPhase = userScrollPhase(from: newPhase)
-            switch currentUserScrollPhase {
-            case .tracking, .interacting, .decelerating:
-                let phaseMetrics = scrollMetrics(from: context.geometry)
-                _ = applyScrollMetrics(phaseMetrics)
-                beginUserScrollInteractionIfNeeded(
-                    proxy: proxy,
-                    phase: currentUserScrollPhase,
-                    metrics: phaseMetrics
-                )
-            case .idle:
-                let finalMetrics = scrollMetrics(from: context.geometry)
-                _ = applyScrollMetrics(finalMetrics)
-                finalizeUserScrollInteraction(proxy: proxy, finalMetrics: finalMetrics)
-            case .animating:
-                if !programmaticScrollGate.isInFlight {
-                    cancelInvalidPendingBottomScrollOutcome(reason: "manualAnimation")
-                }
+            handleScrollDriverEvent(
+                .phaseChanged(userScrollPhase(from: newPhase), metrics: scrollMetrics(from: context.geometry)),
+                proxy: proxy
+            )
+        }
+    }
+
+    /// Single entry point for scroll reports coming back from the transcript scroll
+    /// container (see `TranscriptScrollDriverEvent`).
+    private func handleScrollDriverEvent(_ event: TranscriptScrollDriverEvent, proxy: ScrollViewProxy) {
+        switch event {
+        case let .metricsChanged(newMetrics):
+            handleScrollMetricsChanged(newMetrics, proxy: proxy)
+        case let .phaseChanged(phase, metrics):
+            handleScrollPhaseChanged(phase, metrics: metrics, proxy: proxy)
+        }
+    }
+
+    private func handleScrollMetricsChanged(_ newMetrics: AgentTranscriptScrollMetrics, proxy: ScrollViewProxy) {
+        let oldMetrics = applyScrollMetrics(newMetrics)
+        recordRehydrateLayoutSampleIfNeeded(metrics: newMetrics)
+        recordPendingBottomScrollOutcomeLayoutMutationIfNeeded(oldMetrics: oldMetrics, newMetrics: newMetrics)
+        recordUserScrollProgressIfNeeded(oldMetrics: oldMetrics, newMetrics: newMetrics)
+        recordScrollGeometryTransition(proxy: proxy, oldMetrics: oldMetrics, newMetrics: newMetrics)
+        if isRehydrateRestoreActive {
+            finishRehydrateRestoreIfSettled()
+            return
+        }
+        if !runInteractionSnapshot.runState.isActive,
+           resolveIdleBoundaryDetachIfNeeded(currentMetrics: newMetrics)
+        {
+            return
+        }
+        guard let session = activeUserScrollSession else { return }
+        guard !programmaticScrollGate.isInFlight else { return }
+        guard !isInteractionBlockerVisible else { return }
+        if AgentTranscriptAutoFollowRearmPolicy.shouldDetachFromLiveBottom(
+            runtime: makeScrollRuntimeState(distanceToBottom: newMetrics.distanceToBottom),
+            latestManualIntent: session.latestIntent,
+            progress: makeViewportProgress(
+                baselineDistanceToBottom: session.baselineMetrics.distanceToBottom,
+                baselineVisibleMinY: session.baselineMetrics.visibleMinY,
+                currentDistanceToBottom: newMetrics.distanceToBottom,
+                currentVisibleMinY: newMetrics.visibleMinY
+            ),
+            minimumViewportEscapeDistance: Self.detachDistanceThreshold,
+            suppressGeometryDetach: shouldSuppressGeometryDrivenPinnedDetach(),
+            suppressRepinGraceDetach: shouldSuppressRepinGraceDetach(newMetrics: newMetrics)
+        ) {
+            detachFromLiveBottom(markUserDetached: true)
+        }
+    }
+
+    private func handleScrollPhaseChanged(
+        _ phase: AgentTranscriptUserScrollPhase,
+        metrics: AgentTranscriptScrollMetrics,
+        proxy: ScrollViewProxy
+    ) {
+        currentUserScrollPhase = phase
+        switch phase {
+        case .tracking, .interacting, .decelerating:
+            _ = applyScrollMetrics(metrics)
+            beginUserScrollInteractionIfNeeded(
+                proxy: proxy,
+                phase: phase,
+                metrics: metrics
+            )
+        case .idle:
+            _ = applyScrollMetrics(metrics)
+            finalizeUserScrollInteraction(proxy: proxy, finalMetrics: metrics)
+        case .animating:
+            if !programmaticScrollGate.isInFlight {
+                cancelInvalidPendingBottomScrollOutcome(reason: "manualAnimation")
             }
         }
     }
 
-    private func legacyScrollableContent(proxy: ScrollViewProxy, viewportHeight: CGFloat) -> some View {
+    private func scrollableContent(proxy: ScrollViewProxy, viewportHeight: CGFloat) -> some View {
         ScrollView {
             messageListContent(viewportHeight: viewportHeight, proxy: proxy)
         }
         .id(transcriptScrollResetRevision)
         .accessibilityIdentifier("agentTranscript.scrollView")
-        .coordinateSpace(name: "AgentTranscriptScrollSpace")
         .transaction { txn in
             if didChatChange { txn.disablesAnimations = true }
         }
     }
 
+    @ViewBuilder
     private func messageListContent(
         viewportHeight: CGFloat,
         proxy: ScrollViewProxy
     ) -> some View {
-        messagesStack()
+        let content = messagesStack()
+            .onReceive(agentModeVM.ui.composer.$pendingSubmissions) { pendingSubmissions in
+                guard let tabID = currentTabID,
+                      let pending = pendingSubmissions.values.first(where: { $0.destinationTabID == tabID }),
+                      lastPresentedPendingSendByTab[tabID] != pending.id else { return }
+                lastPresentedPendingSendByTab[tabID] = pending.id
+                Task { @MainActor in
+                    await Task.yield()
+                    guard currentTabID == tabID,
+                          agentModeVM.ui.composer.pendingSubmissions[pending.id]?.destinationTabID == tabID else { return }
+                    pinToLiveBottom()
+                    requestScroll(proxy, intent: .bottom(animated: false, reason: .userSendWhileDetached), immediate: true)
+                }
+            }
             .padding()
             .frame(
                 maxWidth: .infinity,
                 minHeight: viewportHeight,
-                alignment: hasTranscriptContent ? .topLeading : .center
+                alignment: transcriptSnapshot.panePresentation == .transcript ? .topLeading : .center
             )
         #if DEBUG
-            .onPreferenceChange(AgentToolCardRenderStatePreferenceKey.self) { states in
-                visibleToolCardRenderStatesByID = states
-                publishStressTelemetrySnapshot()
+            if stressHarness != nil {
+                content
+                    .environment(\.collectsAgentToolCardRenderStates, true)
+                    .onPreferenceChange(AgentToolCardRenderStatePreferenceKey.self) { states in
+                        visibleToolCardRenderStatesByID = states
+                        publishStressTelemetrySnapshot()
+                    }
+            } else {
+                content
             }
+        #else
+            content
         #endif
     }
 
     private func messagesStack() -> some View {
         VStack(alignment: .leading, spacing: 12) {
-            messageRowsContent
+            LazyVStack(alignment: .leading, spacing: 12) {
+                messageRowsContent
+            }
+            liveTranscriptTail
         }
     }
 
@@ -2406,22 +2375,52 @@ struct AgentModeChatDetailView: View {
         if shouldShowStreamingHistoryIndicator {
             streamingHistoryIndicator
         }
-        if !hasTranscriptContent {
-            emptyStateView
-        } else {
+        switch transcriptSnapshot.panePresentation {
+        case .transcript:
             transcriptBlockRows(blocks: visibleTranscriptBlocks)
+        case .welcome:
+            emptyStateView
+        case .restoring:
+            restoringPaneView
+        case let .unavailable(reason, retry):
+            unavailablePaneView(reason: reason, retry: retry)
+        case .runningOrWaiting:
+            // The existing run indicator and interaction cards below present current run facts; show
+            // fallback copy only when neither is visible.
+            if let fallback = AgentTranscriptPanePresentation.runningOrWaitingFallback(
+                isWaitingForInput: isRunWaitingForInput,
+                isRunIndicatorVisible: shouldShowRunningIndicator,
+                isInteractionCardVisible: hasVisibleRunInteractionCard
+            ) {
+                Text(fallback)
+                    .font(fontPreset.swiftUIFont(sizeAtNormal: 14, weight: .medium))
+                    .foregroundColor(.secondary)
+            }
         }
+    }
+
+    /// Keep the active interaction state and the live-bottom scroll target mounted while history is lazy.
+    @ViewBuilder
+    private var liveTranscriptTail: some View {
         runningIndicatorSlot
+        DelegationApprovalSlot(
+            windowID: windowID,
+            tabID: currentTabID,
+            sessionID: currentTabID.flatMap { agentModeVM.sessions[$0]?.activeAgentSessionID },
+            runtime: AgentSessionLinkRuntimeBridge.shared.delegationScopes
+        )
         if let request = runInteractionSnapshot.pendingCodexHookReview {
+            let command = agentModeVM.activeSession?.activeAgentSessionID.flatMap { try? agentModeVM.runtimeCommand(sessionID: $0) }
+            let runtime = agentModeVM.interactionRuntime
             CodexHookReviewCard(
                 request: request,
                 isStrictModeEnabled: {
-                    agentModeVM.isCodexHookApprovalStrictModeEnabled()
+                    command.map { runtime.isCodexHookApprovalStrictModeEnabled(for: $0.writer.session) } ?? true
                 },
                 onDecision: { decision in
-                    guard let tabID = currentTabID else { return }
-                    try await agentModeVM.submitCodexHookReviewDecision(
-                        tabID: tabID,
+                    guard let command else { throw AgentCodexHookReviewResolutionError.staleWriter }
+                    try await runtime.submitCodexHookReviewDecision(
+                        command: command,
                         requestID: request.id,
                         decision: decision
                     )
@@ -2430,42 +2429,38 @@ struct AgentModeChatDetailView: View {
             .id("pendingCodexHookReview")
             .transition(.opacity)
         } else if let review = runInteractionSnapshot.pendingApplyEditsReview {
+            let command = agentModeVM.activeSession?.activeAgentSessionID.flatMap { try? agentModeVM.runtimeCommand(sessionID: $0) }
+            let runtime = agentModeVM.interactionRuntime
             AgentApplyEditsReviewCard(
                 review: review,
                 onAccept: {
-                    guard let tabID = currentTabID else { return }
-                    agentModeVM.submitApplyEditsReviewDecision(
-                        tabID: tabID,
-                        reviewID: review.id,
-                        decision: .accept
-                    )
+                    guard let command else { return }
+                    Task { await runtime.submitApplyEditsReviewDecision(command: command, reviewID: review.id, decision: .accept) }
                 },
                 onReject: { reason in
-                    guard let tabID = currentTabID else { return }
-                    agentModeVM.submitApplyEditsReviewDecision(
-                        tabID: tabID,
-                        reviewID: review.id,
-                        decision: .reject(reason: reason)
-                    )
+                    guard let command else { return }
+                    Task { await runtime.submitApplyEditsReviewDecision(command: command, reviewID: review.id, decision: .reject(reason: reason)) }
                 }
             )
             .id("pendingApplyEditsReview")
             .transition(.opacity)
         } else if let mergeReview = runInteractionSnapshot.pendingWorktreeMergeReview {
+            let command = agentModeVM.activeSession?.activeAgentSessionID.flatMap { try? agentModeVM.runtimeCommand(sessionID: $0) }
+            let runtime = agentModeVM.interactionRuntime
             AgentWorktreeMergeReviewCard(
                 review: mergeReview,
                 onAccept: {
-                    guard let tabID = currentTabID else { return }
-                    agentModeVM.submitWorktreeMergeReviewDecision(
-                        tabID: tabID,
+                    guard let command else { return }
+                    runtime.submitWorktreeMergeReviewDecision(
+                        command: command,
                         reviewID: mergeReview.id,
                         decision: .accept
                     )
                 },
                 onCancel: { reason in
-                    guard let tabID = currentTabID else { return }
-                    agentModeVM.submitWorktreeMergeReviewDecision(
-                        tabID: tabID,
+                    guard let command else { return }
+                    runtime.submitWorktreeMergeReviewDecision(
+                        command: command,
                         reviewID: mergeReview.id,
                         decision: .reject(reason: reason)
                     )
@@ -2474,32 +2469,51 @@ struct AgentModeChatDetailView: View {
             .id("pendingWorktreeMergeReview")
             .transition(.opacity)
         } else if let approval = runInteractionSnapshot.pendingApproval {
+            let command = agentModeVM.activeSession?.activeAgentSessionID.flatMap { try? agentModeVM.runtimeCommand(sessionID: $0) }
+            let runtime = agentModeVM.interactionRuntime
             AgentApprovalCard(
                 request: approval,
+                allowsRememberedDecision: agentModeVM.codexRememberedApprovalAllowed(for: currentTabID),
                 onDecision: { decision in
-                    guard let tabID = currentTabID else { return }
-                    agentModeVM.submitApprovalDecision(tabID: tabID, requestID: approval.id, decision: decision)
+                    guard let command else { return }
+                    runtime.submitApprovalDecision(command: command, requestID: approval.id, decision: decision)
                 }
             )
             .id("pendingApproval")
             .transition(.opacity)
+        } else if let request = runInteractionSnapshot.pendingPermissionsRequest {
+            let command = agentModeVM.activeSession?.activeAgentSessionID.flatMap { try? agentModeVM.runtimeCommand(sessionID: $0) }
+            let runtime = agentModeVM.interactionRuntime
+            AgentPermissionsApprovalCard(request: request, onDecision: { decision in
+                guard let command else { return }
+                runtime.submitPermissionsDecision(command: command, requestID: request.id, decision: decision)
+            })
+            .id("pendingPermissions")
+            .transition(.opacity)
         } else if let request = runInteractionSnapshot.pendingMCPElicitationRequest {
+            let command = agentModeVM.activeSession?.activeAgentSessionID.flatMap { try? agentModeVM.runtimeCommand(sessionID: $0) }
+            let runtime = agentModeVM.interactionRuntime
             AgentMCPElicitationCard(
                 request: request,
                 onResponse: { response in
-                    guard let tabID = currentTabID else { return }
-                    agentModeVM.submitMCPElicitationResponse(tabID: tabID, requestID: request.id, response: response)
+                    guard let command else { return }
+                    runtime.submitMCPElicitationResponse(command: command, requestID: request.id, response: response)
                 }
             )
             .id("pendingMCPElicitation")
             .transition(.opacity)
         } else if let request = runInteractionSnapshot.pendingUserInputRequest {
+            let command = agentModeVM.activeSession?.activeAgentSessionID.flatMap { try? agentModeVM.runtimeCommand(sessionID: $0) }
+            let runtime = agentModeVM.interactionRuntime
             let cancelTarget = runInteractionSnapshot.pendingUserInputCancelTarget
             AgentRequestUserInputCard(
                 request: request,
+                allowsRememberedDecision: agentModeVM.codexRememberedApprovalAllowed(for: currentTabID),
+                pendingFocusStore: runInteractionUI,
+                pendingFocusTabID: currentTabID,
                 onSubmit: { response in
-                    guard let tabID = currentTabID else { return }
-                    agentModeVM.submitUserInputResponse(tabID: tabID, requestID: request.requestID, response: response)
+                    guard let command else { return }
+                    runtime.submitUserInputResponse(command: command, requestID: request.id, response: response)
                 },
                 onStop: {
                     guard let cancelTarget else { return }
@@ -2511,37 +2525,41 @@ struct AgentModeChatDetailView: View {
             .id("pendingUserInputRequest")
             .transition(.opacity)
         } else if let pendingAskUser = runInteractionSnapshot.pendingAskUser {
+            let command = agentModeVM.activeSession?.activeAgentSessionID.flatMap { try? agentModeVM.runtimeCommand(sessionID: $0) }
+            let runtime = agentModeVM.interactionRuntime
             AgentAskUserWizardCard(
                 pending: pendingAskUser,
                 onDraftChange: { questionID, draft in
-                    guard let tabID = currentTabID else { return }
-                    agentModeVM.updateAskUserDraft(
-                        tabID: tabID,
+                    guard let command else { return }
+                    runtime.updateAskUserDraft(
+                        command: command,
                         interactionID: pendingAskUser.interaction.id,
                         questionID: questionID,
                         draft: draft
                     )
                 },
                 onQuestionIndexChange: { index in
-                    guard let tabID = currentTabID else { return }
-                    agentModeVM.updateAskUserQuestionIndex(
-                        tabID: tabID,
+                    guard let command else { return }
+                    runtime.updateAskUserQuestionIndex(
+                        command: command,
                         interactionID: pendingAskUser.interaction.id,
                         index: index
                     )
                 },
                 onSubmit: {
-                    guard let tabID = currentTabID else { return }
-                    agentModeVM.submitAskUserResponse(tabID: tabID, interactionID: pendingAskUser.interaction.id)
+                    guard let command else { return }
+                    _ = try? runtime.resolveAskUserResponse(command: command, interactionID: pendingAskUser.interaction.id, skipAll: false)
                 },
                 onSkipAll: {
-                    guard let tabID = currentTabID else { return }
-                    agentModeVM.skipAskUser(tabID: tabID, interactionID: pendingAskUser.interaction.id)
+                    guard let command else { return }
+                    runtime.skipAskUser(command: command, interactionID: pendingAskUser.interaction.id)
                 },
                 onUserActivity: {
-                    guard let tabID = currentTabID else { return }
-                    agentModeVM.noteAskUserCardActivity(tabID: tabID, interactionID: pendingAskUser.interaction.id)
-                }
+                    guard let command else { return }
+                    runtime.noteAskUserCardActivity(command: command, interactionID: pendingAskUser.interaction.id)
+                },
+                pendingFocusStore: runInteractionUI,
+                pendingFocusTabID: currentTabID
             )
             .id("pendingAskUser")
             .transition(.opacity)
@@ -2572,6 +2590,9 @@ struct AgentModeChatDetailView: View {
             .id("activeWorktreeMergeConflict")
             .transition(.opacity)
         }
+        AgentPendingComposerSubmissionView(composerUI: agentModeVM.ui.composer, tabID: currentTabID) { id in
+            Task { await agentModeVM.cancelPresentedComposerSubmission(id: id) }
+        }
         bottomTarget
         versionedBottomSentinel
     }
@@ -2601,59 +2622,52 @@ struct AgentModeChatDetailView: View {
             recentAssistantItemIDs: renderMetadata.recentAssistantItemIDs,
             interactionBlockerVisible: isInteractionBlockerVisible
         )
-        ForEach(blocks) { block in
-            transcriptBlockView(block: block, renderContext: renderContext)
-                .id(block.id)
+        ForEach(transcriptSnapshot.renderEntries?.entries ?? []) { entry in
+            #if DEBUG
+                let _ = entry.isFirstInBlock ? AgentTranscriptTailRenderProbe.sink?(.block(entry.block.id)) : nil
+            #endif
+            VStack(alignment: .leading, spacing: 0) {
+                if let item = entry.item {
+                    let transcript = transcriptSnapshot
+                    transcriptRowView(
+                        item: item,
+                        block: entry.block,
+                        renderContext: renderContext,
+                        autoExpandEnabled: toolCardAutoExpandEnabled(
+                            for: entry.block, lockTargetID: transcript.presentation.metadata.dynamicSummaryLockTargetTurnID
+                        ),
+                        transcript: transcript,
+                        runInteraction: runInteractionSnapshot
+                    )
+                } else {
+                    transcriptBlockView(entry: entry, renderContext: renderContext)
+                }
+            }
+            .padding(.top, entry.isFirstInBlock ? 0 : -4)
+            .id(entry.isFirstInBlock ? AnyHashable(entry.block.id) : AnyHashable(entry.id))
+            #if DEBUG
+                .modifier(AgentChatStressReadingProbeModifier(
+                    isEnabled: entry.isFirstInBlock && stressHarness?.readingProbe != nil,
+                    blockID: entry.block.id,
+                    onFrameChange: recordStressReadingFrame(blockID:frame:)
+                ))
+            #endif
         }
-        .environment(\.agentMessageRuntimeFooterByItemID, transcriptSnapshot.runtimeFooterByItemID)
         .messageTimestampEnvironment()
     }
 
     @ViewBuilder
-    private func transcriptBlockView(block: AgentTranscriptRenderBlock, renderContext: TranscriptRenderContext) -> some View {
+    private func transcriptBlockView(entry: AgentTranscriptRenderEntries.Entry, renderContext: TranscriptRenderContext) -> some View {
+        let block = entry.block
         switch block.kind {
         case .activityCluster:
-            let supportsExpansion = transcriptBlockSupportsExpansion(block)
-            let persistedExpansion = persistedTranscriptBlockExpansion(for: block)
-            let summaryLockTarget = isDynamicSummaryLockTarget(block)
-            let isExpanded = supportsExpansion && !summaryLockTarget && persistedExpansion
-            transcriptBlockRow {
-                VStack(alignment: .leading, spacing: 8) {
-                    if !supportsExpansion || summaryLockTarget {
-                        clusterSummaryLabel(for: block, isExpanded: isExpanded)
-                    } else {
-                        Button {
-                            transcriptBlockExpansion[block.id] = !persistedExpansion
-                            transcriptBlockDefaultExpansion[block.id] = block.defaultPresentation == .expanded
-                        } label: {
-                            clusterSummaryLabel(for: block, isExpanded: isExpanded)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                    if isExpanded {
-                        let useScroll = block.rows.count > 5
-                        Group {
-                            if useScroll {
-                                ScrollView {
-                                    expandedClusterContent(block: block, renderContext: renderContext)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                }
-                                .frame(maxHeight: 220)
-                            } else {
-                                expandedClusterContent(block: block, renderContext: renderContext)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                            }
-                        }
-                        .padding(8)
-                        .background(
-                            RoundedRectangle(cornerRadius: 8)
-                                .fill(Color.secondary.opacity(0.04))
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 8)
-                                .stroke(Color.secondary.opacity(0.08), lineWidth: 0.5)
-                        )
-                    }
+            expandableTranscriptBlock(block) { isExpanded in
+                clusterSummaryLabel(for: block, isExpanded: isExpanded)
+            } expandedContent: {
+                // Ordinary activity groups flow with the transcript. Bound unusually large
+                // groups so expanding one cannot dominate the outer list's layout.
+                expandedTranscriptSurface(scrollHeight: block.rows.count > 20 ? 360 : nil) {
+                    expandedClusterContent(block: block, renderContext: renderContext)
                 }
             }
             .accessibilityIdentifier("agentTranscript.activityCluster")
@@ -2663,47 +2677,12 @@ struct AgentModeChatDetailView: View {
             }
             .accessibilityIdentifier("agentTranscript.collapsedHistoryRange")
         case .groupedHistory:
-            let supportsExpansion = transcriptBlockSupportsExpansion(block)
-            let persistedExpansion = persistedTranscriptBlockExpansion(for: block)
-            let summaryLockTarget = isDynamicSummaryLockTarget(block)
-            let isExpanded = supportsExpansion && !summaryLockTarget && persistedExpansion
-            transcriptBlockRow {
-                VStack(alignment: .leading, spacing: 8) {
-                    if !supportsExpansion || summaryLockTarget {
-                        groupedHistorySummaryLabel(for: block, isExpanded: isExpanded)
-                    } else {
-                        Button {
-                            transcriptBlockExpansion[block.id] = !persistedExpansion
-                            transcriptBlockDefaultExpansion[block.id] = block.defaultPresentation == .expanded
-                        } label: {
-                            groupedHistorySummaryLabel(for: block, isExpanded: isExpanded)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                    if isExpanded, let groupedHistory = block.groupedHistory {
-                        let totalRows = groupedHistory.sections.reduce(0) { $0 + $1.childBlocks.reduce(0) { $0 + $1.rows.count } }
-                        let useScroll = totalRows > 5
-                        Group {
-                            if useScroll {
-                                ScrollView {
-                                    expandedGroupedContent(sections: groupedHistory.sections, renderContext: renderContext)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                }
-                                .frame(maxHeight: 260)
-                            } else {
-                                expandedGroupedContent(sections: groupedHistory.sections, renderContext: renderContext)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                            }
-                        }
-                        .padding(8)
-                        .background(
-                            RoundedRectangle(cornerRadius: 8)
-                                .fill(Color.secondary.opacity(0.04))
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 8)
-                                .stroke(Color.secondary.opacity(0.08), lineWidth: 0.5)
-                        )
+            expandableTranscriptBlock(block) { isExpanded in
+                groupedHistorySummaryLabel(for: block, isExpanded: isExpanded)
+            } expandedContent: {
+                if block.groupedHistory != nil {
+                    expandedTranscriptSurface(scrollHeight: entry.groupedRowCount > 5 ? 260 : nil) {
+                        expandedGroupedContent(entries: entry.groupedChildren, renderContext: renderContext)
                     }
                 }
             }
@@ -2751,14 +2730,6 @@ struct AgentModeChatDetailView: View {
         return false
     }
 
-    /// Stable cancel closure for the active run, captured at render time.
-    private func cancelActiveToolsAction(runInteraction: AgentRunInteractionUISnapshot) -> (() -> Void)? {
-        guard let runID = runInteraction.activeRunID else { return nil }
-        return { [weak agentModeVM] in
-            agentModeVM?.cancelActiveToolsForRun(runID: runID, reason: "tool_card_header_cancel")
-        }
-    }
-
     private func transcriptRowView(
         item: AgentChatItem,
         block: AgentTranscriptRenderBlock,
@@ -2768,44 +2739,33 @@ struct AgentModeChatDetailView: View {
         runInteraction: AgentRunInteractionUISnapshot
     ) -> some View {
         let showCancel = showRunScopedToolCancel(for: item, in: block, runInteraction: runInteraction)
-        let cancelAction = showCancel ? cancelActiveToolsAction(runInteraction: runInteraction) : nil
         let ownerTabID = transcript.presentation.tabID ?? transcript.currentTabID ?? currentTabID
         let ownerWorkspaceID = oracleViewModel.workspaceManager.activeWorkspaceID
-        return AgentMessageBubble(
-            item: item,
-            isMostRecentEditBubble: item.id == renderContext.mostRecentEditID,
-            windowID: windowID,
-            currentWorkspaceID: ownerWorkspaceID,
-            currentTabID: ownerTabID,
-            suppressAskUserTranscriptUI: renderContext.isContextBuilderQuestionActive,
-            contextBuilderContext: .init(
-                tabID: ownerTabID,
-                contextBuilderAgentVM: contextBuilderAgentVM,
-                activeContextBuilderCallItemID: renderContext.activeContextBuilderCallID,
-                activeContextBuilderResultItemID: renderContext.activeContextBuilderResultID,
-                oracleOpenContext: .init(
-                    windowID: windowID,
-                    workspaceID: ownerWorkspaceID,
-                    tabID: ownerTabID
-                ),
-                showRunScopedToolCancel: showCancel,
-                cancelActiveToolsAction: cancelAction
+        return AgentTranscriptRow(
+            inputs: .init(
+                item: item,
+                isMostRecentEditBubble: item.id == renderContext.mostRecentEditID,
+                windowID: windowID, workspaceID: ownerWorkspaceID, tabID: ownerTabID,
+                suppressAskUserTranscriptUI: renderContext.isContextBuilderQuestionActive,
+                activeContextBuilderCallID: renderContext.activeContextBuilderCallID,
+                activeContextBuilderResultID: renderContext.activeContextBuilderResultID,
+                rawToolResultPayload: agentModeVM.rawToolResultPayloadForRendering(tabID: ownerTabID, itemID: item.id),
+                rawToolResultPayloadRenderRevision: transcript.presentation.rawToolResultPayloadRenderRevisionByItemID[item.id] ?? 0,
+                cancelRunID: showCancel ? runInteraction.activeRunID : nil,
+                runInteraction: runInteraction,
+                runtimeFooter: transcript.runtimeFooterByItemID[item.id],
+                autoExpandEnabled: autoExpandEnabled,
+                liveBashExecution: transcript.activeBashLiveExecutionByItemID[item.id],
+                isRecentAssistant: renderContext.recentAssistantItemIDs.contains(item.id),
+                approvalVisible: renderContext.interactionBlockerVisible
             ),
+            agentModeVM: agentModeVM,
             promptManager: promptManager,
-            handoffConfig: runInteraction.canForkCurrentSession ? handoffConfig(for: item.id, runInteraction: runInteraction) : nil,
-            rawToolResultPayload: agentModeVM.rawToolResultPayloadForRendering(tabID: ownerTabID, itemID: item.id),
-            rawToolResultPayloadRenderRevision: transcript.presentation
-                .rawToolResultPayloadRenderRevisionByItemID[item.id] ?? 0,
-            showRunScopedToolCancel: showCancel,
-            cancelActiveToolsAction: cancelAction,
-            codexManagedLoginAction: codexManagedLoginAction
+            contextBuilderAgentVM: contextBuilderAgentVM,
+            codexManagedLoginAction: item.kind == .error && CodexManagedAuthRecoveryClassifier.preservesAsUserFacingGuidance(item.text) ? codexManagedLoginAction : nil
         )
+        .equatable()
         .id(item.id)
-        .environment(\.markdownFileLinkOpener, markdownFileLinkOpener)
-        .environment(\.agentToolCardAutoExpandEnabled, autoExpandEnabled)
-        .environment(\.agentLiveBashExecutionByItemID, transcript.activeBashLiveExecutionByItemID)
-        .environment(\.agentRecentAssistantItemIDs, renderContext.recentAssistantItemIDs)
-        .environment(\.agentApprovalVisible, renderContext.interactionBlockerVisible)
     }
 
     private func toolCardAutoExpandEnabled(for block: AgentTranscriptRenderBlock, lockTargetID: UUID?) -> Bool {
@@ -2827,6 +2787,57 @@ struct AgentModeChatDetailView: View {
             return normalizedToolCardName(item.toolName) == "bash"
         }
         return true
+    }
+
+    private func expandableTranscriptBlock(
+        _ block: AgentTranscriptRenderBlock,
+        @ViewBuilder summary: (Bool) -> some View,
+        @ViewBuilder expandedContent: () -> some View
+    ) -> some View {
+        let supportsExpansion = transcriptBlockSupportsExpansion(block)
+        let persistedExpansion = persistedTranscriptBlockExpansion(for: block)
+        let summaryLockTarget = isDynamicSummaryLockTarget(block)
+        let isExpanded = supportsExpansion && !summaryLockTarget && persistedExpansion
+        return transcriptBlockRow {
+            VStack(alignment: .leading, spacing: 8) {
+                if !supportsExpansion || summaryLockTarget {
+                    summary(isExpanded)
+                } else {
+                    Button {
+                        transcriptBlockExpansion[block.id] = !persistedExpansion
+                        transcriptBlockDefaultExpansion[block.id] = block.defaultPresentation == .expanded
+                    } label: {
+                        summary(isExpanded)
+                    }
+                    .buttonStyle(.plain)
+                }
+                if isExpanded {
+                    expandedContent()
+                }
+            }
+        }
+    }
+
+    private func expandedTranscriptSurface(scrollHeight: CGFloat?, @ViewBuilder content: () -> some View) -> some View {
+        Group {
+            if let scrollHeight {
+                ScrollView {
+                    content().frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(maxHeight: scrollHeight)
+            } else {
+                content().frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .padding(8)
+        .background(
+            RoundedRectangle(cornerRadius: 8)
+                .fill(Color.secondary.opacity(0.04))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(Color.secondary.opacity(0.08), lineWidth: 0.5)
+        )
     }
 
     private func transcriptBlockRow(@ViewBuilder content: () -> some View) -> some View {
@@ -3001,7 +3012,7 @@ struct AgentModeChatDetailView: View {
         let transcript = transcriptSnapshot
         let runInteraction = runInteractionSnapshot
         let lockTargetID = transcript.presentation.metadata.dynamicSummaryLockTargetTurnID
-        return VStack(alignment: .leading, spacing: 6) {
+        return LazyVStack(alignment: .leading, spacing: 6) {
             ForEach(block.rows) { item in
                 transcriptRowView(
                     item: item,
@@ -3015,74 +3026,62 @@ struct AgentModeChatDetailView: View {
         }
     }
 
-    private func expandedGroupedContent(sections: [AgentTranscriptGroupedSection], renderContext: TranscriptRenderContext) -> some View {
+    private func expandedGroupedContent(
+        entries: [AgentTranscriptRenderEntries.GroupEntry], renderContext: TranscriptRenderContext
+    ) -> some View {
         let transcript = transcriptSnapshot
         let runInteraction = runInteractionSnapshot
         let lockTargetID = transcript.presentation.metadata.dynamicSummaryLockTargetTurnID
-        return VStack(alignment: .leading, spacing: 8) {
-            ForEach(sections) { section in
-                groupedHistorySectionView(section: section, renderContext: renderContext, transcript: transcript, runInteraction: runInteraction, lockTargetID: lockTargetID)
-            }
-        }
-    }
-
-    private func groupedHistorySectionView(
-        section: AgentTranscriptGroupedSection,
-        renderContext: TranscriptRenderContext,
-        transcript: AgentTranscriptUISnapshot,
-        runInteraction: AgentRunInteractionUISnapshot,
-        lockTargetID: UUID?
-    ) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            // Section header — compact inline
-            if section.title != nil || section.clusterSummary != nil {
-                HStack(spacing: 5) {
-                    if let icon = section.icon {
-                        Image(systemName: icon)
-                            .font(.system(size: 9))
-                            .foregroundStyle(.tertiary)
-                    }
-                    if let title = section.title {
-                        Text(title)
-                            .font(fontPreset.swiftUIFont(sizeAtNormal: 10, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                    }
-                    if let summary = section.clusterSummary, summary.toolCount > 0 {
-                        Text("\(summary.toolCount)")
-                            .font(fontPreset.swiftUIFont(sizeAtNormal: 9, weight: .semibold))
-                            .foregroundColor(.secondary)
-                            .padding(.horizontal, 4)
-                            .padding(.vertical, 1)
-                            .background(Color.secondary.opacity(0.10))
-                            .cornerRadius(3)
-                    }
-                    // Inline tool chips in section header
-                    if let toolGroups = section.clusterSummary?.toolGroups, !toolGroups.isEmpty {
-                        Text("·")
-                            .font(.system(size: 8))
-                            .foregroundStyle(.quaternary)
-                        clusterToolChips(groups: toolGroups)
-                    }
-                    Spacer(minLength: 0)
-                }
-            }
-            // Child blocks — compact spacing
-            ForEach(section.childBlocks) { childBlock in
-                VStack(alignment: .leading, spacing: 4) {
-                    ForEach(childBlock.rows) { item in
+        return LazyVStack(alignment: .leading, spacing: 0) {
+            ForEach(entries) { entry in
+                VStack(alignment: .leading, spacing: 0) {
+                    switch entry.content {
+                    case let .header(section):
+                        groupedHistorySectionHeader(section)
+                    case let .row(block, item):
                         transcriptRowView(
-                            item: item,
-                            block: childBlock,
-                            renderContext: renderContext,
-                            autoExpandEnabled: toolCardAutoExpandEnabled(for: item, in: childBlock, lockTargetID: lockTargetID),
-                            transcript: transcript,
-                            runInteraction: runInteraction
+                            item: item, block: block, renderContext: renderContext,
+                            autoExpandEnabled: toolCardAutoExpandEnabled(for: item, in: block, lockTargetID: lockTargetID),
+                            transcript: transcript, runInteraction: runInteraction
                         )
                     }
                 }
+                .padding(.top, entry.spacingBefore)
             }
         }
-        .padding(.vertical, 2)
+        .padding(.bottom, 2)
+    }
+
+    private func groupedHistorySectionHeader(_ section: AgentTranscriptGroupedSection) -> some View {
+        HStack(spacing: 5) {
+            if let icon = section.icon {
+                Image(systemName: icon)
+                    .font(.system(size: 9))
+                    .foregroundStyle(.tertiary)
+            }
+            if let title = section.title {
+                Text(title)
+                    .font(fontPreset.swiftUIFont(sizeAtNormal: 10, weight: .semibold))
+                    .foregroundStyle(.secondary)
+            }
+            if let summary = section.clusterSummary, summary.toolCount > 0 {
+                Text("\(summary.toolCount)")
+                    .font(fontPreset.swiftUIFont(sizeAtNormal: 9, weight: .semibold))
+                    .foregroundColor(.secondary)
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 1)
+                    .background(Color.secondary.opacity(0.10))
+                    .cornerRadius(3)
+            }
+            // Inline tool chips in section header
+            if let toolGroups = section.clusterSummary?.toolGroups, !toolGroups.isEmpty {
+                Text("·")
+                    .font(.system(size: 8))
+                    .foregroundStyle(.quaternary)
+                clusterToolChips(groups: toolGroups)
+            }
+            Spacer(minLength: 0)
+        }
     }
 
     /// Tool type chips — renders pre-computed groups from the model, no grouping logic here.
@@ -3271,36 +3270,6 @@ struct AgentModeChatDetailView: View {
         transcriptBlockDefaultExpansion = nextDefaults
     }
 
-    // MARK: - Handoff
-
-    private func handoffConfig(for itemID: UUID, runInteraction: AgentRunInteractionUISnapshot) -> AgentHandoffConfig {
-        AgentHandoffConfig(
-            itemID: itemID,
-            defaultDestinationAgent: runInteraction.selectedAgent,
-            defaultModelRaw: runInteraction.selectedModelRaw,
-            defaultReasoningEffortRaw: runInteraction.selectedReasoningEffortRaw,
-            availableAgentsProvider: { [weak agentModeVM] in
-                agentModeVM?.availableAgents ?? []
-            },
-            modelOptionsProvider: { [weak agentModeVM] agent in
-                agentModeVM?.modelOptions(for: agent) ?? []
-            },
-            windowID: windowID,
-            buildPayloadForClipboard: { [weak agentModeVM] in
-                await agentModeVM?.buildHandoffPayload(upToItemID: itemID) ?? ""
-            },
-            performHandoff: { [weak agentModeVM] selection in
-                guard let vm = agentModeVM else { return }
-                try await vm.prepareHandoffToNewTab(
-                    upToItemID: itemID,
-                    destinationAgent: selection.agent,
-                    destinationModelRaw: selection.modelRaw,
-                    destinationReasoningEffortRaw: selection.reasoningEffortRaw
-                )
-            }
-        )
-    }
-
     private var topSentinel: some View {
         Color.clear
             .frame(height: 1)
@@ -3310,19 +3279,40 @@ struct AgentModeChatDetailView: View {
     private var bottomTarget: some View {
         Color.clear
             .frame(height: max(1, transcriptBottomClearance))
-            .id("bottomTarget")
+            .id(SwiftUITranscriptScrollDriver.bottomTargetID)
     }
 
     private var shouldShowRunningIndicator: Bool {
         runInteractionSnapshot.isAgentBusy && runInteractionSnapshot.runState == .running
     }
 
+    private var isRunWaitingForInput: Bool {
+        switch runInteractionSnapshot.runState {
+        case .waitingForUser, .waitingForQuestion, .waitingForApproval: true
+        default: false
+        }
+    }
+
+    /// Mirrors the interaction-card chain in `messageRowsContent`.
+    private var hasVisibleRunInteractionCard: Bool {
+        let snapshot = runInteractionSnapshot
+        return snapshot.pendingCodexHookReview != nil
+            || snapshot.pendingApplyEditsReview != nil
+            || snapshot.pendingWorktreeMergeReview != nil
+            || snapshot.pendingApproval != nil
+            || snapshot.pendingMCPElicitationRequest != nil
+            || snapshot.pendingUserInputRequest != nil
+            || snapshot.pendingAskUser != nil
+            || snapshot.activeWorktreeMergeConflict != nil
+    }
+
     private var runningIndicatorSlot: some View {
-        runningIndicator
-            .frame(height: runningIndicatorReservedHeight, alignment: .leading)
-            .opacity(shouldShowRunningIndicator ? 1 : 0)
-            .allowsHitTesting(shouldShowRunningIndicator)
-            .accessibilityHidden(!shouldShowRunningIndicator)
+        AgentReservedIndicatorSlot(
+            isShown: shouldShowRunningIndicator,
+            reservedHeight: runningIndicatorReservedHeight
+        ) {
+            runningIndicator
+        }
     }
 
     private var runningIndicator: some View {
@@ -3378,17 +3368,7 @@ struct AgentModeChatDetailView: View {
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(.secondary)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 8)
-            .background(
-                RoundedRectangle(cornerRadius: 8)
-                    .fill(Color(nsColor: .controlBackgroundColor).opacity(0.96))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 8)
-                    .stroke(Color.secondary.opacity(0.2), lineWidth: 0.5)
-            )
+            .transcriptHistoryActionSurface(verticalPadding: 8)
         }
         .buttonStyle(.plain)
     }
@@ -3417,17 +3397,7 @@ struct AgentModeChatDetailView: View {
                     .font(fontPreset.swiftUIFont(sizeAtNormal: 11, weight: .semibold))
                     .foregroundStyle(Color.accentColor)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 9)
-            .background(
-                RoundedRectangle(cornerRadius: 8)
-                    .fill(Color(nsColor: .controlBackgroundColor).opacity(0.96))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 8)
-                    .stroke(Color.secondary.opacity(0.2), lineWidth: 0.5)
-            )
+            .transcriptHistoryActionSurface(verticalPadding: 9)
         }
         .buttonStyle(.plain)
     }
@@ -3494,20 +3464,6 @@ struct AgentModeChatDetailView: View {
         {
             interruptSmoothPinnedSend(reason: "replacedBy\(String(describing: intent.reason))")
         }
-        switch intent {
-        case .bottom:
-            pendingProgrammaticRestoreTargetID = nil
-            pendingProgrammaticRestoreAnchor = nil
-            topVisibleViewportTargetID = nil
-        case let .anchor(semanticAnchor, _, _, _):
-            pendingProgrammaticRestoreTargetID = nil
-            pendingProgrammaticRestoreAnchor = semanticAnchor
-            topVisibleViewportTargetID = nil
-        case let .viewportTarget(targetID, _, _, _):
-            pendingProgrammaticRestoreTargetID = targetID
-            pendingProgrammaticRestoreAnchor = nil
-            topVisibleViewportTargetID = targetID
-        }
         recordScrollIntent(intent.reason)
 
         debugLog("requestScroll scheduled", details: "intent=\(debugDescription(for: intent)) immediate=\(immediate) delay=\(delay)")
@@ -3571,7 +3527,8 @@ struct AgentModeChatDetailView: View {
                 resolvePendingBottomScrollOutcomeOnSettled(for: settleReason)
             }
             recordRehydrateLayoutSampleAfterProgrammaticSettle()
-            if #unavailable(macOS 15.0), continueRehydrateRestoreIfNeeded(proxy: proxy, source: .settled) {
+            // Lazy history can revise the tail position after the first scroll settles.
+            if continueRehydrateRestoreIfNeeded(proxy: proxy, source: .settled) {
                 return
             }
             finishRehydrateRestoreIfSettled()
@@ -3609,60 +3566,32 @@ struct AgentModeChatDetailView: View {
                 return
             }
             _ = markPendingBottomScrollOutcomeExecutedIfNeeded(for: intent.reason)
+            #if DEBUG
+                recordStressSnapBackIfNeeded(intent)
+            #endif
 
-            let performScroll = {
-                switch intent {
-                case .bottom:
-                    proxy.scrollTo("bottomTarget", anchor: .bottom)
-                case let .anchor(semanticAnchor, placement, _, _):
-                    guard let resolvedBlockID = resolveVisibleBlockID(for: semanticAnchor) else { return }
-                    proxy.scrollTo(resolvedBlockID, anchor: placement.unitPoint)
-                case let .viewportTarget(targetID, placement, _, _):
-                    guard let resolvedTargetID = resolveVisibleViewportTargetID(targetID) else { return }
-                    switch resolvedTargetID {
-                    case let .row(rowID):
-                        proxy.scrollTo(rowID, anchor: placement.unitPoint)
-                    case let .block(blockID):
-                        proxy.scrollTo(blockID, anchor: placement.unitPoint)
-                    }
-                }
-            }
-
-            if intent.isAnimated {
-                withAnimation(.easeOut(duration: 0.2)) {
-                    performScroll()
-                }
-            } else {
-                var transaction = Transaction()
-                transaction.disablesAnimations = true
-                withTransaction(transaction) {
-                    performScroll()
-                }
-            }
+            perform(intent, with: SwiftUITranscriptScrollDriver(proxy: proxy))
         })
+    }
+
+    /// Executes a resolved scroll intent through the container's scroll driver.
+    /// Every programmatic transcript scroll funnels through here.
+    private func perform(_ intent: AgentTranscriptScrollIntent, with driver: some TranscriptScrollDriver) {
+        switch intent {
+        case let .bottom(animated, _):
+            driver.scrollToBottom(animated: animated)
+        }
     }
 
     private func cancelPendingScrollWork() {
         debugLog("cancelPendingScrollWork")
         programmaticScrollGate.cancel()
-        pendingProgrammaticRestoreTargetID = nil
-        pendingProgrammaticRestoreAnchor = nil
-        #if DEBUG
-            assert(
-                pendingProgrammaticRestoreTargetID == nil && pendingProgrammaticRestoreAnchor == nil,
-                "cancelPendingScrollWork: pending restore target/anchor should be cleared"
-            )
-        #endif
     }
 
     private func cancelAllScheduledScrollWork() {
         debugLog("cancelAllScheduledScrollWork")
         scrollEngine.cancelScheduledWork()
         #if DEBUG
-            assert(
-                pendingProgrammaticRestoreTargetID == nil && pendingProgrammaticRestoreAnchor == nil,
-                "cancelAllScheduledScrollWork: pending restore target/anchor should be cleared"
-            )
             assertScrollStateInvariants()
         #endif
     }
@@ -3722,96 +3651,6 @@ struct AgentModeChatDetailView: View {
         }
     }
 
-    private func resolveVisibleBlockID(for anchor: AgentTranscriptAnchor) -> String? {
-        guard let blockID = transcriptPresentation.anchorBlockIndex[anchor] else { return nil }
-        return visibleTranscriptBlockIDs.contains(blockID) ? blockID : nil
-    }
-
-    private func resolveVisibleViewportTargetID(_ targetID: AgentTranscriptViewportTargetID) -> AgentTranscriptViewportTargetID? {
-        switch targetID {
-        case let .row(rowID):
-            if renderedTranscriptRowIDs.contains(rowID) {
-                return targetID
-            }
-            if let semanticAnchor = transcriptPresentation.rowAnchorIndex[rowID],
-               let blockID = resolveVisibleBlockID(for: semanticAnchor)
-            {
-                return .block(blockID)
-            }
-            return nil
-        case let .block(blockID):
-            return visibleTranscriptBlockIDs.contains(blockID) ? targetID : nil
-        }
-    }
-
-    private func resolveVisibleBlockID(containing targetID: AgentTranscriptViewportTargetID) -> String? {
-        switch targetID {
-        case let .block(blockID):
-            return visibleTranscriptBlockIDs.contains(blockID) ? blockID : nil
-        case let .row(rowID):
-            if let semanticAnchor = transcriptPresentation.rowAnchorIndex[rowID],
-               let blockID = resolveVisibleBlockID(for: semanticAnchor)
-            {
-                return blockID
-            }
-            return visibleTranscriptBlocks.first(where: { block in
-                block.rows.contains(where: { $0.id == rowID })
-            })?.id
-        }
-    }
-
-    private func activeTrackedViewportTargetID() -> AgentTranscriptViewportTargetID? {
-        guard shouldTrackDetachedViewportCandidates,
-              let targetID = topVisibleViewportTargetID,
-              let resolvedTargetID = resolveVisibleViewportTargetID(targetID),
-              viewportRegistry.viewportCandidate(for: resolvedTargetID) != nil
-        else {
-            return nil
-        }
-        return resolvedTargetID
-    }
-
-    private func visibleViewportCandidate(for targetID: AgentTranscriptViewportTargetID) -> AgentTranscriptViewportCandidate? {
-        guard let resolvedTargetID = resolveVisibleViewportTargetID(targetID) else { return nil }
-        return viewportRegistry.viewportCandidate(for: resolvedTargetID)
-    }
-
-    private func groupedHistoryDescendantViewportCandidate(
-        anchor: AgentTranscriptAnchor?,
-        sequenceIndex: Int?,
-        viewportMinY: CGFloat?
-    ) -> AgentTranscriptViewportCandidate? {
-        guard case let .groupedHistory(turnID, spanID)? = anchor else { return nil }
-        let descendantCandidates = viewportRegistry.viewportCandidates.filter { candidate in
-            guard case .row = candidate.targetID,
-                  let semanticAnchor = candidate.semanticAnchor
-            else {
-                return false
-            }
-            switch semanticAnchor {
-            case let .activity(candidateTurnID, candidateSpanID, _):
-                return candidateTurnID == turnID && candidateSpanID == spanID
-            default:
-                return false
-            }
-        }
-        guard !descendantCandidates.isEmpty else { return nil }
-        let referenceMinY = viewportMinY ?? 0
-        return descendantCandidates.min { lhs, rhs in
-            let lhsSequenceDistance = sequenceIndex.map { abs((lhs.sequenceIndex ?? $0) - $0) } ?? 0
-            let rhsSequenceDistance = sequenceIndex.map { abs((rhs.sequenceIndex ?? $0) - $0) } ?? 0
-            if lhsSequenceDistance != rhsSequenceDistance {
-                return lhsSequenceDistance < rhsSequenceDistance
-            }
-            let lhsMinYDistance = abs(lhs.minY - referenceMinY)
-            let rhsMinYDistance = abs(rhs.minY - referenceMinY)
-            if lhsMinYDistance != rhsMinYDistance {
-                return lhsMinYDistance < rhsMinYDistance
-            }
-            return lhs.minY < rhs.minY
-        }
-    }
-
     private func handleDetachedPresentationRevisionChange(
         proxy: ScrollViewProxy,
         presentationRevision: Int,
@@ -3849,96 +3688,6 @@ struct AgentModeChatDetailView: View {
         requestScroll(proxy, intent: .bottom(animated: false, reason: .historyCompressionTransition), immediate: true)
         pendingCompressionRestoreStrategy = nil
         clearTransientChatChangeMarkerSoon()
-    }
-
-    private func updateTopVisibleViewportTarget(from candidates: [AgentTranscriptViewportCandidate]) {
-        guard shouldTrackDetachedViewportCandidates else {
-            clearTrackedViewportCandidateState()
-            return
-        }
-        guard pendingCompressionRestoreStrategy == nil else { return }
-        guard !isRehydrateRestoreActive else { return }
-        guard isCurrentTranscriptPresentationHydrated else { return }
-        viewportRegistry.replaceViewportCandidates(candidates)
-        let previousTargetID = topVisibleViewportTargetID
-        let previousAnchor = topVisibleViewportAnchor
-        #if DEBUG
-            if isStressHarnessEnabled {
-                stressTelemetryState.viewportCandidateUpdateCount += 1
-            }
-        #endif
-        let previousEffectiveAnchor = topVisibleViewportAnchor ?? topVisibleBlockAnchor
-        let candidate = candidates
-            .filter { $0.maxY > 0 }
-            .min { lhs, rhs in
-                let lhsDistance = lhs.minY <= 0 ? 0 : lhs.minY
-                let rhsDistance = rhs.minY <= 0 ? 0 : rhs.minY
-                if lhsDistance == rhsDistance {
-                    return lhs.minY < rhs.minY
-                }
-                return lhsDistance < rhsDistance
-            }
-        let candidateTargetID = candidate?.targetID
-        let candidateAnchor = candidate?.semanticAnchor
-        let candidateSequenceIndex = candidate?.sequenceIndex
-        let candidateFallbackBlockID = candidate?.fallbackBlockID
-        let candidateMinY = candidate?.minY
-        if topVisibleViewportTargetID != candidateTargetID {
-            topVisibleViewportTargetID = candidateTargetID
-        }
-        if topVisibleViewportAnchor != candidateAnchor {
-            topVisibleViewportAnchor = candidateAnchor
-        }
-        if topVisibleViewportSequenceIndex != candidateSequenceIndex {
-            topVisibleViewportSequenceIndex = candidateSequenceIndex
-        }
-        if topVisibleViewportFallbackBlockID != candidateFallbackBlockID {
-            topVisibleViewportFallbackBlockID = candidateFallbackBlockID
-        }
-        if shouldUpdateViewportMinY(topVisibleViewportMinY, to: candidateMinY) {
-            topVisibleViewportMinY = candidateMinY
-        }
-        let currentEffectiveAnchor = topVisibleViewportAnchor ?? topVisibleBlockAnchor
-        let currentEffectiveBlockID = topVisibleViewportFallbackBlockID ?? topVisibleBlockID
-        let detachedAnchorChanged = userDetachedAutoFollow
-            && !isPinnedToLiveBottom
-            && !isUserInteractingWithScroll
-            && !programmaticScrollGate.isInFlight
-            && !didChatChange
-            && !isInteractionBlockerVisible
-            && !isRehydrateRestoreActive
-            && previousEffectiveAnchor != nil
-            && currentEffectiveAnchor != nil
-            && currentEffectiveAnchor != previousEffectiveAnchor
-        if detachedAnchorChanged,
-           let currentEffectiveAnchor
-        {
-            if pendingDetachedAnchorChangeAnchor == currentEffectiveAnchor {
-                #if DEBUG
-                    if isStressHarnessEnabled {
-                        stressTelemetryState.detachedAnchorChangeCount += 1
-                        if pendingDetachedAnchorChangeBlockID == visibleTranscriptBlocks.first?.id {
-                            stressTelemetryState.detachedSnapToTopCount += 1
-                        }
-                    }
-                #endif
-                pendingDetachedAnchorChangeAnchor = nil
-                pendingDetachedAnchorChangeBlockID = nil
-            } else {
-                pendingDetachedAnchorChangeAnchor = currentEffectiveAnchor
-                pendingDetachedAnchorChangeBlockID = currentEffectiveBlockID
-            }
-        } else {
-            pendingDetachedAnchorChangeAnchor = nil
-            pendingDetachedAnchorChangeBlockID = nil
-        }
-        if topVisibleViewportTargetID != previousTargetID || topVisibleViewportAnchor != previousAnchor {
-            debugLog(
-                "updateTopVisibleViewportTarget",
-                details: "target=\(String(describing: topVisibleViewportTargetID)) anchor=\(String(describing: topVisibleViewportAnchor)) candidateCount=\(candidates.count)"
-            )
-            publishStressTelemetrySnapshot()
-        }
     }
 
     @available(macOS 15.0, *)
@@ -4946,13 +4695,6 @@ struct AgentModeChatDetailView: View {
             resetPinnedBottomRequestState()
             resetDetachedRebaseTracking()
             clearPendingDetachedSettleCaptureState()
-            pendingDetachedAnchorChangeAnchor = nil
-            pendingDetachedAnchorChangeBlockID = nil
-            topVisibleViewportTargetID = nil
-            topVisibleViewportAnchor = nil
-            topVisibleViewportSequenceIndex = nil
-            topVisibleViewportFallbackBlockID = nil
-            topVisibleViewportMinY = nil
             detachedPresentationRevisionCheckToken &+= 1
             if syncToSession,
                let currentTabID
@@ -5103,26 +4845,6 @@ struct AgentModeChatDetailView: View {
             stressTelemetryState.lastScrollIntentReason = String(describing: reason)
             publishStressTelemetrySnapshot()
         #endif
-    }
-
-    private var effectiveStressTopVisibleBlockID: String? {
-        userDetachedAutoFollow ? (topVisibleViewportFallbackBlockID ?? topVisibleBlockID) : topVisibleBlockID
-    }
-
-    private var effectiveStressDetachedAuthorityAnchorDescription: String? {
-        let effectiveTopVisibleAnchor = userDetachedAutoFollow
-            ? (topVisibleViewportAnchor ?? topVisibleBlockAnchor)
-            : topVisibleBlockAnchor
-        guard userDetachedAutoFollow, !isUserInteractingWithScroll else { return nil }
-        return effectiveTopVisibleAnchor.map(String.init(describing:))
-    }
-
-    private var effectiveStressTopVisibleAnchorDescription: String? {
-        let effectiveTopVisibleAnchor = userDetachedAutoFollow
-            ? (topVisibleViewportAnchor ?? topVisibleBlockAnchor)
-            : topVisibleBlockAnchor
-        return effectiveStressDetachedAuthorityAnchorDescription
-            ?? effectiveTopVisibleAnchor.map(String.init(describing:))
     }
 
     private static let largeStreamingAssistantCharacterThreshold = 12000
@@ -5466,47 +5188,22 @@ struct AgentModeChatDetailView: View {
                 stressTelemetryState.lastLargeStreamingAssistantActiveAt = now
             }
             let catastrophicJumpThreshold = stressHarnessCatastrophicJumpThresholdPoints ?? 0
-            let topVisibleBlockIndex = effectiveStressTopVisibleBlockID.flatMap { topVisibleBlockID in
-                visibleTranscriptBlocks.firstIndex(where: { $0.id == topVisibleBlockID })
-            }
             let tracksLargeStreamingExposure = isLargeStressStreamingContextActive(now: now)
 
-            let triggered: Bool
-            let blockID: String?
-            let kind: String
-            let blocksBelowTop: Int
-            if let topVisibleBlockIndex {
-                blocksBelowTop = max(0, visibleTranscriptBlocks.count - topVisibleBlockIndex - 1)
-                guard blocksBelowTop >= threshold else {
-                    stressTelemetryState.wasTrackingHistoricalExposure = false
-                    stressTelemetryState.wasTrackingLargeStreamingHistoricalExposure = false
-                    return
-                }
-                let block = visibleTranscriptBlocks[topVisibleBlockIndex]
-                triggered = true
-                blockID = block.id
-                kind = block.kind.rawValue
-            } else {
-                let unanchoredExposureTriggered = canScrollTowardHistory
-                    && catastrophicJumpThreshold > 0
-                    && (jumpDelta >= catastrophicJumpThreshold || newMetrics.distanceToBottom >= catastrophicJumpThreshold)
-                    && visibleTranscriptBlocks.count > threshold
-                guard unanchoredExposureTriggered else {
-                    stressTelemetryState.wasTrackingHistoricalExposure = false
-                    stressTelemetryState.wasTrackingLargeStreamingHistoricalExposure = false
-                    return
-                }
-                triggered = true
-                blockID = nil
-                kind = "unanchoredViewport"
-                blocksBelowTop = max(threshold, visibleTranscriptBlocks.count - 1)
-            }
-
-            guard triggered else {
+            // The transcript does not track a top-visible block while pinned, so exposure is
+            // inferred from viewport geometry alone.
+            let unanchoredExposureTriggered = canScrollTowardHistory
+                && catastrophicJumpThreshold > 0
+                && (jumpDelta >= catastrophicJumpThreshold || newMetrics.distanceToBottom >= catastrophicJumpThreshold)
+                && visibleTranscriptBlocks.count > threshold
+            guard unanchoredExposureTriggered else {
                 stressTelemetryState.wasTrackingHistoricalExposure = false
                 stressTelemetryState.wasTrackingLargeStreamingHistoricalExposure = false
                 return
             }
+            let blockID: String? = nil
+            let kind = "unanchoredViewport"
+            let blocksBelowTop = max(threshold, visibleTranscriptBlocks.count - 1)
             stressTelemetryState.maxUnexpectedHistoricalExposureBlocksBelowTop = max(
                 stressTelemetryState.maxUnexpectedHistoricalExposureBlocksBelowTop,
                 blocksBelowTop
@@ -5689,14 +5386,14 @@ struct AgentModeChatDetailView: View {
             let latestExpandedHighSignalRenderMode = latestExpandedHighSignalState?.renderMode?.rawValue
             let storedDetachedTargetDescription: String? = nil
             let storedDetachedAnchorDescription: String? = nil
-            let detachedAuthorityAnchorDescription = effectiveStressDetachedAuthorityAnchorDescription
-            let effectiveTopVisibleAnchorDescription = effectiveStressTopVisibleAnchorDescription
-            let liveDetachedTargetDescription = userDetachedAutoFollow
-                ? topVisibleViewportTargetID.map(String.init(describing:))
-                : nil
             if isLargeStressStreamingAssistantActive {
                 stressTelemetryState.lastLargeStreamingAssistantActiveAt = Date()
             }
+            let readingContext = stressReadingContext
+            stressHarness.readingProbe?.refreshAnchor(context: readingContext)
+            let readingTracker = stressHarness.readingProbe?.tracker
+            stressHarness.frameIntervalSampler.setCollecting(activeStressStreamingAssistantItem != nil)
+            let frameIntervalSummary = stressHarness.frameIntervalSampler.currentSummary()
             let activeStreamingAssistantCharacterCount = activeStressStreamingAssistantCharacterCount
             let activeStreamingAssistantLineCount = activeStressStreamingAssistantLineCount
             let isLargeStreamingAssistantActive = isLargeStressStreamingAssistantActive
@@ -5712,8 +5409,7 @@ struct AgentModeChatDetailView: View {
                     canScrollTowardLiveBottom: canScrollTowardLiveBottom,
                     isNearBottom: isNearBottom,
                     distanceToBottom: scrollMetrics.distanceToBottom,
-                    topVisibleBlockID: effectiveStressTopVisibleBlockID,
-                    topVisibleAnchorDescription: effectiveTopVisibleAnchorDescription,
+                    readingAnchorBlockID: readingContext.isDetachedReading ? readingTracker?.anchorBlockID : nil,
                     lastScrollIntentReason: stressTelemetryState.lastScrollIntentReason,
                     lastSettledBottomReason: stressTelemetryState.lastSettledBottomReason,
                     pendingPinnedBottomSourceDescription: pendingPinnedBottomSource.map(String.init(describing:)),
@@ -5742,13 +5438,16 @@ struct AgentModeChatDetailView: View {
                     lastLargeStreamingHistoricalExposureKind: stressTelemetryState.lastLargeStreamingHistoricalExposureKind,
                     detachedJumpCount: stressTelemetryState.detachedJumpCount,
                     maxDetachedJumpMagnitude: stressTelemetryState.maxDetachedJumpMagnitude,
-                    detachedAnchorChangeCount: stressTelemetryState.detachedAnchorChangeCount,
-                    detachedSnapToTopCount: stressTelemetryState.detachedSnapToTopCount,
+                    positionShiftWhileReadingCount: readingTracker?.positionShiftWhileReadingCount ?? 0,
+                    maxPositionShiftWhileReading: readingTracker?.maxPositionShiftWhileReading ?? 0,
+                    snapBackWhileReadingCount: stressTelemetryState.snapBackWhileReadingCount,
+                    streamingFrameIntervalSampleCount: frameIntervalSummary?.sampleCount ?? 0,
+                    streamingFrameIntervalP50MS: frameIntervalSummary?.p50MS,
+                    streamingFrameIntervalP95MS: frameIntervalSummary?.p95MS,
+                    streamingFrameIntervalP99MS: frameIntervalSummary?.p99MS,
                     storedDetachedTargetDescription: storedDetachedTargetDescription,
                     storedDetachedAnchorDescription: storedDetachedAnchorDescription,
                     storedDetachedViewportMinY: nil,
-                    liveDetachedTargetDescription: liveDetachedTargetDescription,
-                    liveDetachedViewportMinY: userDetachedAutoFollow ? topVisibleViewportMinY : nil,
                     detachedAcceptedDriftCount: stressTelemetryState.detachedAcceptedDriftCount,
                     detachedRestoreIntentCount: stressTelemetryState.detachedRestoreIntentCount,
                     lastDetachedRebaseAction: stressTelemetryState.lastDetachedRebaseAction,
@@ -5760,9 +5459,6 @@ struct AgentModeChatDetailView: View {
                     smoothSendCorrectiveScrollCount: stressTelemetryState.smoothSendCorrectiveScrollCount,
                     lastSmoothSendSettleDurationMS: stressTelemetryState.lastSmoothSendSettleDurationMS,
                     maxSmoothSendSettleDurationMS: stressTelemetryState.maxSmoothSendSettleDurationMS,
-                    detachedAuthorityAnchorDescription: detachedAuthorityAnchorDescription,
-                    viewportFrameUpdateCount: stressTelemetryState.viewportFrameUpdateCount,
-                    viewportCandidateUpdateCount: stressTelemetryState.viewportCandidateUpdateCount,
                     projectionBuildCount: transcriptPresentation.performanceSnapshot.projectionBuildCount,
                     projectionPublishCount: transcriptPresentation.performanceSnapshot.projectionPublishCount,
                     lastProjectionBuildDurationMS: transcriptPresentation.performanceSnapshot.lastProjectionBuildDurationMS,
@@ -5942,6 +5638,34 @@ struct AgentModeChatDetailView: View {
         ]
     }
 
+    private var restoringPaneView: some View {
+        VStack(spacing: 10) {
+            ProgressView()
+                .controlSize(.small)
+            Text("Restoring conversation…")
+                .font(fontPreset.swiftUIFont(sizeAtNormal: 14, weight: .medium))
+                .foregroundColor(.secondary)
+        }
+        .frame(maxWidth: .infinity, alignment: .center)
+    }
+
+    private func unavailablePaneView(
+        reason: AgentTranscriptPanePresentation.UnavailableReason,
+        retry: AgentTranscriptRetryTarget?
+    ) -> some View {
+        VStack(spacing: 10) {
+            Text(reason.message)
+                .font(fontPreset.swiftUIFont(sizeAtNormal: 14, weight: .medium))
+                .foregroundColor(.secondary)
+                .multilineTextAlignment(.center)
+            if let retry {
+                Button("Retry") {
+                    _ = agentModeVM.retryTranscriptRestoration(retry)
+                }
+            }
+        }
+    }
+
     private var emptyStateView: some View {
         VStack(spacing: 20) {
             HStack(spacing: 10) {
@@ -6019,18 +5743,60 @@ private struct AgentRunningElapsedText: View {
 
     private func elapsedText(now: Date) -> some View {
         let elapsedSeconds = max(0, Int(now.timeIntervalSince(startedAt)))
-        return Text("· \(Self.formatElapsed(elapsedSeconds))")
+        return Text("· \(AgentRuntimeDurationFormatter.string(totalSeconds: elapsedSeconds))")
             .font(fontPreset.swiftUIFont(sizeAtNormal: 12))
             .foregroundColor(.secondary.opacity(0.75))
             .monospacedDigit()
     }
+}
 
-    private static func formatElapsed(_ totalSeconds: Int) -> String {
-        if totalSeconds < 60 {
-            return "\(totalSeconds)s"
+/// A failed restore must remain visible and recoverable without overwriting its original identity.
+private struct AgentSessionRestorationRecoveryView: View {
+    @ObservedObject var session: AgentTabSession
+    let viewModel: AgentModeViewModel
+
+    var body: some View {
+        if let failure = session.qualifiedRestorationReadiness.terminalFailure {
+            HStack(alignment: .firstTextBaseline, spacing: 12) {
+                Text(
+                    failure == .missingPayload
+                        ? "This session's saved conversation is unavailable. Its identity has been preserved."
+                        : "This session could not be restored. Its saved data has not been replaced."
+                )
+                .font(.callout)
+                Spacer(minLength: 8)
+                Button("Retry Loading") {
+                    let expectedSession = session
+                    Task { await viewModel.retrySessionRestoration(tabID: expectedSession.tabID, expectedSession: expectedSession) }
+                }
+                Button("New Session") {
+                    Task { await viewModel.createAndActivateSessionTab() }
+                }
+            }
+            .padding(12)
+            .background(Color.orange.opacity(0.1))
+        } else if let creation = session.creationState {
+            HStack(spacing: 12) {
+                switch creation.phase {
+                case .preparing:
+                    Text("This new session is being prepared.").font(.callout)
+                case .readyToPersist:
+                    Text("This prepared session has not been saved yet.").font(.callout)
+                    Spacer(minLength: 8)
+                    Button("Retry Saving") {
+                        guard let handle = viewModel.captureSessionCreationRetry(for: session) else { return }
+                        Task { await viewModel.retrySessionInitialSave(handle) }
+                    }
+                case let .failedBeforeConfiguration(message):
+                    Text(message).font(.callout)
+                    Spacer(minLength: 8)
+                    Button("New Session") {
+                        Task { await viewModel.createAndActivateSessionTab() }
+                    }
+                }
+            }
+            .padding(12)
+            .background(Color.orange.opacity(0.1))
         }
-        let minutes = totalSeconds / 60
-        let seconds = totalSeconds % 60
-        return "\(minutes)m \(String(format: "%02d", seconds))s"
     }
 }

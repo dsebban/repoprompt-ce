@@ -1,6 +1,23 @@
 import Combine
 import Foundation
+import RepoPromptAgentProviderContracts
+import RepoPromptAIContracts
 import RepoPromptDomainRuntime
+
+struct ClaudeContextAutoWakeHold: Equatable {
+    let id = UUID()
+    let provider: AgentProviderKind
+    let failure: ClaudeTurnSizeFailure
+    let conversationID: String?
+    var recoveryOriginAttemptID: UUID?
+
+    func blocks(provider: AgentProviderKind, conversationID: String?) -> Bool {
+        guard self.provider == provider else { return false }
+        // Unknown identity is not proof of a new conversation (e.g. during reconnect).
+        guard let held = self.conversationID, let conversationID else { return true }
+        return held == conversationID
+    }
+}
 
 /// Every oversight-subsystem value one exact `AgentTabSession` incarnation owns, in one place.
 ///
@@ -22,6 +39,17 @@ import RepoPromptDomainRuntime
 /// slot (see `pendingAutoWakeOwnsTransportBoundary`), so nothing may clear it except a path that can
 /// prove no transport call happened.
 struct AgentSessionOversightState {
+    /// Live admission policy only. A process/controller recycle does not clear the hold.
+    var claudeContextAutoWakeHold: ClaudeContextAutoWakeHold?
+    /// Session-incarnation opt-in only. Never saved, restored, or cleared by ordinary unlink.
+    var overseerActivation: AgentSessionOverseerActivation? {
+        willSet {
+            if overseerActivation != newValue {
+                ServerNetworkManager.catalogAdvertisementDidChange()
+            }
+        }
+    }
+
     // MARK: Durable Auto-wake selection
 
     /// Master Auto-wake preference, persisted with the session. New sessions default on and remain
@@ -33,9 +61,9 @@ struct AgentSessionOversightState {
 
     // MARK: Durable routine wake interval
 
-    /// Minimum spacing between *routine* automatic wakes. Off by default; exact purposeful attention
+    /// Minimum spacing between *routine* automatic wakes. On for new sessions; exact purposeful attention
     /// and the user's own `Wake now` bypass it without changing it.
-    var routineWakeIntervalEnabled: Bool = false
+    var routineWakeIntervalEnabled: Bool = true
     /// The chosen interval, retained while limiting is off. Read through
     /// `normalizedRoutineWakeIntervalSeconds`: a decoded value is never trusted raw.
     var routineWakeIntervalSeconds: Int = AgentSessionLinkRoutineWakeInterval.defaultSeconds
@@ -95,7 +123,29 @@ struct AgentSessionOversightState {
     /// never recur. Keeping only the current one means suppression is released by exactly the events
     /// that should release it — the failed content being acknowledged, removed, or replaced by a
     /// genuinely new transition — instead of surviving indefinitely in a set nothing prunes.
-    var suppressedWakeFingerprint: AgentSessionLinkPassiveStatusNotices.WakeEligibilityFingerprint?
+    private struct WakeSuppression {
+        let fingerprint: AgentSessionLinkPassiveStatusNotices.WakeEligibilityFingerprint
+        let producerWakeID: UUID
+    }
+
+    private var wakeSuppression: WakeSuppression?
+    var suppressedWakeFingerprint: AgentSessionLinkPassiveStatusNotices.WakeEligibilityFingerprint? {
+        wakeSuppression?.fingerprint
+    }
+
+    mutating func suppressWake(_ fingerprint: AgentSessionLinkPassiveStatusNotices.WakeEligibilityFingerprint?, producerWakeID: UUID) {
+        guard let fingerprint else { return } // Missing failure proof never clears another producer.
+        wakeSuppression = WakeSuppression(fingerprint: fingerprint, producerWakeID: producerWakeID)
+    }
+
+    mutating func clearWakeSuppression() {
+        wakeSuppression = nil
+    }
+
+    mutating func clearWakeSuppression(ifProducedBy wakeID: UUID) {
+        guard wakeSuppression?.producerWakeID == wakeID else { return }
+        wakeSuppression = nil
+    }
 
     // MARK: Per-lane snooze policy
 
@@ -276,12 +326,20 @@ struct AgentSessionLinkOversightWakeDispatch: Equatable {
 /// The approved routine-wake interval durations and the one normalization every writer shares —
 /// decode paths, the durable setter, restoration, and the picker.
 ///
-/// Ceiling to an approved option: a stored 61 becomes 5 minutes rather than 1, and anything past the
+/// Ceiling to an approved option: a stored 61 becomes 3 minutes rather than 1, and anything past the
 /// largest option is capped rather than rejected.
 enum AgentSessionLinkRoutineWakeInterval {
-    static let optionsSeconds = [60, 300, 600, 900, 1800, 3600, 10800]
+    static let optionsSeconds = [60, 180, 300, 600, 900, 1800, 3600, 10800]
     static let defaultSeconds = 300
     static let maximumSeconds = 10800
+
+    static func pickerSeconds(enabled: Bool, seconds: Int) -> Int {
+        enabled ? normalized(seconds) : 0
+    }
+
+    static func pickerSelection(_ seconds: Int, retaining currentSeconds: Int) -> (enabled: Bool, seconds: Int) {
+        seconds == 0 ? (false, normalized(currentSeconds)) : (true, normalized(seconds))
+    }
 
     static func normalized(_ seconds: Int) -> Int {
         for option in optionsSeconds where option >= seconds {
@@ -291,11 +349,11 @@ enum AgentSessionLinkRoutineWakeInterval {
     }
 }
 
-/// Approved periodic-idle durations. Unsupported values round up to the next option, capped at six hours.
+/// Approved periodic-idle durations. Unsupported values round up to the next option, capped at 24 hours.
 enum AgentSessionLinkPeriodicWakeInterval {
-    static let optionsSeconds = [600, 1800, 3600, 7200, 21600]
+    static let optionsSeconds = [600, 1800, 3600, 7200, 10800, 21600, 43200, 86400]
     static let defaultSeconds = 1800
-    static let maximumSeconds = 21600
+    static let maximumSeconds = 86400
 
     static func normalized(_ seconds: Int) -> Int {
         for option in optionsSeconds where option >= seconds {

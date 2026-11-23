@@ -1,5 +1,9 @@
 import Foundation
+import RepoPromptDomainRuntime
+import RepoPromptFileSystem
 import RepoPromptFoundation
+import RepoPromptSettingsCore
+import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
 
 /// Dormant value-based orchestration for resolving persisted workspace selections into prompt-entry
@@ -117,7 +121,7 @@ private struct ResolvedEntryAccountingReadResult {
 }
 
 actor PromptContextAccountingService {
-    private static let selectedFileAccountingReadConcurrencyLimit = 4
+    private static let selectedFileAccountingReadConcurrencyLimit = ContentReadConcurrencyCapacity.maximumConcurrentReads
 
     private let tokenCalculationService: TokenCalculationService
     private let resolvedContentReader: PromptContextResolvedContentReader
@@ -913,7 +917,8 @@ actor PromptContextAccountingService {
                        case .loadContent = contentPolicy,
                        content == nil
                     {
-                        missingPaths.append(file.standardizedRelativePath)
+                        // Folder descendants are derived context, so unreadable descendants stay
+                        // best-effort instead of being reported as missing explicit selections.
                         continue
                     }
                     let entry = ResolvedPromptFileEntry(

@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptSettingsCore
 import SwiftUI
 
 /// Centralised manager for app-wide font scaling.
@@ -116,6 +117,11 @@ final class FontScaleManager: ObservableObject {
     /// Decrease font scale to the previous preset, if any.
     func decrease() {
         step(-1)
+    }
+
+    /// Return to the default preset (the macOS "Actual Size" command).
+    func reset() {
+        setPreset(.normal)
     }
 
     /// Optional helper to set directly from a stored raw value.

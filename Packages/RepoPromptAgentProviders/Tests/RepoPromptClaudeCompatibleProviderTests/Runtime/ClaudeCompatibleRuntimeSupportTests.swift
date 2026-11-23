@@ -2,6 +2,59 @@
 import XCTest
 
 final class ClaudeCompatibleRuntimeSupportTests: XCTestCase {
+    func testCustomBackendPersistsAndAppliesRequestLimits() throws {
+        let preset = ClaudeCompatibleBackendConfig(
+            id: .custom, isEnabled: true, displayName: "Local", baseURL: "http://127.0.0.1:8000",
+            auth: .anthropicAPIKey, modelBehavior: .claudeSlotMapping(.init(haiku: "qwen", sonnet: "qwen", opus: "qwen")),
+            requestTimeoutMilliseconds: nil, contextWindowTokens: nil
+        )
+        var document = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(preset)) as? [String: Any])
+        document["requestTimeoutMilliseconds"] = 600_000
+        document["contextWindowTokens"] = 262_144
+        let config = try JSONDecoder().decode(ClaudeCompatibleBackendConfig.self, from: JSONSerialization.data(withJSONObject: document))
+        let restored = try JSONDecoder().decode(ClaudeCompatibleBackendConfig.self, from: JSONEncoder().encode(config))
+        let overridden = restored.normalized.withSlotOverride(slot: "sonnet", backendModelID: "other")
+        let environment = try ClaudeCompatibleBackendEnvironmentBuilder.environment(config: overridden, apiKey: "dummy")
+        XCTAssertEqual(environment["API_TIMEOUT_MS"], "600000")
+        XCTAssertEqual(environment["CLAUDE_CODE_MAX_CONTEXT_TOKENS"], "262144")
+        XCTAssertNil(environment["CLAUDE_CODE_AUTO_COMPACT_WINDOW"])
+
+        for invalid in [0, -1] {
+            document["requestTimeoutMilliseconds"] = invalid
+            document["contextWindowTokens"] = invalid
+            let invalidConfig = try JSONDecoder().decode(ClaudeCompatibleBackendConfig.self, from: JSONSerialization.data(withJSONObject: document))
+            XCTAssertFalse(invalidConfig.isValid)
+            let invalidEnvironment = try ClaudeCompatibleBackendEnvironmentBuilder.environment(config: invalidConfig, apiKey: "dummy")
+            XCTAssertNil(invalidEnvironment["API_TIMEOUT_MS"])
+            XCTAssertNil(invalidEnvironment["CLAUDE_CODE_MAX_CONTEXT_TOKENS"])
+        }
+        for window in [32768, 262_144, 1_000_000] {
+            document["contextWindowTokens"] = window
+            document["requestTimeoutMilliseconds"] = Int(Int32.max)
+            let bounded = try JSONDecoder().decode(ClaudeCompatibleBackendConfig.self, from: JSONSerialization.data(withJSONObject: document))
+            XCTAssertTrue(bounded.isValid)
+            let limits = try ClaudeCompatibleBackendEnvironmentBuilder.environment(config: bounded, apiKey: "dummy")
+            XCTAssertEqual(limits["CLAUDE_CODE_MAX_CONTEXT_TOKENS"], String(window))
+            XCTAssertEqual(limits["API_TIMEOUT_MS"], "2147483647")
+            XCTAssertNil(limits["CLAUDE_CODE_AUTO_COMPACT_WINDOW"])
+        }
+        for timeout in [600, 999, Int(Int32.max) + 1] {
+            document["requestTimeoutMilliseconds"] = timeout
+            let invalid = try JSONDecoder().decode(ClaudeCompatibleBackendConfig.self, from: JSONSerialization.data(withJSONObject: document))
+            XCTAssertFalse(invalid.isValid)
+            XCTAssertNil(try ClaudeCompatibleBackendEnvironmentBuilder.environment(config: invalid, apiKey: "dummy")["API_TIMEOUT_MS"])
+        }
+        document["requestTimeoutMilliseconds"] = 1000
+        document["contextWindowTokens"] = Int(Int32.max) + 1
+        let tooLarge = try JSONDecoder().decode(ClaudeCompatibleBackendConfig.self, from: JSONSerialization.data(withJSONObject: document))
+        XCTAssertFalse(tooLarge.isValid)
+        XCTAssertNil(try ClaudeCompatibleBackendEnvironmentBuilder.environment(config: tooLarge, apiKey: "dummy")["CLAUDE_CODE_MAX_CONTEXT_TOKENS"])
+        let legacy = try JSONDecoder().decode(ClaudeCompatibleBackendConfig.self, from: JSONEncoder().encode(preset))
+        let legacyEnvironment = try ClaudeCompatibleBackendEnvironmentBuilder.environment(config: legacy, apiKey: "dummy")
+        XCTAssertNil(legacyEnvironment["API_TIMEOUT_MS"])
+        XCTAssertNil(legacyEnvironment["CLAUDE_CODE_MAX_CONTEXT_TOKENS"])
+    }
+
     func testRuntimeLaunchAndHeadlessSmokesPromptEnvironmentAndModels() async throws {
         let decorated = ClaudeCompatiblePromptDelivery.decoratedUserMessage(
             "Do the work",
@@ -30,9 +83,10 @@ final class ClaudeCompatibleRuntimeSupportTests: XCTestCase {
             displayName: " Claude Code GLM ",
             baseURL: " https://api.z.ai/api/anthropic ",
             auth: .anthropicAuthToken,
-            modelBehavior: .claudeSlotMapping(.init(haiku: " h ", sonnet: " s ", opus: " o "))
+            modelBehavior: .claudeSlotMapping(.init(haiku: " h ", sonnet: " s ", opus: " o ")),
+            requestTimeoutMilliseconds: nil, contextWindowTokens: nil
         )
-        let environment = ClaudeCompatibleBackendEnvironmentBuilder.environment(config: config, apiKey: "secret")
+        let environment = try ClaudeCompatibleBackendEnvironmentBuilder.environment(config: config, apiKey: "secret")
         XCTAssertEqual(config.normalizedDisplayName, "Claude Code GLM")
         XCTAssertEqual(environment["ANTHROPIC_BASE_URL"], "https://api.z.ai/api/anthropic")
         XCTAssertEqual(environment["ANTHROPIC_AUTH_TOKEN"], "secret")
@@ -43,14 +97,14 @@ final class ClaudeCompatibleRuntimeSupportTests: XCTestCase {
         XCTAssertEqual(environment["ANTHROPIC_DEFAULT_OPUS_MODEL"], "o")
         XCTAssertEqual(ClaudeCompatibleBackendEnvironmentBuilder.removedEnvironmentKeys(config: config), ["ANTHROPIC_API_KEY"])
 
-        let oneMillionEnvironment = ClaudeCompatibleBackendEnvironmentBuilder.environment(
+        let oneMillionEnvironment = try ClaudeCompatibleBackendEnvironmentBuilder.environment(
             config: ClaudeCompatibleBackendID.glmZAI.defaultPreset,
             apiKey: "secret",
             selectedBackendModelID: "glm-5.2[1m]"
         )
         XCTAssertEqual(oneMillionEnvironment["API_TIMEOUT_MS"], "3000000")
         XCTAssertEqual(oneMillionEnvironment["CLAUDE_CODE_AUTO_COMPACT_WINDOW"], "1000000")
-        let haikuEnvironment = ClaudeCompatibleBackendEnvironmentBuilder.environment(
+        let haikuEnvironment = try ClaudeCompatibleBackendEnvironmentBuilder.environment(
             config: ClaudeCompatibleBackendID.glmZAI.defaultPreset,
             apiKey: "secret",
             selectedBackendModelID: "glm-4.5-air"
@@ -68,7 +122,8 @@ final class ClaudeCompatibleRuntimeSupportTests: XCTestCase {
                         displayName: "CC Zai",
                         baseURL: "https://api.z.ai/api/anthropic",
                         auth: .anthropicAuthToken,
-                        modelBehavior: .claudeSlotMapping(.init(haiku: "glm-haiku", sonnet: "glm-sonnet", opus: "glm-opus"))
+                        modelBehavior: .claudeSlotMapping(.init(haiku: "glm-haiku", sonnet: "glm-sonnet", opus: "glm-opus")),
+                        requestTimeoutMilliseconds: nil, contextWindowTokens: nil
                     )
                 case .kimi:
                     .init(
@@ -77,7 +132,8 @@ final class ClaudeCompatibleRuntimeSupportTests: XCTestCase {
                         displayName: "CC Moonshot",
                         baseURL: "https://api.kimi.com/coding/",
                         auth: .anthropicAPIKey,
-                        modelBehavior: .noModel
+                        modelBehavior: .noModel,
+                        requestTimeoutMilliseconds: nil, contextWindowTokens: nil
                     )
                 case .custom:
                     ClaudeCompatibleBackendID.custom.defaultPreset
@@ -168,6 +224,7 @@ final class ClaudeCompatibleRuntimeSupportTests: XCTestCase {
         XCTAssertEqual(claude.options.map(\.rawValue), [
             "default",
             "fable",
+            "claude-fable-5-2",
             "claude-fable-5-1",
             "claude-fable-5",
             "claude-mythos-5-1",
@@ -189,6 +246,9 @@ final class ClaudeCompatibleRuntimeSupportTests: XCTestCase {
         ])
         XCTAssertTrue(claude.options.contains { $0.rawValue == "claude-fable-5" && $0.supportedEffortLevels.contains("xhigh") })
         XCTAssertTrue(claude.options.contains { $0.rawValue == "opus[1m]" && $0.supportedEffortLevels.contains("xhigh") })
+        let fable52 = try XCTUnwrap(claude.options.first { $0.rawValue == "claude-fable-5-2" })
+        XCTAssertEqual(fable52.displayName, "Fable 5.2")
+        XCTAssertEqual(fable52.supportedEffortLevels, ["low", "medium", "high", "xhigh", "max"])
         let opus55 = try XCTUnwrap(claude.options.first { $0.rawValue == "claude-opus-5-5" })
         XCTAssertEqual(opus55.displayName, "Opus 5.5")
         XCTAssertEqual(opus55.supportedEffortLevels, ["low", "medium", "high", "xhigh", "max"])
@@ -292,6 +352,7 @@ final class ClaudeCompatibleRuntimeSupportTests: XCTestCase {
         XCTAssertEqual(ClaudeCompatibleModelNormalizer.normalizedSlotModel("sonnet:xhigh", config: ClaudeCompatibleBackendID.glmZAI.defaultPreset), "sonnet")
         XCTAssertEqual(ClaudeCompatibleModelNormalizer.normalizedSlotModel("glm-5.2[1m]:xhigh", config: ClaudeCompatibleBackendID.glmZAI.defaultPreset), "sonnet")
         XCTAssertEqual(ClaudeCompatibleHeadlessRuntime.runtimeModelParam("opus:xhigh"), "opus")
+        XCTAssertEqual(ClaudeCompatibleHeadlessRuntime.runtimeModelParam("claude-fable-5-2:xhigh"), "claude-fable-5-2")
         XCTAssertEqual(ClaudeCompatibleHeadlessRuntime.runtimeModelParam("claude-opus-5-5:max"), "claude-opus-5-5")
         XCTAssertEqual(ClaudeCompatibleHeadlessRuntime.runtimeModelParam("claude-opus-5-5:xhigh"), "claude-opus-5-5")
         XCTAssertEqual(ClaudeCompatibleHeadlessRuntime.runtimeModelParam("claude-opus-5:max"), "claude-opus-5")
@@ -336,7 +397,8 @@ final class ClaudeCompatibleRuntimeSupportTests: XCTestCase {
                 haiku: "glm-4.5-air",
                 sonnet: "glm-5.2[1m]",
                 opus: "glm-5.2"
-            ))
+            )),
+            requestTimeoutMilliseconds: nil, contextWindowTokens: nil
         )
         let resolver = ClaudeCompatibleLaunchEnvironmentResolver(
             backendConfigProvider: { id in

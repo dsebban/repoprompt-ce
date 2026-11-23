@@ -7,6 +7,39 @@ private struct AgentSessionLaneBindingLocation: Hashable {
     let tabID: UUID
 }
 
+private struct AgentSessionLaneBindingCensus {
+    #if DEBUG
+        @MainActor static var observer: ((Set<UUID>, Int) -> Void)?
+    #endif
+    var locations: Set<AgentSessionLaneBindingLocation> = []
+    var projectionOwners: [AgentSessionLaneBindingLocation: Set<Int>] = [:]
+    var activeOwners: [AgentSessionLaneBindingLocation: Set<Int>] = [:]
+    var ephemeralLocations: Set<AgentSessionLaneBindingLocation> = []
+    var duplicateWithinWindow = false
+
+    mutating func record(
+        location: AgentSessionLaneBindingLocation, windowID: Int, duplicate: Bool, ephemeral: Bool, active: Bool
+    ) {
+        duplicateWithinWindow = duplicateWithinWindow || duplicate
+        locations.insert(location)
+        projectionOwners[location, default: []].insert(windowID)
+        if ephemeral { ephemeralLocations.insert(location) }
+        if active { activeOwners[location, default: []].insert(windowID) }
+    }
+
+    var count: Int {
+        // Inactive durable projections reload from disk; ephemeral projections cannot.
+        // Distinct locations, multiple active owners and duplicate rows fail closed.
+        let total = locations.reduce(0) { count, location in
+            let owners = ephemeralLocations.contains(location)
+                ? projectionOwners[location]?.count ?? 0
+                : activeOwners[location]?.count ?? 0
+            return count + max(owners, 1)
+        }
+        return duplicateWithinWindow ? max(total, 2) : total
+    }
+}
+
 extension WindowStatesManager {
     func agentSessionLinkWasCreatedBy(sessionID: UUID, creatorSessionID: UUID) -> Bool {
         guard !isTerminating else { return false }
@@ -33,11 +66,37 @@ extension WindowStatesManager {
     func agentSessionLinkHasPersistedActiveChildSessions(parentSessionID: UUID) async -> Bool {
         do {
             let records = try await agentSessionLinkPersistedChildRetirementRecords()
-                + agentSessionLinkLiveChildRetirementRecords()
             return isTerminating || AgentSessionLaneChildRetirementRecord.hasBlockingDescendant(
-                of: parentSessionID, in: records
+                of: parentSessionID, in: agentSessionLinkMergedChildRetirementRecords(persisted: records)
             )
         } catch { return true }
+    }
+
+    /// A hydrated session's live quiescence is newer than its unflushed disk header, so hydrated
+    /// records may shadow persisted or index rows for the same session ID under coherent lineage;
+    /// index and unhydrated records can only add evidence.
+    /// `AgentSessionLaneChildRetirementRecord.merging` owns the per-session verdict, including
+    /// ambiguous-lineage fail-closed handling.
+    private func agentSessionLinkMergedChildRetirementRecords(
+        persisted: [AgentSessionLaneChildRetirementRecord]
+    ) -> [AgentSessionLaneChildRetirementRecord] {
+        var persistedBySessionID: [UUID: [AgentSessionLaneChildRetirementRecord]] = [:]
+        for record in persisted {
+            persistedBySessionID[record.sessionID, default: []].append(record)
+        }
+        var liveBySessionID: [UUID: [AgentSessionLaneChildRetirementRecord]] = [:]
+        for record in agentSessionLinkLiveChildRetirementRecords() {
+            liveBySessionID[record.sessionID, default: []].append(record)
+        }
+        var merged: [AgentSessionLaneChildRetirementRecord] = []
+        for sessionID in Set(persistedBySessionID.keys).union(liveBySessionID.keys) {
+            merged += AgentSessionLaneChildRetirementRecord.merging(
+                sessionID: sessionID,
+                live: liveBySessionID[sessionID] ?? [],
+                persisted: persistedBySessionID[sessionID] ?? []
+            )
+        }
+        return merged
     }
 
     private func agentSessionLinkPersistedChildRetirementRecords() async throws -> [AgentSessionLaneChildRetirementRecord] {
@@ -54,46 +113,49 @@ extension WindowStatesManager {
     }
 
     func agentSessionLinkBindingCount(sessionID: UUID) -> Int {
-        guard !isTerminating else { return 0 }
-        var locations: Set<AgentSessionLaneBindingLocation> = []
-        var projectionOwners: [AgentSessionLaneBindingLocation: Set<Int>] = [:]
-        var activeOwners: [AgentSessionLaneBindingLocation: Set<Int>] = [:]
-        var ephemeralLocations: Set<AgentSessionLaneBindingLocation> = []
-        var duplicateWithinWindow = false
+        agentSessionLinkBindingCounts(sessionIDs: [sessionID]).counts[sessionID, default: 0]
+    }
+
+    /// Counts every requested session in one physical-window walk. The visit count supports
+    /// deterministic scaling tests; it does not include closed windows.
+    func agentSessionLinkBindingCounts(sessionIDs: Set<UUID>) -> (counts: [UUID: Int], tabVisits: Int) {
+        guard !isTerminating, !sessionIDs.isEmpty else { return ([:], 0) }
+        var bindings: [UUID: AgentSessionLaneBindingCensus] = [:]
+        var tabVisits = 0
         for window in allWindows where !window.isClosing {
-            var seenInWindow: Set<AgentSessionLaneBindingLocation> = []
+            var seenInWindow: [UUID: Set<AgentSessionLaneBindingLocation>] = [:]
             for workspace in window.workspaceManager.workspaces {
-                for tab in workspace.composeTabs where tab.activeAgentSessionID == sessionID {
+                for tab in workspace.composeTabs {
+                    tabVisits += 1
+                    guard let sessionID = tab.activeAgentSessionID, sessionIDs.contains(sessionID) else { continue }
                     let location = AgentSessionLaneBindingLocation(workspaceID: workspace.id, tabID: tab.id)
-                    if !seenInWindow.insert(location).inserted { duplicateWithinWindow = true }
-                    locations.insert(location)
-                    projectionOwners[location, default: []].insert(window.windowID)
-                    if workspace.isEphemeral { ephemeralLocations.insert(location) }
-                    if window.workspaceManager.activeWorkspaceID == workspace.id {
-                        activeOwners[location, default: []].insert(window.windowID)
-                    }
+                    let duplicate = !seenInWindow[sessionID, default: []].insert(location).inserted
+                    bindings[sessionID, default: AgentSessionLaneBindingCensus()].record(
+                        location: location, windowID: window.windowID, duplicate: duplicate,
+                        ephemeral: workspace.isEphemeral,
+                        active: window.workspaceManager.activeWorkspaceID == workspace.id
+                    )
                 }
             }
         }
-        // A durable workspace is reloaded on activation, so its inactive catalog copies are not
-        // separate bindings. Ephemeral workspaces have no canonical disk copy: every other window
-        // can reopen its stale tab, and must still block retirement. A distinct location, second
-        // active owner, or duplicate entry within one window also fails closed.
-        let count = locations.reduce(0) { count, location in
-            let owners = ephemeralLocations.contains(location)
-                ? projectionOwners[location]?.count ?? 0
-                : activeOwners[location]?.count ?? 0
-            return count + max(owners, 1)
-        }
-        return duplicateWithinWindow ? max(count, 2) : count
+        #if DEBUG
+            AgentSessionLaneBindingCensus.observer?(sessionIDs, tabVisits)
+        #endif
+        return (bindings.mapValues(\.count), tabVisits)
     }
+
+    #if DEBUG
+        func test_setBindingCensusObserver(_ observer: ((Set<UUID>, Int) -> Void)?) {
+            AgentSessionLaneBindingCensus.observer = observer
+        }
+    #endif
 
     func agentSessionLinkClaimLaneRetirement(endpoint: DomainAgentSessionLinkEndpointIdentity) -> UUID? {
         guard !isTerminating,
               let window = window(withID: endpoint.windowID),
               !window.isClosing,
               window.workspaceManager.activeWorkspace?.id == endpoint.workspaceID,
-              window.agentModeViewModel.agentSessionLinkObserverEndpoint(tabID: endpoint.tabID) == endpoint
+              window.agentModeViewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: endpoint.tabID) == endpoint
         else { return nil }
         return workspaceActivityCoordinator.claimLaneRetirement(workspaceID: endpoint.workspaceID)
     }
@@ -117,7 +179,7 @@ extension WindowStatesManager {
               window.workspaceManager.activeWorkspaceID == workspaceID,
               window.workspaceManager.activeWorkspace?.id == workspaceID
         else {
-            throw MCPError.invalidParams("The lane destination is unavailable.")
+            throw AgentSessionLaneDestinationFailure.destinationChanged
         }
         let outcome = try await window.agentModeViewModel.mcpCreateOversightLane(
             creatorSessionID: creatorSessionID,
@@ -142,27 +204,28 @@ extension WindowStatesManager {
               let window = window(withID: endpoint.windowID),
               !window.isClosing,
               window.workspaceManager.activeWorkspaceID == endpoint.workspaceID,
-              window.agentModeViewModel.agentSessionLinkObserverEndpoint(tabID: endpoint.tabID) == endpoint
+              window.agentModeViewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: endpoint.tabID) == endpoint
         else { return false }
         let persisted: [AgentSessionLaneChildRetirementRecord]
         do { persisted = try await agentSessionLinkPersistedChildRetirementRecords() }
         catch { return false }
         let descendants = AgentSessionLaneChildRetirementRecord.descendantIDs(
-            of: endpoint.sessionID, in: persisted + agentSessionLinkLiveChildRetirementRecords()
+            of: endpoint.sessionID, in: agentSessionLinkMergedChildRetirementRecords(persisted: persisted)
         )
         let subtreeIsRetirable: @MainActor () -> Bool = { [weak self, weak window] in
             guard let self, let window, !self.isTerminating, !window.isClosing, isStillRetirable() else { return false }
-            let records = persisted + agentSessionLinkLiveChildRetirementRecords()
+            let records = agentSessionLinkMergedChildRetirementRecords(persisted: persisted)
             guard !AgentSessionLaneChildRetirementRecord.hasBlockingDescendant(of: endpoint.sessionID, in: records),
                   AgentSessionLaneChildRetirementRecord.descendantIDs(of: endpoint.sessionID, in: records) == descendants
             else { return false }
             // Cascade removal owns only this window's bindings. Other active owners must keep their tabs.
+            let bindingCounts = agentSessionLinkBindingCounts(sessionIDs: descendants).counts
             for peer in allWindows where !peer.isClosing {
                 for workspace in peer.workspaceManager.workspaces {
                     for tab in workspace.composeTabs {
                         guard let sessionID = tab.activeAgentSessionID, descendants.contains(sessionID) else { continue }
                         guard workspace.id == endpoint.workspaceID,
-                              self.agentSessionLinkBindingCount(sessionID: sessionID) == 1,
+                              bindingCounts[sessionID, default: 0] == 1,
                               peer === window || (!workspace.isEphemeral && peer.workspaceManager.activeWorkspaceID != workspace.id)
                         else { return false }
                     }
@@ -215,6 +278,14 @@ extension WindowStatesManager {
             if changed { manager.workspaces = projected }
         }
         return true
+    }
+
+    func agentSessionLinkRetirementReadiness(endpoint: DomainAgentSessionLinkEndpointIdentity) -> Bool {
+        guard !isTerminating,
+              let window = window(withID: endpoint.windowID),
+              !window.isClosing
+        else { return false }
+        return window.agentModeViewModel.agentSessionLinkRetirementReadiness(endpoint: endpoint)
     }
 
     func agentSessionLinkLaneProvenance(

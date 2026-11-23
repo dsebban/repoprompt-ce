@@ -1,4 +1,7 @@
 import Foundation
+import RepoPromptAIContracts
+import RepoPromptDomainRuntime
+import RepoPromptSettingsCore
 
 struct AgentSessionIndexEntry: Identifiable, Equatable {
     let id: UUID
@@ -21,10 +24,16 @@ struct AgentSessionIndexEntry: Identifiable, Equatable {
     var periodicIdleWakeIntervalSeconds: Int = AgentSessionLinkPeriodicWakeInterval.defaultSeconds
     var parentSessionID: UUID?
     var createdByOverseerSessionID: UUID?
+    /// Mutable organizational placement; `nil` follows spawn provenance.
+    var organizationalParentID: UUID?
+    var delegationScopeID: UUID?
     var hasUnknownConversationContent: Bool
     var isMCPOriginated: Bool
     var worktreeBindingSummaries: [AgentSessionWorktreeBindingSummary]
     var activeWorktreeMergeSummaries: [AgentSessionWorktreeMergeSummary]
+    var originWorkflowID: String?
+    var originWorkflowDisplayName: String?
+    var lastRunStartedAt: Date?
 }
 
 struct AgentSessionSidebarBuildRequest {
@@ -71,11 +80,13 @@ struct AgentSessionHydrationRequest {
 }
 
 struct AgentSessionHydrationPayload {
+    /// Exact storage request scope, including legacy payloads without an embedded workspace ID.
+    let sourceWorkspaceID: UUID
     let sessionID: UUID
     let persistedSession: AgentSession
     let canonicalLiveItems: [AgentChatItem]
     let transcript: AgentTranscript
-    let builtPresentation: AgentModeViewModel.BuiltTranscriptPresentation
+    let builtPresentation: AgentBuiltTranscriptPresentation
     let normalizedRunState: AgentSessionRunState
     let normalizedSelection: AgentModelCatalog.NormalizedAgentSelection
     let lastUserMessageAt: Date?

@@ -1,3 +1,6 @@
+import RepoPromptAIContracts
+import RepoPromptSettingsCore
+
 //
 //  AgentModelsSettingsView.swift
 //  RepoPrompt
@@ -44,7 +47,8 @@ struct AgentModelsSettingsView: View {
         workspaceName: String? = nil,
         settingsManager: (any SettingsManaging)? = nil,
         onNavigate: ((SettingsTab) -> Void)? = nil,
-        viewModel: AgentModelsSettingsViewModel? = nil
+        viewModel: AgentModelsSettingsViewModel? = nil,
+        repromptCurrentProvider: @escaping () -> AgentProviderKind? = { nil }
     ) {
         self.promptVM = promptVM
         self.apiSettingsVM = apiSettingsVM
@@ -56,7 +60,8 @@ struct AgentModelsSettingsView: View {
             apiSettingsVM: apiSettingsVM,
             workspaceID: workspaceID,
             workspaceName: workspaceName,
-            settingsManager: settingsManager
+            settingsManager: settingsManager,
+            repromptCurrentProvider: repromptCurrentProvider
         ))
     }
 
@@ -373,12 +378,67 @@ struct AgentModelsSettingsView: View {
                         ? "Add another Oracle model."
                         : "Choose an Oracle first, or remove an Oracle to stay within the five-model limit."
                 )
+
+                Divider()
+                oracleReconciliationGuidanceEditor
+                Divider()
+                AgentRepromptSettingsEditor(viewModel: viewModel)
+            }
+        }
+    }
+
+    private var oracleReconciliationGuidanceEditor: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Reconciliation guidance")
+                .font(.callout.weight(.medium))
+            Text("Used when two or more Oracle answers are returned to the calling agent. The agent reconciles them; no extra synthesis model runs. Changes affect future requests. Blank text restores the default; the lane manifest and end marker remain fixed.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            TextEditor(text: $viewModel.oracleReconciliationGuidanceDraft)
+                .font(.body)
+                .scrollContentBackground(.hidden)
+                .frame(height: 160)
+                .padding(6)
+                .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 6))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 6)
+                        .stroke(Color.secondary.opacity(0.25), lineWidth: 1)
+                }
+                .accessibilityLabel("Oracle reconciliation guidance")
+
+            HStack {
+                Button("Save") { viewModel.saveOracleReconciliationGuidanceDraft() }
+                    .disabled(viewModel.oracleGuidanceHasConflict || !viewModel.isOracleGuidanceDraftDirty)
+                    .accessibilityLabel("Save Oracle reconciliation guidance")
+                Button("Restore Default") { viewModel.restoreDefaultOracleReconciliationGuidance() }
+                    .disabled(viewModel.oracleGuidanceHasConflict || (
+                        !viewModel.isOracleGuidanceDraftDirty && viewModel.profileSnapshot.oracleReconciliationGuidance == nil
+                    ))
+                    .accessibilityLabel("Restore default Oracle reconciliation guidance")
+                if viewModel.oracleGuidanceHasConflict {
+                    Button("Reload Current Text") { viewModel.reloadOracleReconciliationGuidanceDraft() }
+                        .accessibilityLabel("Reload Oracle reconciliation guidance")
+                }
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+
+            if viewModel.oracleGuidanceHasConflict {
+                Text("Settings or scope changed while you were editing. Reload the current text before saving; this discards your draft.")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
     }
 
     private func oracleRow(at index: Int) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+        let destination = index == 0
+            ? viewModel.oracleModelDestination
+            : viewModel.additionalOracleModelDestination(at: index - 1)
+        return VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .center, spacing: 12) {
                 Text(viewModel.oracleLabel(at: index))
                     .font(.callout.weight(.medium))
@@ -390,9 +450,8 @@ struct AgentModelsSettingsView: View {
                     windowID: windowID,
                     useBorderlessStyle: false,
                     isInGeneralSettings: true,
-                    destination: index == 0
-                        ? viewModel.oracleModelDestination
-                        : viewModel.additionalOracleModelDestination(at: index - 1)
+                    destination: destination,
+                    usesOracleEligibility: true
                 )
 
                 Spacer(minLength: 0)
@@ -431,6 +490,22 @@ struct AgentModelsSettingsView: View {
                     .foregroundColor(.secondary)
             }
             .padding(.leading, 124)
+
+            let resolution = PromptViewModel.mcpOraclePlanningModelResolution(
+                rawValue: destination.currentRawValue,
+                isModelAvailable: { promptVM.mcpOracleIsProviderConfigured(for: $0) }
+            )
+            switch resolution {
+            case .configured, .unconfigured:
+                EmptyView()
+            case .invalid, .unavailable:
+                if let reason = PromptViewModel.mcpOraclePlanningModelErrorMessage(for: resolution) {
+                    Text(reason)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .padding(.leading, 124)
+                }
+            }
         }
     }
 
@@ -439,6 +514,12 @@ struct AgentModelsSettingsView: View {
     private var contextBuilderSection: some View {
         settingsCard {
             sectionHeader(title: "Context Builder Agent", subtitle: "Used to discover files and build optimized context for Oracle, plans, and reviews.")
+
+            if let warning = viewModel.contextBuilderSavedSelectionWarning {
+                Text(warning)
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
 
             if !viewModel.hasConnectedCLIProvider {
                 HStack(spacing: 8) {
@@ -543,7 +624,7 @@ struct AgentModelsSettingsView: View {
                 HStack(spacing: 8) {
                     Image(systemName: "info.circle")
                         .foregroundColor(.secondary)
-                    Text("Connect Claude Code, Codex, OpenCode, Cursor, or Grok Build to configure role defaults.")
+                    Text("Connect a CLI provider to configure role defaults.")
                         .font(.caption)
                         .foregroundColor(.secondary)
                     Spacer(minLength: 0)

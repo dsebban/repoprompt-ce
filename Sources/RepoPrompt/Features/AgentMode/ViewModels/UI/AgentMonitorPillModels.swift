@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import RepoPromptDomainRuntime
 
@@ -10,27 +11,6 @@ import RepoPromptDomainRuntime
 // Invariants: props are an exact-endpoint projection, never a session-UUID lookup, so a rebind
 // cannot inherit a predecessor's role or rows; and nothing here reads the passive queue or wake
 // state directly — snooze and selection arrive already projected.
-
-// MARK: - Identifier formatting
-
-/// Short display form for an Agent session ID.
-///
-/// The full canonical UUID remains available through the row's tooltip, accessibility value, and
-/// Copy Session ID actions. The compact form is retained for fallback task names, previews, inbound
-/// labels, notices, and attribution.
-enum AgentMonitorSessionIDFormatter {
-    private static let baseTokenLength = 4
-
-    static func short(_ sessionID: UUID) -> String {
-        token(sessionID, endLength: baseTokenLength)
-    }
-
-    private static func token(_ sessionID: UUID, endLength: Int) -> String {
-        let raw = sessionID.uuidString
-        guard raw.count > endLength * 2 else { return raw }
-        return "\(raw.prefix(endLength))…\(raw.suffix(endLength))"
-    }
-}
 
 // MARK: - Status
 
@@ -236,39 +216,19 @@ enum AgentMonitorPassiveNoticeOutcome: Equatable {
 /// what this switch adds, and — load-bearing — the bound on what it can create. A user who reads
 /// "auto-wake" and imagines an autonomous background agent has been mis-sold the feature.
 enum AgentMonitorAutoWakeCopy {
-    static let label = "Auto-wake on all updates"
+    static let label = "Auto-wake on overseen lane updates"
     static let laneLabel = "Auto-wake"
     static let selectAll = "Select all"
     static let deselectAll = "Deselect all"
-    /// Says what the switch does *and* what it can lead to.
-    ///
-    /// It used to promise that “automatic turns never chain”. That was a transport guarantee, and it
-    /// no longer exists: a follow-up turn may act on the user’s standing instruction and produce
-    /// activity that is itself an update, so a chain — including two sessions the user pointed at each
-    /// other — is a real outcome of turning this on. Leaving the old sentence in place would be the
-    /// worst version of this control: a bounded-sounding promise next to unbounded behaviour. The
-    /// routine-selection controls and the hard unlink boundary are named instead of adding a new
-    /// setting.
     static let tooltip = """
-    Status updates for these sessions are always attached to this agent’s next turn. Turning this on \
-    additionally lets RepoPrompt start one follow-up turn for a routine status update or overflow \
-    summary: a busy agent finishes its current and already-accepted work first. A follow-up turn can \
-    create another update or attention request, so follow-ups can continue; one oversight link can \
-    sustain a feedback loop, and sessions that oversee each other can keep waking one another. An \
-    explicit attention request from an exactly linked session can bypass this master switch, its own \
-    lane toggle, and that lane’s status Auto-wake snooze without changing any of them. Admission for \
-    routine status and overflow remains governed by selection and snooze. To stop those routine wakes, \
-    switch off and deselect or snooze the lane. To prevent purposeful attention from that link, \
-    unlink it; revocation and all other safety and admission gates still apply. The setting applies \
-    to this session rather than to individual links. Off by default, and saved with this session even \
-    when it oversees nothing.
+    When on, updates from every lane can start a turn for this agent, no more often than the limit \
+    below. When off, only lanes you select individually can; other updates wait for its next turn. \
+    A lane that asks for attention or waits for your input wakes it either way.
     """
-    static let accessibilityLabel = "Auto-wake on all updates"
+    static let accessibilityLabel = "Auto-wake on overseen lane updates"
     static let accessibilityHint = """
-    Controls follow-up turns for selected linked sessions’ routine status and overflow updates. \
-    Explicit attention requests can bypass this master switch, their lane toggle, and their exact \
-    lane’s snooze without changing them; status updates are attached to your own next turn either \
-    way. Unlink revokes attention, and all other safety and admission gates still apply
+    Lets updates from every lane start turns for this agent; when off, only individually selected lanes \
+    can. Attention requests and lanes waiting for your input wake it either way.
     """
     static let unavailableMessage = "That Agent session is no longer active."
     static let loadingReason = "This Agent session is still loading."
@@ -295,6 +255,7 @@ enum AgentMonitorWakeNowRefusal: Equatable {
     case sessionBusy
     /// The provider context cannot carry a lane supplement right now.
     case notReady
+    case claudeSizeFailure
 
     /// Shown in the dashboard's existing observer-control message area, and as the button tooltip.
     var message: String {
@@ -309,6 +270,8 @@ enum AgentMonitorWakeNowRefusal: Equatable {
             "This session is busy. Try again when its current turn finishes."
         case .notReady:
             "This session can’t carry an update right now."
+        case .claudeSizeFailure:
+            "Auto-wake is paused after Claude hit a size limit. See the last turn’s error for next steps."
         }
     }
 }
@@ -466,7 +429,7 @@ struct AgentMonitorPendingUpdates: Equatable {
 }
 
 enum AgentMonitorPeriodicWakeCopy {
-    static let label = "Wake when idle for"
+    static let label = "Wake after being idle for:"
     static let intervalLabel = "Periodic wake interval"
     static let tooltip = """
     While overseeing another session, wake after this much idle time, even without updates. \
@@ -474,22 +437,20 @@ enum AgentMonitorPeriodicWakeCopy {
     """
 
     static func optionLabel(seconds: Int) -> String {
-        "\(seconds / 60) min"
+        seconds >= 3600 ? "\(seconds / 3600)h" : "\(seconds / 60) min"
     }
 }
 
 /// Pure routine-interval formatting; the coordinator decides whether a countdown is truthful.
 enum AgentMonitorRoutineWakeCopy {
-    static let limitLabel = "Routine wake-ups no more often than"
-    static let intervalLabel = "Minimum interval"
+    static let limitLabel = "No more often than:"
+    static let intervalLabel = "No more often than"
+    static let noDelayLabel = "No delay"
     static let tooltip = """
-    Applies across every session this observer oversees, and counts from the last oversight wake \
-    rather than from a fixed schedule. Explicit attention requests and Wake now bypass it without \
-    changing it. Nothing is dropped or acknowledged: deferred updates stay queued and still ride \
-    along on this agent’s own next turn.
+    Updates can start a turn at most this often, counted from the last wake and across all lanes. \
+    Updates that arrive in between join the next turn. Attention requests and Wake now skip the limit.
     """
-    static let accessibilityLabel = "Limit routine wake-ups"
-    static let intervalAccessibilityLabel = "Minimum interval between routine wake-ups"
+    static let intervalAccessibilityLabel = "Minimum delay between routine update wake-ups"
 
     static func optionLabel(seconds: Int) -> String {
         seconds < 60 ? "\(seconds) sec" : "\(seconds / 60) min"
@@ -508,8 +469,7 @@ enum AgentMonitorRoutineWakeCopy {
     }
 
     static let countdownTooltip = """
-    The earliest a routine update may start a follow-up turn, not a promised call. It still depends \
-    on the update still being pending and on every other admission gate.
+    Time until updates can start a turn again. No turn starts unless an update is waiting.
     """
 }
 
@@ -522,8 +482,8 @@ enum AgentMonitorPendingUpdatesCopy {
     static let overflowOnly = "Additional changes pending"
     static let overflowNote = "Additional changes not itemized"
     static let wakeNowTooltip = """
-    Processes the pending updates in one turn now. It bypasses the routine interval and this \
-    session’s selection and snooze choices for this one turn without changing any of them.
+    Starts one turn now with all pending updates. It ignores the limit, lane selection and snoozes \
+    for this one turn, without changing them.
     """
     static let attentionItem = "Attention requested"
 
@@ -626,9 +586,7 @@ enum AgentMonitorAutoWakeSnoozeCopy {
 
     /// The one informational — not failed — outcome a set or extension can report.
     static let currentDispatchAlreadyStarted = """
-    Current Auto-wake already started. This snooze applies only to later routine status and overflow \
-    wakes; explicit attention requests can bypass this snooze and routine selection without changing \
-    either.
+    A turn has already started, so the snooze applies to later updates. An attention request still wakes this agent.
     """
 
     static let unavailableMessage = "That oversight link is no longer active."
@@ -654,19 +612,12 @@ enum AgentMonitorAutoWakeSnoozeCopy {
     /// of every intermediate change — and a lane that ends where it started leaves nothing at all.
     /// “Collected” reads as an exhaustive history the reducer has never kept.
     static let menuTooltip = """
-    Stops this session\u{2019}s routine status and overflow updates from starting an automatic \
-    follow-up turn for a while. Status stays coalesced into the pending summary and still rides along \
-    with your next turn. An explicit attention request can bypass this snooze, the master switch, and \
-    this lane\u{2019}s toggle without changing any of them. Admission for routine status and overflow \
-    remains governed by selection and snooze. To prevent further attention from this link, unlink it. \
-    Clearing or expiry only lets RepoPrompt re-evaluate \u{2014} it never forces a turn.
+    Stops this lane’s updates from starting turns for a while. They still join this agent’s next turn, \
+    and an attention request still wakes it.
     """
 
     static let accessibilityHint = """
-    Pauses routine status and overflow wakes only. An explicit attention request can bypass this \
-    snooze, the master switch, and this lane\u{2019}s toggle without changing them. Admission for \
-    routine status and overflow remains governed by selection and snooze. Unlink prevents further \
-    attention from this link; all other safety and admission gates still apply.
+    Pauses turns started by this lane’s updates. An attention request still wakes this agent.
     """
 
     /// Who set the current deadline, phrased for the row rather than for the wire.
@@ -731,18 +682,18 @@ enum AgentMonitorAutoWakeSnoozeCopy {
         return "Expires today at \(time)."
     }
 
-    static func minutes(forSeconds seconds: Int) -> Int {
-        max(1, seconds / 60)
+    static func durationLabel(seconds: Int) -> String {
+        AgentMonitorPeriodicWakeCopy.optionLabel(seconds: seconds)
     }
 
     static func setOptionLabel(seconds: Int) -> String {
-        "Snooze for \(minutes(forSeconds: seconds)) minutes"
+        "Snooze for \(durationLabel(seconds: seconds))"
     }
 
     /// `at least`, because the server keeps the later of the two deadlines: the horizon the user
     /// picks is a floor, never a replacement.
     static func extendOptionLabel(seconds: Int) -> String {
-        "Extend to at least \(minutes(forSeconds: seconds)) minutes from now"
+        "Extend to at least \(durationLabel(seconds: seconds)) from now"
     }
 
     /// The offers worth showing: everything when nothing is snoozed, and only the horizons that
@@ -761,10 +712,18 @@ enum AgentMonitorAutoWakeSnoozeCopy {
         seconds: Int,
         isExtension: Bool
     ) -> String {
-        isExtension
+        let duration: String
+        if seconds >= 3600 {
+            let hours = seconds / 3600
+            duration = "\(hours) \(hours == 1 ? "hour" : "hours")"
+        } else {
+            let minutes = max(1, seconds / 60)
+            duration = "\(minutes) \(minutes == 1 ? "minute" : "minutes")"
+        }
+        return isExtension
             ? "Extend status Auto-wake snooze for \(displayName) to at least "
-            + "\(minutes(forSeconds: seconds)) minutes from now"
-            : "Snooze status Auto-wake for \(displayName) for \(minutes(forSeconds: seconds)) minutes"
+            + "\(duration) from now"
+            : "Snooze status Auto-wake for \(displayName) for \(duration)"
     }
 
     static func menuAccessibilityLabel(displayName: String) -> String {
@@ -976,12 +935,17 @@ enum AgentMonitorAccessibilityLocationPhrase {
 /// Workspace/worktree labels here are **UI only**; they are never placed in agent-facing snapshots,
 /// inventories, or prompts.
 struct AgentMonitorPillProps: Equatable {
+    /// Explicit, revocable, process-local user policy; independent of management grants.
+    var readOnlyAutoApprovalEnabled = false
     struct Outbound: Equatable, Identifiable {
         let linkID: UUID
         let generation: UInt64
         let targetSessionID: UUID
         /// Exact target incarnation recorded by the authority for this generation-qualified row.
         let targetEndpoint: DomainAgentSessionLinkEndpointIdentity
+        /// Grant creation time — drives "first overseer by link creation" ordering for the
+        /// sidebar marks and the palette slot allocator. Never reaches agent-facing payloads.
+        let linkCreatedAt: Date?
         let displayName: String
         let providerDisplayName: String?
         let locationLabel: String?
@@ -1010,6 +974,7 @@ struct AgentMonitorPillProps: Equatable {
             generation: UInt64,
             targetSessionID: UUID,
             targetEndpoint: DomainAgentSessionLinkEndpointIdentity,
+            linkCreatedAt: Date? = nil,
             displayName: String,
             providerDisplayName: String?,
             locationLabel: String?,
@@ -1024,6 +989,7 @@ struct AgentMonitorPillProps: Equatable {
             self.generation = generation
             self.targetSessionID = targetSessionID
             self.targetEndpoint = targetEndpoint
+            self.linkCreatedAt = linkCreatedAt
             self.displayName = displayName
             self.providerDisplayName = providerDisplayName
             self.locationLabel = locationLabel
@@ -1054,6 +1020,7 @@ struct AgentMonitorPillProps: Equatable {
                 generation: generation,
                 targetSessionID: targetSessionID,
                 targetEndpoint: targetEndpoint,
+                linkCreatedAt: linkCreatedAt,
                 displayName: displayName,
                 providerDisplayName: providerDisplayName,
                 locationLabel: locationLabel,
@@ -1226,8 +1193,29 @@ struct AgentMonitorPillProps: Equatable {
         let observerSessionID: UUID
         /// Exact observer incarnation recorded by the authority for this generation-qualified row.
         let observerEndpoint: DomainAgentSessionLinkEndpointIdentity
+        /// Grant creation time — orders a row's overseers by link creation so the mark always
+        /// wears the first overseer's group colour. Never reaches agent-facing payloads.
+        let linkCreatedAt: Date?
         let displayName: String
         let providerDisplayName: String?
+
+        init(
+            linkID: UUID,
+            generation: UInt64,
+            observerSessionID: UUID,
+            observerEndpoint: DomainAgentSessionLinkEndpointIdentity,
+            linkCreatedAt: Date? = nil,
+            displayName: String,
+            providerDisplayName: String?
+        ) {
+            self.linkID = linkID
+            self.generation = generation
+            self.observerSessionID = observerSessionID
+            self.observerEndpoint = observerEndpoint
+            self.linkCreatedAt = linkCreatedAt
+            self.displayName = displayName
+            self.providerDisplayName = providerDisplayName
+        }
 
         var id: UUID {
             linkID
@@ -1316,18 +1304,12 @@ struct AgentMonitorPillProps: Equatable {
     /// The observing session this projection belongs to, or `nil` while the tab has no durable
     /// top-level binding.
     let sessionID: UUID?
-    /// The exact incarnation this projection was published to, or `nil` for a locally synthesized
-    /// placeholder that carries no authority state.
+    /// The exact current incarnation, including eligibility-only props for a session with no links.
+    /// `nil` means no current incarnation could be resolved. An endpoint is an address, not authority.
     ///
     /// Notices are recorded per incarnation, so dismissing them needs the identity rather than the
     /// session UUID: a duplicate live incarnation of the same UUID must not clear another's notices.
     var endpoint: DomainAgentSessionLinkEndpointIdentity?
-    /// Target-centric relationship choices for this exact endpoint.
-    ///
-    /// `nil` means the endpoint is not currently an eligible target (or this is a synthesized local
-    /// placeholder). A non-nil empty value means there is neither an eligible observer to add nor an
-    /// existing relationship to unlink, so the sidebar renders no management surface.
-    let sidebarOversightMenu: AgentSidebarOversightMenuProps?
     let outbound: [Outbound]
     let inbound: [Inbound]
     let recentNotices: [Notice]
@@ -1369,6 +1351,8 @@ struct AgentMonitorPillProps: Equatable {
     /// transitions that move no link, so baking it into stored props would repaint the sidebar and
     /// window title for presentation-only churn.
     var pendingUpdates: AgentMonitorPendingUpdates?
+    /// UI-only exact-incarnation consent state, overlaid by the current tab. Not link authority.
+    var overseerBootstrapState: AgentSessionOverseerBootstrapState?
     /// Process-wide durable-oversight state, overlaid by the owning window rather than published by
     /// the bridge's per-endpoint projection.
     ///
@@ -1380,7 +1364,6 @@ struct AgentMonitorPillProps: Equatable {
     init(
         sessionID: UUID?,
         endpoint: DomainAgentSessionLinkEndpointIdentity? = nil,
-        sidebarOversightMenu: AgentSidebarOversightMenuProps?,
         outbound: [Outbound],
         inbound: [Inbound],
         recentNotices: [Notice],
@@ -1393,11 +1376,11 @@ struct AgentMonitorPillProps: Equatable {
         periodicIdleWakeEnabled: Bool = false,
         periodicIdleWakeIntervalSeconds: Int = AgentSessionLinkPeriodicWakeInterval.defaultSeconds,
         pendingUpdates: AgentMonitorPendingUpdates? = nil,
+        overseerBootstrapState: AgentSessionOverseerBootstrapState? = nil,
         persistence: AgentSessionOversightPersistencePresentation = AgentSessionOversightPersistencePresentation.noDurableLayer
     ) {
         self.sessionID = sessionID
         self.endpoint = endpoint
-        self.sidebarOversightMenu = sidebarOversightMenu
         self.outbound = outbound
         self.inbound = inbound
         self.recentNotices = recentNotices
@@ -1410,12 +1393,12 @@ struct AgentMonitorPillProps: Equatable {
         self.periodicIdleWakeEnabled = periodicIdleWakeEnabled
         self.periodicIdleWakeIntervalSeconds = periodicIdleWakeIntervalSeconds
         self.pendingUpdates = pendingUpdates
+        self.overseerBootstrapState = overseerBootstrapState
         self.persistence = persistence
     }
 
     static let empty = AgentMonitorPillProps(
         sessionID: nil,
-        sidebarOversightMenu: nil,
         outbound: [],
         inbound: [],
         recentNotices: [],
@@ -1429,24 +1412,7 @@ struct AgentMonitorPillProps: Equatable {
     /// deliberately refreshed on different schedules.
     func withCanAddReason(_ reason: String?) -> AgentMonitorPillProps {
         guard reason != canAddReason else { return self }
-        return AgentMonitorPillProps(
-            sessionID: sessionID,
-            endpoint: endpoint,
-            sidebarOversightMenu: sidebarOversightMenu,
-            outbound: outbound,
-            inbound: inbound,
-            recentNotices: recentNotices,
-            canAddReason: reason,
-            autoWakeOnUpdatesEnabled: autoWakeOnUpdatesEnabled,
-            autoWakeTargetSessionIDs: autoWakeTargetSessionIDs,
-            autoWakeUnavailableReason: autoWakeUnavailableReason,
-            routineWakeIntervalEnabled: routineWakeIntervalEnabled,
-            routineWakeIntervalSeconds: routineWakeIntervalSeconds,
-            periodicIdleWakeEnabled: periodicIdleWakeEnabled,
-            periodicIdleWakeIntervalSeconds: periodicIdleWakeIntervalSeconds,
-            pendingUpdates: pendingUpdates,
-            persistence: persistence
-        )
+        return copying(canAddReason: reason, persistence: persistence)
     }
 
     /// Overlays the process-wide persistence level onto an authoritative or synthesized projection.
@@ -1460,10 +1426,16 @@ struct AgentMonitorPillProps: Equatable {
     ) -> AgentMonitorPillProps {
         let reason = presentation.addBlockerMessage ?? eligibilityReason
         guard reason != canAddReason || presentation != persistence else { return self }
-        return AgentMonitorPillProps(
+        return copying(canAddReason: reason, persistence: presentation)
+    }
+
+    private func copying(
+        canAddReason reason: String?,
+        persistence presentation: AgentSessionOversightPersistencePresentation
+    ) -> AgentMonitorPillProps {
+        AgentMonitorPillProps(
             sessionID: sessionID,
             endpoint: endpoint,
-            sidebarOversightMenu: sidebarOversightMenu,
             outbound: outbound,
             inbound: inbound,
             recentNotices: recentNotices,
@@ -1476,6 +1448,7 @@ struct AgentMonitorPillProps: Equatable {
             periodicIdleWakeEnabled: periodicIdleWakeEnabled,
             periodicIdleWakeIntervalSeconds: periodicIdleWakeIntervalSeconds,
             pendingUpdates: pendingUpdates,
+            overseerBootstrapState: overseerBootstrapState,
             persistence: presentation
         )
     }
@@ -1578,7 +1551,97 @@ enum AgentMonitorNoticeFormatter {
     }
 }
 
+// MARK: - Overseer opt-in presentation
+
+/// Popover-local feedback, never activation authority. Every completion belongs to one request on
+/// one endpoint; a rebind retires it even if the async operation itself has already committed.
+struct AgentMonitorOverseerEnableState: Equatable {
+    struct Request: Equatable {
+        let endpoint: DomainAgentSessionLinkEndpointIdentity
+        let token: UUID
+    }
+
+    private(set) var endpoint: DomainAgentSessionLinkEndpointIdentity?
+    private(set) var request: Request?
+    private(set) var failureMessage: String?
+
+    func isBusy(for endpoint: DomainAgentSessionLinkEndpointIdentity?) -> Bool {
+        self.endpoint == endpoint && request != nil
+    }
+
+    func failure(for endpoint: DomainAgentSessionLinkEndpointIdentity?) -> String? {
+        self.endpoint == endpoint ? failureMessage : nil
+    }
+
+    mutating func rebind(to endpoint: DomainAgentSessionLinkEndpointIdentity?) {
+        guard self.endpoint != endpoint else { return }
+        self.endpoint = endpoint
+        request = nil
+        failureMessage = nil
+    }
+
+    mutating func begin(for endpoint: DomainAgentSessionLinkEndpointIdentity) -> Request? {
+        rebind(to: endpoint)
+        guard request == nil else { return nil }
+        let request = Request(endpoint: endpoint, token: UUID())
+        self.request = request
+        failureMessage = nil
+        return request
+    }
+
+    mutating func complete(_ request: Request, enabled: Bool) {
+        // Qualify all completion writes, including clearing busy state, against the live owner.
+        guard endpoint == request.endpoint, self.request == request else { return }
+        self.request = nil
+        failureMessage = enabled ? nil : "Could not enable overseer mode. The session changed or agent_session_link is disabled; reopen this dashboard and try again."
+    }
+}
+
 // MARK: - Resolved preview
+
+/// Presentation only: readiness and explicit retry re-resolve unchanged input; Add still authorizes.
+@MainActor
+final class AgentMonitorSessionIDEditor: ObservableObject {
+    @Published var identifierText = ""
+    @Published var preview: AgentMonitorResolvedPreview?
+    @Published var validationMessage: String?
+    private var resolve: ((String) -> Result<AgentMonitorResolvedPreview, AgentSessionLinkResolveFailure>)?
+    private var readinessSubscription: AnyCancellable?
+
+    init(readinessChanges: AnyPublisher<Void, Never>) {
+        readinessSubscription = readinessChanges.receive(on: DispatchQueue.main).sink { [weak self] in
+            MainActor.assumeIsolated { self?.refresh() }
+        }
+    }
+
+    func updateIdentifier(_ text: String) {
+        identifierText = text
+        refresh()
+    }
+
+    func refresh(using resolve: @escaping (String) -> Result<AgentMonitorResolvedPreview, AgentSessionLinkResolveFailure>) {
+        self.resolve = resolve
+        refresh()
+    }
+
+    func refresh() {
+        let trimmed = identifierText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            preview = nil
+            validationMessage = nil
+            return
+        }
+        guard let resolve else { return }
+        switch resolve(trimmed) {
+        case let .success(resolved):
+            preview = resolved
+            validationMessage = nil
+        case let .failure(failure):
+            preview = nil
+            validationMessage = failure.uiMessage
+        }
+    }
+}
 
 /// Preview shown after a UUID resolves but before the user authorizes the link.
 ///
@@ -1629,13 +1692,15 @@ enum AgentSessionOversightPersistenceCopy {
     static let loading = "Saved oversight links are still loading."
     static let suppressedLaunch = "Saved oversight links are unavailable in this launch mode."
     static let autoRestoreDisabled = "Saved oversight links will remain dormant while window restoration is turned off."
-    static let futureSchema = "Saved oversight links were created by a newer RepoPrompt version. The file was preserved, so oversight can’t be changed in this version."
-    static let unreadable = "RepoPrompt couldn’t read or back up saved oversight links. The file was preserved, so oversight can’t be changed."
-    static let quarantined = "RepoPrompt couldn’t read saved oversight links. It backed up the file and started with no saved links."
-    static let terminalRestorationSummary = "Some saved oversight links couldn’t be restored and were removed."
-    static let addWriteFailed = "Oversight couldn’t be saved, so it wasn’t started. Check disk space and Application Support permissions, then try again."
+    static let futureSchema = "Saved continuity uses a newer format and was preserved. Current approved links still work; use a compatible version to recover those saved records."
+    static let unreadable = "Saved link continuity could not open. Existing data is preserved and current approved links still work. Check local storage permissions and disk space, then retry saving."
+    static let quarantined = "Legacy link data could not be decoded and remains preserved for recovery; no unknown authority was activated."
+    static let terminalRestorationSummary = "Some saved oversight links couldn’t be restored. They were kept for a later launch."
+    static let deletedRestorationSummary = "Saved oversight links for deleted sessions were removed."
+    static let duplicateWaiting = "Some saved oversight links are waiting because a session is open in more than one window. Close the extra window to let RepoPrompt reconsider restoration."
+    static let addWriteFailed = "Live oversight and continuity saving have separate results. This change is not saved; check disk space and storage permissions, then retry saving."
     static let addCompensationFailed = "Oversight didn’t start, and RepoPrompt couldn’t clear its saved request. It won’t retry again this launch; check disk space and permissions before relaunching."
-    static let stopWriteFailed = "Oversight couldn’t be removed from saved state, so the link is still active. Check disk space and Application Support permissions, then try again."
+    static let stopWriteFailed = "Saved link removal is pending or failed. The live unlink result is separate; check disk space and storage permissions, then retry saving."
     static let automaticCleanupFailed = "Oversight ended, but RepoPrompt couldn’t update saved oversight links. It may be restored after relaunch."
     static let shutdownBeforeInsert = "RepoPrompt is shutting down, so oversight wasn’t changed."
     static let shutdownAfterInsert = "RepoPrompt is shutting down. Oversight wasn’t started, but its saved request can be reconsidered next launch."
@@ -1680,7 +1745,9 @@ struct AgentSessionOversightPersistencePresentation: Equatable {
         case dormant
         /// Deterministic or persistence-suppressed launch: no production file I/O at all.
         case suppressed
-        /// The file was preserved and mutation is refused. Carries the exact user-facing reason.
+        /// Live changes are usable while their continuity transactions are queued.
+        case saving
+        /// Continuity failed; live user decisions remain usable.
         case blocked(String)
     }
 
@@ -1713,25 +1780,21 @@ struct AgentSessionOversightPersistencePresentation: Equatable {
 
     /// Why Add must stay disabled for persistence reasons, or `nil`.
     ///
-    /// Composed ahead of live endpoint eligibility: a session that is perfectly eligible still cannot
-    /// be granted oversight while the durable record cannot be written.
+    /// Continuity diagnostics never override actual caller/endpoint eligibility.
     var addBlockerMessage: String? {
-        switch availability {
-        case .loading:
-            AgentSessionOversightPersistenceCopy.loading
-        case .ready, .dormant:
-            nil
-        case .suppressed:
-            AgentSessionOversightPersistenceCopy.suppressedLaunch
-        case let .blocked(message):
-            message
-        }
+        nil // Continuity cannot veto an explicit current-session user decision.
     }
 
     /// Informational line rendered even when Add is permitted.
     var noticeMessage: String? {
-        guard case .dormant = availability else { return nil }
-        return AgentSessionOversightPersistenceCopy.autoRestoreDisabled
+        switch availability {
+        case .loading: "Saved link continuity is opening; new explicit live links remain usable."
+        case .ready: nil
+        case .dormant: AgentSessionOversightPersistenceCopy.autoRestoreDisabled
+        case .suppressed: "Continuity saving is disabled for this launch; live links are process-local."
+        case .saving: "Live changes apply now; continuity saving is pending."
+        case let .blocked(message): message + " New explicit live links remain usable; saving will retry."
+        }
     }
 
     /// Appends a warning under the cap, collapsing an existing entry with the same identity.
@@ -1764,6 +1827,8 @@ struct AgentSessionOversightPersistencePresentation: Equatable {
 enum AgentSessionOversightWarningID {
     static let quarantined = "oversight.persistence.quarantined"
     static let terminalRestoration = "oversight.persistence.terminalRestoration"
+    static let deletedRestoration = "oversight.persistence.deletedRestoration"
+    static let duplicateWaiting = "oversight.persistence.duplicateWaiting"
     static let cleanupFailed = "oversight.persistence.cleanupFailed"
     static let compensationFailed = "oversight.persistence.compensationFailed"
 }
@@ -1827,6 +1892,19 @@ enum AgentMonitorAddOutcome: Equatable {
     /// The authority refused the reservation or activation for a non-resolution reason.
     case rejected(message: String)
 
+    var sidebarActionOutcome: AgentSidebarOversightActionOutcome {
+        switch self {
+        case .added:
+            .changed
+        case .alreadyLinked:
+            .alreadyInRequestedState
+        case let .failed(failure):
+            .failed(message: failure.uiMessage)
+        case let .rejected(message):
+            .failed(message: message)
+        }
+    }
+
     var failureMessage: String? {
         switch self {
         case .added, .alreadyLinked:
@@ -1836,5 +1914,34 @@ enum AgentMonitorAddOutcome: Equatable {
         case let .rejected(message):
             message
         }
+    }
+}
+
+/// Closed-row summary only: bounded linked names and counts, never available-choice arrays.
+struct AgentSidebarOversightSummary: Equatable {
+    let linkedObserverCount: Int
+    let availableObserverCount: Int
+    let inboundObserverNames: [String]
+    let inboundObserverSessionIDs: [UUID]
+    let outboundTargetNames: [String]
+    let createdByLabel: String?
+    let creatorSessionID: UUID?
+    let targetIneligibleReason: String?
+    var observerIneligibleReason: String?
+
+    var creatorIsOverseer: Bool {
+        creatorSessionID.map { inboundObserverSessionIDs.contains($0) } ?? false
+    }
+
+    var creatorIsSoleOverseer: Bool {
+        creatorIsOverseer && linkedObserverCount == 1
+    }
+
+    var showsCreatedBySection: Bool {
+        createdByLabel != nil && creatorSessionID != nil && !creatorIsOverseer
+    }
+
+    var accessibilityValue: String {
+        AgentOversightUICopy.overseeByMenuAccessibilityValue(overseenByCount: linkedObserverCount, availableCount: availableObserverCount)
     }
 }

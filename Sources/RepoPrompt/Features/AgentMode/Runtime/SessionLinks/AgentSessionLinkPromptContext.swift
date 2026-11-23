@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 
 // The claim/receipt owner of the oversight subsystem.
@@ -547,19 +548,26 @@ struct AgentSessionLinkPromptRenderRequest {
     /// How much lane-update trust guidance this render owes, decided by the store from the last
     /// revision this observer physically accepted in this provider context.
     let laneGuidanceMode: AgentSessionLinkPrompts.LaneGuidanceMode
+    /// Initial idle-follow-up routine qualification, never a copy-emission switch on its own.
+    let routineQuietCheckIn: Bool
+    let providerContext: AgentSessionLinkPromptProviderContext
 
     init(
         membershipKind: AgentSessionLinkPromptSupplementKind?,
         inventory: AgentSessionLinkPromptInventory,
         passiveNotices: AgentSessionLinkPassiveStatusNotices.Snapshot?,
         toolReference: String = MCPWindowToolName.agentSessionLink,
-        laneGuidanceMode: AgentSessionLinkPrompts.LaneGuidanceMode = .full
+        laneGuidanceMode: AgentSessionLinkPrompts.LaneGuidanceMode = .full,
+        routineQuietCheckIn: Bool = false,
+        providerContext: AgentSessionLinkPromptProviderContext = .unselected
     ) {
         self.membershipKind = membershipKind
         self.inventory = inventory
         self.passiveNotices = passiveNotices
         self.toolReference = toolReference
         self.laneGuidanceMode = laneGuidanceMode
+        self.routineQuietCheckIn = routineQuietCheckIn
+        self.providerContext = providerContext
     }
 }
 
@@ -669,6 +677,12 @@ struct AgentSessionLinkOutboundPromptClaim: Hashable {
         /// immutable — by acceptance time a rename, unlink, or rebind could rewrite what any live
         /// lookup would say the turn had delivered.
         let displayAttribution: AgentLaneUpdateDisplayAttribution?
+        var deliveredAttentionLinks: [DeliveredAttentionLink] = []
+    }
+
+    struct DeliveredAttentionLink: Hashable {
+        let reference: DomainAgentSessionLinkReference
+        let targetSessionID: UUID
     }
 
     let observerSessionID: UUID
@@ -697,9 +711,48 @@ struct AgentSessionLinkOutboundPromptClaim: Hashable {
     /// Inventory wording actually rendered; nil for closing notices and passive-only claims.
     let inventoryGuidanceRevision: UInt64?
     let fragment: String
+    var localInput: AgentSessionLinkLocalInputDecoration?
+    /// Exact rendered subset only; deferred rows impose no disclosure requirement.
+    var managedMetadataRequirements: [DomainAgentSessionManagedObservationRequirement] = []
+
+    /// Internal recovery is baseline-only even when the original handoff disclosed optional data.
+    var baselineOnly: Self {
+        var copy = self
+        copy.localInput = nil
+        return copy
+    }
+
     /// The exact observer incarnation this claim was rendered for. Acceptance never transfers its
     /// inventory or passive receipt to a successor incarnation.
     var observerEndpoint: DomainAgentSessionLinkEndpointIdentity?
+    /// Upgraded only before acquisition from current-route proof; removable until release.
+    let routineQuietCheckIn: Bool
+
+    init(
+        observerSessionID: UUID,
+        dispatchID: AgentSessionLinkPromptDispatchID,
+        epochToken: AgentSessionLinkPromptEpochToken,
+        membership: MembershipComponent? = nil,
+        passiveQueue: PassiveQueueFingerprint? = nil,
+        passive: PassiveStatusComponent? = nil,
+        laneGuidanceMode: AgentSessionLinkPrompts.LaneGuidanceMode? = nil,
+        inventoryGuidanceRevision: UInt64? = nil,
+        fragment: String,
+        observerEndpoint: DomainAgentSessionLinkEndpointIdentity? = nil,
+        routineQuietCheckIn: Bool = false
+    ) {
+        self.observerSessionID = observerSessionID
+        self.dispatchID = dispatchID
+        self.epochToken = epochToken
+        self.membership = membership
+        self.passiveQueue = passiveQueue
+        self.passive = passive
+        self.laneGuidanceMode = laneGuidanceMode
+        self.inventoryGuidanceRevision = inventoryGuidanceRevision
+        self.fragment = fragment
+        self.observerEndpoint = observerEndpoint
+        self.routineQuietCheckIn = routineQuietCheckIn
+    }
 
     // MARK: Membership readers
 
@@ -784,6 +837,7 @@ struct AgentSessionLinkDispatchContext: Equatable {
 }
 
 struct AgentSessionLinkDecoratedProviderText {
+    var quietMarkerProducerLifetime: AgentQuietMarkerProducerLifetime?
     var dispatchContext: AgentSessionLinkDispatchContext?
     let text: String
     /// Acknowledge at this dispatch's own physical-acceptance signal, and only then.
@@ -1011,13 +1065,15 @@ final class AgentSessionLinkOutboundPromptClaimStore {
         /// guidance is re-owed in full, and vice versa.
         let laneGuidanceMode: AgentSessionLinkPrompts.LaneGuidanceMode?
         let inventoryGuidanceRevision: UInt64?
+        let routineQuietCheckIn: Bool
 
         init(
             membershipKind: AgentSessionLinkPromptSupplementKind?,
             inventory: AgentSessionLinkPromptInventory,
             passiveNotices: AgentSessionLinkPassiveStatusNotices.Snapshot?,
             laneGuidanceMode: AgentSessionLinkPrompts.LaneGuidanceMode?,
-            inventoryGuidanceRevision: UInt64?
+            inventoryGuidanceRevision: UInt64?,
+            routineQuietCheckIn: Bool
         ) {
             membershipRevision = membershipKind == nil ? nil : inventory.linkSetRevision
             self.membershipKind = membershipKind
@@ -1029,6 +1085,7 @@ final class AgentSessionLinkOutboundPromptClaimStore {
             }
             self.laneGuidanceMode = laneGuidanceMode
             self.inventoryGuidanceRevision = inventoryGuidanceRevision
+            self.routineQuietCheckIn = routineQuietCheckIn
         }
 
         init(_ claim: AgentSessionLinkOutboundPromptClaim) {
@@ -1037,6 +1094,7 @@ final class AgentSessionLinkOutboundPromptClaimStore {
             passiveQueue = claim.passiveQueue
             laneGuidanceMode = claim.laneGuidanceMode
             inventoryGuidanceRevision = claim.inventoryGuidanceRevision
+            routineQuietCheckIn = claim.routineQuietCheckIn
         }
     }
 
@@ -1081,6 +1139,8 @@ final class AgentSessionLinkOutboundPromptClaimStore {
         passiveNotices: AgentSessionLinkPassiveStatusNotices.Snapshot? = nil,
         locationLabelsByReference: [DomainAgentSessionLinkReference: String] = [:],
         allowsClaimlessAutoWake: Bool = false,
+        routineQuietCheckIn: Bool = false,
+        decorateLocalInputs: (AgentSessionLinkPromptRenderResult) -> AgentSessionLinkLocalInputDecoration? = { _ in nil },
         inventoryGuidanceRevision: UInt64 = AgentSessionLinkPrompts.currentInventoryGuidanceRevision,
         render: (AgentSessionLinkPromptRenderRequest) -> AgentSessionLinkPromptRenderResult
     ) -> AgentSessionLinkPromptClaimOutcome {
@@ -1141,13 +1201,17 @@ final class AgentSessionLinkOutboundPromptClaimStore {
             state.lastAcceptedLaneGuidanceRevision == AgentSessionLinkPrompts
                 .currentLaneGuidanceRevision ? .reminder : .full
         }
+        let routineQuietCheckIn = routineQuietCheckIn && dispatchID.autoWakeID != nil
+            && AgentSessionLinkPrompts.supportsQuietCheckIn(epoch.providerContext)
         let fingerprint = ClaimFingerprint(
             membershipKind: membershipKind,
             inventory: inventory,
             passiveNotices: passiveBatch,
             laneGuidanceMode: laneGuidanceMode,
-            inventoryGuidanceRevision: membershipKind == .inventory ? inventoryGuidanceRevision : nil
+            inventoryGuidanceRevision: membershipKind == .inventory ? inventoryGuidanceRevision : nil,
+            routineQuietCheckIn: routineQuietCheckIn
         )
+
         if let existing = state.pending[dispatchID], ClaimFingerprint(existing) == fingerprint {
             state.recordPossibleDelivery(of: existing)
             return .claimed(existing)
@@ -1165,17 +1229,42 @@ final class AgentSessionLinkOutboundPromptClaimStore {
                 inventory: inventory,
                 passiveNotices: passiveBatch,
                 toolReference: epoch.toolReference,
-                laneGuidanceMode: laneGuidanceMode ?? .full
+                laneGuidanceMode: laneGuidanceMode ?? .full,
+                routineQuietCheckIn: routineQuietCheckIn,
+                providerContext: epoch.providerContext
             ))
             state.renderedFingerprint = fingerprint
             state.renderedResult = rendered
         }
         guard !requiresLaneBatch || rendered.passiveBatch != nil else {
+            if routineQuietCheckIn, let reserved = state.pending[dispatchID],
+               ClaimFingerprint(reserved) == ClaimFingerprint(
+                   membershipKind: membershipKind, inventory: inventory, passiveNotices: passiveBatch,
+                   laneGuidanceMode: laneGuidanceMode, inventoryGuidanceRevision: fingerprint.inventoryGuidanceRevision,
+                   routineQuietCheckIn: false
+               )
+            {
+                // An optional hint cannot destroy the same valid ordinary reservation.
+                state.recordPossibleDelivery(of: reserved)
+                return .claimed(reserved)
+            }
             // Membership consumed the shared byte budget. Starting a wake on a membership-only turn
             // would spend the observer's one automatic follow-up on content it did not need, so abort
             // and leave the lane batch owed.
             state.removePending(dispatchID)
             return .requiredLaneBatchUnavailable
+        }
+
+        let effectiveRoutineQuietCheckIn = routineQuietCheckIn && rendered.passiveBatch?.attentionRequests.isEmpty == true
+        let reuseFingerprint = ClaimFingerprint(
+            membershipKind: membershipKind, inventory: inventory, passiveNotices: passiveBatch,
+            laneGuidanceMode: laneGuidanceMode,
+            inventoryGuidanceRevision: fingerprint.inventoryGuidanceRevision,
+            routineQuietCheckIn: effectiveRoutineQuietCheckIn
+        )
+        if let existing = state.pending[dispatchID], ClaimFingerprint(existing) == reuseFingerprint {
+            state.recordPossibleDelivery(of: existing)
+            return .claimed(existing)
         }
 
         // The renderer is the authority on visible membership: the receipt names exactly its chosen
@@ -1202,11 +1291,14 @@ final class AgentSessionLinkOutboundPromptClaimStore {
                     renderedEntries: renderedPassive.entries,
                     includesUnattributedOverflow: renderedPassive.includesUnattributedOverflow,
                     locationLabelsByReference: locationLabelsByReference
-                )
+                ),
+                deliveredAttentionLinks: renderedPassive.attentionRequests.map {
+                    .init(reference: $0.reference, targetSessionID: $0.targetSessionID)
+                }
             )
         }
 
-        let claim = AgentSessionLinkOutboundPromptClaim(
+        var claim = AgentSessionLinkOutboundPromptClaim(
             observerSessionID: observerSessionID,
             dispatchID: dispatchID,
             epochToken: state.epochToken,
@@ -1222,13 +1314,36 @@ final class AgentSessionLinkOutboundPromptClaimStore {
             laneGuidanceMode: laneGuidanceMode,
             inventoryGuidanceRevision: fingerprint.inventoryGuidanceRevision,
             fragment: rendered.fragment,
-            observerEndpoint: epoch.endpoint
+            observerEndpoint: epoch.endpoint,
+            routineQuietCheckIn: effectiveRoutineQuietCheckIn
         )
+        if let reserved = state.pending[dispatchID], !reserved.routineQuietCheckIn,
+           claim.routineQuietCheckIn, reserved.passiveQueue == claim.passiveQueue,
+           reserved.membership == claim.membership, reserved.passive != claim.passive
+        {
+            // The hint may spend spare budget, never replace an already reserved receipt.
+            state.recordPossibleDelivery(of: reserved)
+            return .claimed(reserved)
+        }
+        if let batch = rendered.passiveBatch {
+            var seen: Set<DomainAgentSessionManagedObservationRequirement> = []
+            let offered = batch.entries.filter { $0.managedMetadata != nil }.map {
+                DomainAgentSessionManagedObservationRequirement(reference: $0.reference, target: $0.targetEndpoint)
+            } + batch.attentionRequests.filter { $0.managedMetadata != nil }.map {
+                DomainAgentSessionManagedObservationRequirement(reference: $0.reference, target: $0.targetEndpoint)
+            }
+            claim.managedMetadataRequirements = offered.filter { seen.insert($0).inserted }
+        }
+        claim.localInput = decorateLocalInputs(rendered)
         state.setPending(claim)
         // Recorded at hand-off, not at dispatch: the store never learns whether the caller's transport
         // succeeded, so this is the only point where the possibility is knowable at all.
         state.recordPossibleDelivery(of: claim)
         return .claimed(claim)
+    }
+
+    func isPending(_ claim: AgentSessionLinkOutboundPromptClaim) -> Bool {
+        states[claim.observerSessionID]?.pending[claim.dispatchID] == claim
     }
 
     /// Optional-returning form for the dispatches that cannot fail closed.
@@ -1243,6 +1358,7 @@ final class AgentSessionLinkOutboundPromptClaimStore {
         passiveNotices: AgentSessionLinkPassiveStatusNotices.Snapshot? = nil,
         locationLabelsByReference: [DomainAgentSessionLinkReference: String] = [:],
         inventoryGuidanceRevision: UInt64 = AgentSessionLinkPrompts.currentInventoryGuidanceRevision,
+        routineQuietCheckIn: Bool = false,
         render: (AgentSessionLinkPromptRenderRequest) -> AgentSessionLinkPromptRenderResult
     ) -> AgentSessionLinkOutboundPromptClaim? {
         claimOutcome(
@@ -1251,6 +1367,7 @@ final class AgentSessionLinkOutboundPromptClaimStore {
             inventory: inventory,
             passiveNotices: passiveNotices,
             locationLabelsByReference: locationLabelsByReference,
+            routineQuietCheckIn: routineQuietCheckIn,
             inventoryGuidanceRevision: inventoryGuidanceRevision,
             render: render
         ).claim
@@ -1328,6 +1445,14 @@ final class AgentSessionLinkOutboundPromptClaimStore {
               !inventory.isEmpty,
               snapshot.linkSetRevision == inventory.linkSetRevision
         else { return nil }
+        /// A stale managed-bearing snapshot cannot ride a downgraded grant even before proof.
+        func permitsMetadata(_ metadata: AgentSessionLinkPassiveStatusNotices.ManagedMetadata?, reference: DomainAgentSessionLinkReference, sessionID: UUID) -> Bool {
+            metadata == nil || inventory.items.contains {
+                $0.reference == reference && $0.targetSessionID == sessionID && $0.capabilityNames.contains("manage")
+            }
+        }
+        guard snapshot.entries.allSatisfy({ permitsMetadata($0.managedMetadata, reference: $0.reference, sessionID: $0.targetSessionID) }),
+              snapshot.attentionRequests.allSatisfy({ permitsMetadata($0.managedMetadata, reference: $0.reference, sessionID: $0.targetSessionID) }) else { return nil }
         let granted = Set(inventory.items.map(\.targetSessionID))
         guard snapshot.entries.allSatisfy({ granted.contains($0.targetSessionID) }) else { return nil }
         guard snapshot.attentionRequests.allSatisfy({ request in
@@ -1644,4 +1769,35 @@ enum AgentSessionLinkPromptComposer {
         }
         return "\(providerText)\n\n\(trimmedFragment)"
     }
+}
+
+extension AgentSessionLinkPassiveStatusNotices {
+    struct LocalInputRange: Hashable {
+        let queueEpoch: UUID
+        let reference: DomainAgentSessionLinkReference
+        let target: DomainAgentSessionLinkEndpointIdentity
+        let indexEpoch: UUID
+        let capturedFrontier: UInt64
+        let throughOrdinal: UInt64
+    }
+
+    struct LocalInputOffer: Hashable {
+        let range: LocalInputRange
+        let totalCount: UInt64
+        /// Settlement order, oldest first; at most the newest four nonempty records.
+        let candidates: [AgentSessionLinkRetainedLocalInputIndex.Record]
+    }
+}
+
+struct AgentSessionLinkLocalInputDecoration: Hashable {
+    struct Requirement: Hashable {
+        let offer: AgentSessionLinkPassiveStatusNotices.LocalInputOffer
+        /// Only physically rendered records need content proof; omissions still require exact Read.
+        let renderedRecords: [AgentSessionLinkRetainedLocalInputIndex.Record]
+    }
+
+    let fragment: String
+    /// Row markup only; the separately bounded guidance line is not charged here.
+    let markupDeltaBytes: Int
+    let requirements: [Requirement]
 }

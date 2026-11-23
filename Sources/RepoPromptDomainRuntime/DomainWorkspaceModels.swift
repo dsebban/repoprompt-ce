@@ -62,11 +62,13 @@ package enum DomainAuthorityHealth: Codable, Equatable {
     }
 }
 
+// swiftformat:disable:next redundantSendable
 package enum DomainWorkspaceTabLocation: String, Codable, Equatable, Hashable, Sendable {
     case composed
     case stashed
 }
 
+// swiftformat:disable:next redundantSendable
 package struct DomainProtectedAgentIdentity: Codable, Equatable, Hashable, Sendable {
     package let tabID: UUID
     package let location: DomainWorkspaceTabLocation
@@ -127,6 +129,7 @@ package struct DomainWorkspaceMetadata: Codable, Equatable {
     package let isHiddenInMenus: Bool
     package let consolidatedIntoWorkspaceID: UUID?
     package let isEphemeral: Bool
+    package let isSavedWorkspace: Bool?
     package let activeContextID: UUID?
     package let contexts: [DomainContextMetadata]
     package let agentIdentityClaims: [DomainProtectedAgentIdentity]
@@ -143,6 +146,7 @@ package struct DomainWorkspaceMetadata: Codable, Equatable {
         isHiddenInMenus: Bool,
         consolidatedIntoWorkspaceID: UUID? = nil,
         isEphemeral: Bool,
+        isSavedWorkspace: Bool? = nil,
         activeContextID: UUID?,
         contexts: [DomainContextMetadata],
         agentIdentityClaims: [DomainProtectedAgentIdentity] = []
@@ -158,6 +162,7 @@ package struct DomainWorkspaceMetadata: Codable, Equatable {
         self.isHiddenInMenus = isHiddenInMenus
         self.consolidatedIntoWorkspaceID = consolidatedIntoWorkspaceID
         self.isEphemeral = isEphemeral
+        self.isSavedWorkspace = isSavedWorkspace
         self.activeContextID = activeContextID
         self.contexts = contexts
         self.agentIdentityClaims = agentIdentityClaims
@@ -218,6 +223,32 @@ package enum DomainExactRootSelection: Equatable {
     case changed
 }
 
+/// Exact registered-workspace routing facts, independent of session/delegation authority.
+// swiftformat:disable:next redundantSendable
+package enum DomainWorkspaceReadSelector: Equatable, Sendable {
+    case id(UUID)
+    case exactName(String)
+}
+
+// swiftformat:disable:next redundantSendable
+package struct DomainWorkspaceReadLocation: Equatable, Sendable {
+    package let runtimeID: UUID
+    package let lifecycleGeneration: UInt64
+    package let locationGeneration: UInt64
+    package let workspaceID: UUID
+    package let name: String
+    package let directory: URL
+}
+
+// swiftformat:disable:next redundantSendable
+package enum DomainWorkspaceLocationSelection: Equatable, Sendable {
+    case matched(DomainWorkspaceReadLocation)
+    case ambiguous
+    case unavailable
+    case notReady
+    case notRegistered
+}
+
 package struct DomainWorkspaceCatalogSnapshot: Equatable {
     package let runtimeIdentity: DomainRuntimeIdentity
     package let isBootstrapped: Bool
@@ -225,6 +256,9 @@ package struct DomainWorkspaceCatalogSnapshot: Equatable {
     package let catalogRevision: UInt64
     package let health: DomainAuthorityHealth
     package let workspaces: [DomainWorkspaceSnapshot]
+    /// Known, nondeleted catalog members the authority cannot currently supply a record for.
+    /// Transient: completeness is separate from aggregate `health`, which may remain writable.
+    package let unavailableWorkspaceIDs: Set<UUID>
 
     package init(
         runtimeIdentity: DomainRuntimeIdentity,
@@ -232,7 +266,8 @@ package struct DomainWorkspaceCatalogSnapshot: Equatable {
         publicationSequence: UInt64,
         catalogRevision: UInt64,
         health: DomainAuthorityHealth,
-        workspaces: [DomainWorkspaceSnapshot]
+        workspaces: [DomainWorkspaceSnapshot],
+        unavailableWorkspaceIDs: Set<UUID> = []
     ) {
         self.runtimeIdentity = runtimeIdentity
         self.isBootstrapped = isBootstrapped
@@ -240,6 +275,7 @@ package struct DomainWorkspaceCatalogSnapshot: Equatable {
         self.catalogRevision = catalogRevision
         self.health = health
         self.workspaces = workspaces
+        self.unavailableWorkspaceIDs = unavailableWorkspaceIDs
     }
 }
 
@@ -379,6 +415,7 @@ private enum DomainWorkspaceDocumentDecoder {
             consolidatedIntoWorkspaceID: (object["consolidatedIntoWorkspaceID"] as? String)
                 .flatMap(UUID.init(uuidString:)),
             isEphemeral: object["ephemeralFlag"] as? Bool ?? false,
+            isSavedWorkspace: object["isSavedWorkspace"] as? Bool,
             activeContextID: (object["activeComposeTabID"] as? String).flatMap(UUID.init(uuidString:)),
             contexts: contexts,
             agentIdentityClaims: agentIdentityClaims

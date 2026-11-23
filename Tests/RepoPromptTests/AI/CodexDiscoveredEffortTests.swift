@@ -1,7 +1,63 @@
+import RepoPromptAIContracts
 import XCTest
 @_spi(TestSupport) @testable import RepoPromptApp
 
 final class CodexDiscoveredEffortTests: XCTestCase {
+    func testParsingUsesOneDiscoverySnapshotForIdentityAndEffort() {
+        var reads = 0
+        func loadRecords() -> [CodexDynamicModelRecord] {
+            reads += 1
+            return reads == 1 ? [record("gpt-future", efforts: ["max"])] : []
+        }
+        let selection = CodexModelSpecifier(raw: "gpt-future-max", discoveredRecords: loadRecords())
+        XCTAssertEqual(selection.appServerModelParam, "gpt-future")
+        XCTAssertEqual(selection.appServerEffortParam, "max")
+        XCTAssertEqual(reads, 1)
+    }
+
+    func testStructuredSpeedCatalogWinsAndLegacyCatalogStillWorks() {
+        XCTAssertEqual(CodexServiceTierVariantCatalog.advertisedTiers(from: [
+            "serviceTiers": [["id": "ultrafast", "name": "Ultrafast", "description": "Account access"]],
+            "additionalSpeedTiers": ["fast"]
+        ]), [.init(id: "ultrafast", name: "Ultrafast", description: "Account access")])
+        XCTAssertTrue(CodexServiceTierVariantCatalog.advertisedTiers(from: [
+            "serviceTiers": [[String: Any]](), "additionalSpeedTiers": ["ultrafast"]
+        ]).isEmpty)
+        XCTAssertEqual(CodexServiceTierVariantCatalog.advertisedTiers(from: [
+            "additionalSpeedTiers": ["ultrafast"]
+        ]).map(\.id), ["ultrafast"])
+        XCTAssertTrue(CodexServiceTierVariantCatalog.advertisedTiers(from: [:]).isEmpty)
+    }
+
+    func testUltrafastAppearsOnlyAfterCapabilityRefreshAndPreservesRequestSelection() throws {
+        let tier = CodexModelServiceTier(id: "ultrafast", name: "Ultrafast", description: "Account speed tier")
+        for id in ["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6-astra", "gpt-6.1-sol", "future-model"] {
+            let without = CodexDynamicModelRecord(
+                id: id, model: id, displayName: id, description: "", isDefault: true,
+                supportedReasoningEfforts: [.init(reasoningEffort: "max", description: "")],
+                defaultReasoningEffort: "max"
+            )
+            let with = CodexDynamicModelRecord(
+                id: id, model: id, displayName: id, description: "", isDefault: true,
+                supportedReasoningEfforts: without.supportedReasoningEfforts,
+                defaultReasoningEffort: "max", serviceTiers: [tier]
+            )
+            XCTAssertFalse(CodexDynamicModelMapper.options(from: [without]).contains { $0.id.contains("ultrafast") })
+            let options = CodexDynamicModelMapper.options(from: [with])
+            let option = try XCTUnwrap(options.first { $0.id == "\(id)-ultrafast-max" })
+            XCTAssertFalse(option.isDefault)
+            let selection = CodexModelSpecifier(raw: option.id, discoveredRecords: [with])
+            XCTAssertEqual(selection.appServerModelParam, id)
+            XCTAssertEqual(selection.appServerEffortParam, "max")
+            XCTAssertEqual(selection.appServerServiceTierParam, "ultrafast")
+            XCTAssertEqual(selection.cliServiceTierConfigArgs, ["-c", "service_tier=ultrafast"])
+            let roundTrip = try JSONDecoder().decode([CodexDynamicModelRecord].self, from: JSONEncoder().encode([with]))
+            XCTAssertEqual(roundTrip, [with])
+            XCTAssertEqual(CodexDynamicModelMapper.options(from: roundTrip), options)
+            XCTAssertFalse(CodexDynamicModelMapper.options(from: [without]).contains { $0.id.contains("ultrafast") })
+        }
+    }
+
     func testDiscoveredPickerEffortsBecomeRequestParameters() throws {
         let records = [record("gpt-future", efforts: ["high", "max", "ultra"])]
         let options = CodexDynamicModelMapper.options(from: records)
@@ -13,6 +69,16 @@ final class CodexDiscoveredEffortTests: XCTestCase {
             XCTAssertEqual(selection.appServerEffortParam, effort.rawValue, option.id)
             XCTAssertEqual(selection.cliModelArgs, ["--model", "gpt-future"], option.id)
             XCTAssertEqual(selection.cliReasoningConfigArgs, ["-c", "model_reasoning_effort=\(effort.rawValue)"], option.id)
+        }
+    }
+
+    func testSavedGPT62EffortsResolveBeforeCodexDiscovery() {
+        for id in ["gpt-6.2-sol", "gpt-6.2-astra"] {
+            for effort in ["max", "ultra"] {
+                let selection = CodexModelSpecifier(raw: "\(id)-\(effort)", discoveredRecords: [])
+                XCTAssertEqual(selection.appServerModelParam, id)
+                XCTAssertEqual(selection.appServerEffortParam, effort)
+            }
         }
     }
 
@@ -175,6 +241,43 @@ final class CodexDiscoveredEffortTests: XCTestCase {
         let base = CodexModelSpecifier(raw: "gpt-5.1-codex-max", discoveredRecords: [])
         XCTAssertEqual(base.appServerModelParam, "gpt-5.1-codex-max")
         XCTAssertNil(base.appServerEffortParam)
+    }
+
+    func testCatalogLookupRemainsLazyAtConvenienceAndInterpretationBoundaries() {
+        var lookupCount = 0
+        func lookup() -> [CodexDynamicModelRecord] {
+            lookupCount += 1
+            return [record("gpt-future-max", efforts: ["high"])]
+        }
+
+        for raw in [nil, "", "  ", " default "] as [String?] {
+            XCTAssertNil(CodexModelSpecifier(raw: raw, discoveredRecords: lookup()).baseModel)
+            XCTAssertNil(CodexModelSpecifier(raw: raw, catalogRecords: lookup).baseModel)
+        }
+        XCTAssertNil(CodexServiceTierVariantCatalog.fastVariantID(baseModelID: "", reasoningEffort: .max, discoveredRecords: lookup()))
+        XCTAssertEqual(CodexServiceTierVariantCatalog.fastVariantID(baseModelID: "gpt-5.6", reasoningEffort: nil, discoveredRecords: lookup()), "gpt-5.6-fast")
+        XCTAssertEqual(lookupCount, 0)
+
+        let exact = CodexModelSpecifier(raw: "gpt-future-max", discoveredRecords: lookup())
+        XCTAssertEqual(exact.baseModel, "gpt-future-max")
+        XCTAssertNil(exact.reasoningEffort)
+        XCTAssertGreaterThan(lookupCount, 0)
+    }
+
+    func testExplicitCatalogContextReachesMapperLabelsAndServiceTierInterpretation() {
+        let exact = record("gpt-5.6-max", efforts: [])
+        // Mapping records and interpretation context are intentionally distinct: the old app
+        // entrypoint uses persisted discovery for interpretation, not the mapped input itself.
+        let withoutExact = CodexDynamicModelMapper.options(from: [exact], catalogRecords: { [] })
+        let withExact = CodexDynamicModelMapper.options(from: [exact], catalogRecords: { [exact] })
+        XCTAssertEqual(withoutExact.first?.displayName, "GPT-5.6 Sol Max")
+        XCTAssertEqual(withExact.first?.displayName, "GPT-5.6 Max")
+        XCTAssertEqual(CodexDynamicModelMapper.displayName(forModelID: exact.id, records: [exact], catalogRecords: { [exact] }), "GPT-5.6 Max")
+
+        let tierID = record("gpt-5.6-fast-max", efforts: [])
+        XCTAssertEqual(CodexServiceTierVariantCatalog.serviceTierAwareBaseID(for: tierID.id, catalogRecords: { [] }), "gpt-5.6-fast")
+        XCTAssertEqual(CodexServiceTierVariantCatalog.serviceTierAwareBaseID(for: tierID.id, catalogRecords: { [tierID] }), tierID.id)
+        XCTAssertNil(CodexServiceTierVariantCatalog.fastVariantID(baseModelID: "gpt-5.6", reasoningEffort: .max, catalogRecords: { [tierID] }))
     }
 
     private func record(_ id: String, efforts: [String], defaultEffort: String? = nil) -> CodexDynamicModelRecord {

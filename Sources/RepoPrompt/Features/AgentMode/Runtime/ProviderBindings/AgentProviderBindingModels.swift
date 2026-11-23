@@ -1,17 +1,6 @@
 import Foundation
-
-extension CodexIntegrationConfiguration.ServerEntry: Equatable {
-    static func == (
-        lhs: CodexIntegrationConfiguration.ServerEntry,
-        rhs: CodexIntegrationConfiguration.ServerEntry
-    ) -> Bool {
-        lhs.rawName == rhs.rawName
-            && lhs.normalizedName == rhs.normalizedName
-            && lhs.cliPathComponent == rhs.cliPathComponent
-    }
-}
-
-extension CodexIntegrationConfiguration.ServerEntry: @unchecked Sendable {}
+import RepoPromptAgentProviderContracts
+import RepoPromptAIContracts
 
 enum AgentProviderPermissionLevelID: Hashable {
     case codex(CodexAgentToolPreferences.PermissionLevel)
@@ -258,6 +247,7 @@ enum CodexToolSettingMutation: Equatable {
     case bashTool(enabled: Bool)
     case searchTool(enabled: Bool)
     case goalSupport(enabled: Bool)
+    case computerUse(enabled: Bool)
     case reasoningSummaries(enabled: Bool)
     case memories(enabled: Bool)
     case apps(enabled: Bool)
@@ -283,6 +273,7 @@ struct CodexToolSettingsBinding: Equatable {
     let bashToolEnabled: Bool
     let searchToolEnabled: Bool
     let goalSupportEnabled: Bool
+    let computerUseEnabled: Bool
     /// Controls Codex Agent Mode app-server reasoning summary config only; this is not a
     /// general model reasoning-effort preference.
     let reasoningSummariesEnabled: Bool

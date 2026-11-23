@@ -1,7 +1,12 @@
+import AppKit
 import Combine
 import Foundation
+import RepoPromptACPProviders
+import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
+import RepoPromptPersistence
+import RepoPromptSettingsCore
 
 // The process-wide runtime bridge between the MCP tool surface, the domain link authority, and
 // every window's live sessions.
@@ -14,6 +19,78 @@ import RepoPromptInstrumentation
 // `AgentModeViewModel` extensions. Invariants: both live endpoint incarnations are revalidated
 // around every suspension point; nothing here authorizes anything the authority did not lease; and
 // unlink/revocation is the hard gate with no attention exception.
+
+extension DomainAgentSessionLinkLease {
+    nonisolated var activityLink: AgentSessionLinkActivityRecorder.Link {
+        .init(id: linkID, generation: linkGeneration, observer: observer.sessionID, target: target.sessionID)
+    }
+}
+
+struct AgentSessionLinkModelReceipt {
+    let modelID: String
+    let modelRaw: String
+    let reasoningEffortRaw: String?
+    let changed: Bool
+}
+
+enum AgentSessionLinkModelOutcome {
+    case accepted(AgentSessionLinkModelReceipt)
+    case blocked(AgentSessionLinkSendFailure)
+    case invalid(String)
+    case refused(code: String, detail: String, alternatives: [String])
+}
+
+extension AgentSessionLinkEndpointHost {
+    func agentSessionLinkLocalInputSnapshot(for endpoint: DomainAgentSessionLinkEndpointIdentity, includeRecords: Bool) -> AgentSessionLinkRetainedLocalInputIndex.Snapshot? {
+        nil
+    }
+
+    var preparedSessionRuntimes: (any PreparedAgentSessionRuntimeRegistry)? {
+        nil
+    }
+
+    func agentSessionLinkRunFacts(
+        for _: AgentSessionLinkEndpointCandidate, capturedStatus _: DomainAgentSessionLinkStatus
+    ) -> AgentRunQuietFacts? {
+        nil
+    }
+
+    func agentSessionLinkBootstrapState(for _: DomainAgentSessionLinkEndpointIdentity) -> AgentSessionOverseerBootstrapState? {
+        nil
+    }
+
+    func agentSessionLinkBootstrapRefusal(
+        for endpoint: DomainAgentSessionLinkEndpointIdentity
+    ) -> AgentSessionOverseerBootstrapRefusal? {
+        guard agentSessionLinkBootstrapState(for: endpoint) == nil else { return nil }
+        return .classify(candidate: agentSessionLinkModelCandidate(for: endpoint), isOverseerLane: false)
+    }
+
+    func agentSessionLinkActivateOverseer(
+        for _: DomainAgentSessionLinkEndpointIdentity, expected _: AgentSessionOverseerBootstrapState
+    ) -> Bool {
+        false
+    }
+
+    func agentSessionLinkModelAvailability(windowID _: Int) -> AgentModelCatalog.AvailabilityContext {
+        .none
+    }
+
+    func agentSessionLinkModelCandidate(
+        for _: DomainAgentSessionLinkEndpointIdentity
+    ) -> AgentSessionLinkEndpointCandidate? {
+        nil
+    }
+
+    func agentSessionLinkPerformSetModel(
+        to _: AgentSessionLinkEndpointCandidate,
+        modelID _: String,
+        liveness _: @escaping AgentSessionLinkSendLivenessProbe,
+        reauthorize _: @MainActor () async -> AgentSessionLinkSendCommitOutcome
+    ) async -> AgentSessionLinkModelOutcome {
+        .blocked(.endpointHost)
+    }
+}
 
 // MARK: - Observation token
 
@@ -85,9 +162,80 @@ struct AgentSessionLinkForkInheritanceSummary: Equatable {
 /// Every method must be side-effect free with respect to focus: resolving, snapshotting, and
 /// observing a target must never switch, activate, or focus its window.
 @MainActor
+protocol PreparedAgentSessionRuntimeRegistry: AnyObject {
+    func addingPreparedRuntimeCarriers(to snapshot: AgentSessionCarrierResolver.Snapshot, sessionIDs: Set<UUID>?, windowIDs: Set<Int>) -> AgentSessionCarrierResolver.Snapshot
+    func hasPreparedRuntime(_ sessionID: UUID) -> Bool
+    func claimPreparedRuntimeVisit(_ sessionID: UUID) -> Bool
+    func finishPreparedRuntimeVisit(_ sessionID: UUID)
+    func releasePreparedOversightOwnerForVisit(sessionID: UUID, preparingReplacement: Bool) async -> Bool
+    func queuePreparedRuntimeVisit(_ sessionID: UUID, resume: @escaping @MainActor () async -> Void)
+    func beginRuntimeVisitIntent(_ sessionID: UUID) -> UUID?
+    func isRuntimeVisitIntentCurrent(_ sessionID: UUID, intent: UUID?) -> Bool
+    func queuePreparedRuntimeVisit(_ sessionID: UUID, intent: UUID?, resume: @escaping @MainActor () async -> Void)
+    func beginPreparedOversightPreparation(_ id: UUID)
+    func endPreparedOversightPreparation(_ id: UUID)
+    func prepareScopedSavedTarget(_ sessionID: UUID, isStillAuthorized: @escaping @MainActor () -> Bool) async -> Bool
+}
+
+extension PreparedAgentSessionRuntimeRegistry {
+    func beginRuntimeVisitIntent(_ sessionID: UUID) -> UUID? {
+        nil
+    }
+
+    func isRuntimeVisitIntentCurrent(_ sessionID: UUID, intent: UUID?) -> Bool {
+        true
+    }
+
+    func queuePreparedRuntimeVisit(_ sessionID: UUID, intent: UUID?, resume: @escaping @MainActor () async -> Void) {
+        queuePreparedRuntimeVisit(sessionID, resume: resume)
+    }
+}
+
+@MainActor
 protocol AgentSessionLinkEndpointHost: AnyObject {
+    /// Exact bounded retained-input lookup. Metadata-only lifecycle calls never copy text.
+    func agentSessionLinkLocalInputSnapshot(for endpoint: DomainAgentSessionLinkEndpointIdentity, includeRecords: Bool) -> AgentSessionLinkRetainedLocalInputIndex.Snapshot?
+
+    var preparedSessionRuntimes: (any PreparedAgentSessionRuntimeRegistry)? { get }
     /// All live compose-tab/session bindings across every non-closing window.
-    func agentSessionLinkCandidates() -> [AgentSessionLinkEndpointCandidate]
+    func agentSessionLinkCandidates(includeLocation: Bool) -> [AgentSessionLinkEndpointCandidate]
+
+    /// The `NSWindow` hosting a logical window ID, for alerts that should present as a sheet.
+    /// Lets Feature-layer UI reach a concrete window without touching App-layer types directly.
+    /// Default `nil` — hosts that do not own real windows present app-modally instead.
+    func agentSessionLinkSheetWindow(windowID: Int) -> NSWindow?
+
+    /// Fresh MainActor reads, without hydration, focus changes, or full candidate discovery.
+    func agentSessionLinkCandidate(
+        for endpoint: DomainAgentSessionLinkEndpointIdentity, includeLocation: Bool
+    ) -> AgentSessionLinkEndpointCandidate?
+
+    /// Retains every live incarnation and includes an empty array for each known-absent UUID.
+    func agentSessionLinkCandidates(
+        forSessionIDs sessionIDs: Set<UUID>, includeLocation: Bool
+    ) -> [UUID: [AgentSessionLinkEndpointCandidate]]
+
+    func agentSessionLinkModelAvailability(windowID: Int) -> AgentModelCatalog.AvailabilityContext
+
+    /// Exact memory-only lookup; must not sweep sessions or resolve execution locations.
+    func agentSessionLinkModelCandidate(
+        for endpoint: DomainAgentSessionLinkEndpointIdentity
+    ) -> AgentSessionLinkEndpointCandidate?
+
+    func agentSessionLinkPerformSetModel(
+        to candidate: AgentSessionLinkEndpointCandidate,
+        modelID: String,
+        liveness: @escaping AgentSessionLinkSendLivenessProbe,
+        reauthorize: @MainActor () async -> AgentSessionLinkSendCommitOutcome
+    ) async -> AgentSessionLinkModelOutcome
+
+    /// Exact session-incarnation opt-in; default hosts fail closed. Neither method creates grants.
+    func agentSessionLinkBootstrapState(for endpoint: DomainAgentSessionLinkEndpointIdentity) -> AgentSessionOverseerBootstrapState?
+    /// nil when bootstrap would admit the endpoint now; otherwise a classified, actionable refusal.
+    func agentSessionLinkBootstrapRefusal(for endpoint: DomainAgentSessionLinkEndpointIdentity) -> AgentSessionOverseerBootstrapRefusal?
+    func agentSessionLinkActivateOverseer(
+        for endpoint: DomainAgentSessionLinkEndpointIdentity, expected: AgentSessionOverseerBootstrapState
+    ) -> Bool
 
     /// Count independent compose-tab bindings without hydration.
     func agentSessionLinkBindingCount(sessionID: UUID) -> Int
@@ -104,12 +252,17 @@ protocol AgentSessionLinkEndpointHost: AnyObject {
         selection: AgentSessionLanePolicy.RoleSelection
     ) async throws -> AgentSessionLaneHostCreationOutcome
 
-    /// `commit: false` is an inactivity preflight; `true` stashes under the supplied CAS fence.
+    /// `commit: false` runs the full non-mutating retirement preflight (required flush, stash
+    /// cascade claims, save admission); `true` stashes under the supplied CAS fence.
     func agentSessionLinkRetireLane(
         endpoint: DomainAgentSessionLinkEndpointIdentity,
         commit: Bool,
         isStillRetirable: @escaping @MainActor () -> Bool
     ) async -> Bool
+
+    /// The synchronous slice of retirement readiness run immediately before unlinking: endpoint
+    /// currentness, target quiescence, live subtree settlement, and save admission.
+    func agentSessionLinkRetirementReadiness(endpoint: DomainAgentSessionLinkEndpointIdentity) -> Bool
 
     func agentSessionLinkLaneProvenance(
         for endpoint: DomainAgentSessionLinkEndpointIdentity
@@ -122,14 +275,21 @@ protocol AgentSessionLinkEndpointHost: AnyObject {
     /// Active descendants across all workspace scopes; uncertain disk state blocks retirement.
     func agentSessionLinkHasPersistedActiveChildSessions(parentSessionID: UUID) async -> Bool
 
+    /// Publishes settled UI names, independently of exact endpoint props and authority events.
+    func agentSessionLinkPublishCreatorNames(_ names: [UUID: String])
+
+    /// Non-enumerating owner-valid local-index/compact-ID fallback only.
     func agentSessionLinkLaneCreatorLabel(
         for endpoint: DomainAgentSessionLinkEndpointIdentity
     ) -> String?
 
-    /// Sanitized observation snapshot for one exact live candidate.
-    ///
-    /// This is the agent-facing path: it materializes and redacts the latest assistant preview, so it
-    /// belongs to target publication and `poll`, not to UI status rendering.
+    /// Pure exact-binding lookup paired synchronously with the snapshot's own captured status.
+    func agentSessionLinkRunFacts(
+        for candidate: AgentSessionLinkEndpointCandidate, capturedStatus: DomainAgentSessionLinkStatus
+    ) -> AgentRunQuietFacts?
+
+    /// Sanitized agent-facing snapshot. Preview redaction belongs to target publication and poll,
+    /// not to UI status rendering; run facts are sampled separately without repeating this read.
     func agentSessionLinkObservationSnapshot(
         for candidate: AgentSessionLinkEndpointCandidate
     ) -> DomainAgentSessionObservationSnapshot
@@ -283,6 +443,9 @@ protocol AgentSessionLinkEndpointHost: AnyObject {
         to endpoint: DomainAgentSessionLinkEndpointIdentity
     )
 
+    /// Waits for an already-retiring controller without revoking local Computer Use consent.
+    func agentSessionLinkWillActivate(_ endpoint: DomainAgentSessionLinkEndpointIdentity) async
+
     /// Fences one incarnation's published inventory, so nothing can be claimed against a membership
     /// snapshot that is about to stop being true, and returns the fence's token.
     ///
@@ -337,9 +500,8 @@ protocol AgentSessionLinkEndpointHost: AnyObject {
     /// Synchronous liveness of both endpoint incarnations of one send, plus the target window's
     /// teardown state, answered in a single MainActor pass.
     ///
-    /// The transaction runs on the *target's* view model, which can see only its own window. Observer
-    /// liveness and the target window's real closing state are therefore facts only the host that
-    /// owns every window can supply. Reading them must never focus, activate, or switch a window.
+    /// The host supplies observer liveness and target closing state to the target writer.
+    /// Reading these facts must never focus, activate, or switch a window.
     func agentSessionLinkSendLiveness(
         observer: DomainAgentSessionLinkEndpointIdentity,
         target: DomainAgentSessionLinkEndpointIdentity
@@ -453,6 +615,13 @@ protocol AgentSessionLinkEndpointHost: AnyObject {
 /// topology at all. The defaults are the conservative ones: no descriptors, no discovery level, and a
 /// pending topology, which together mean automatic restoration never runs against such a host.
 extension AgentSessionLinkEndpointHost {
+    func agentSessionLinkWillActivate(_: DomainAgentSessionLinkEndpointIdentity) async {}
+
+    /// Full choice discovery remains rich by default; cheap topology discovery is explicit.
+    func agentSessionLinkCandidates() -> [AgentSessionLinkEndpointCandidate] {
+        agentSessionLinkCandidates(includeLocation: true)
+    }
+
     func agentSessionLinkClaimLaneRetirement(endpoint _: DomainAgentSessionLinkEndpointIdentity) -> UUID? {
         nil
     }
@@ -470,6 +639,10 @@ extension AgentSessionLinkEndpointHost {
         endpoint _: DomainAgentSessionLinkEndpointIdentity, commit _: Bool,
         isStillRetirable _: @escaping @MainActor () -> Bool
     ) async -> Bool {
+        false
+    }
+
+    func agentSessionLinkRetirementReadiness(endpoint _: DomainAgentSessionLinkEndpointIdentity) -> Bool {
         false
     }
 
@@ -491,9 +664,15 @@ extension AgentSessionLinkEndpointHost {
         true
     }
 
+    func agentSessionLinkPublishCreatorNames(_: [UUID: String]) {}
+
     func agentSessionLinkLaneCreatorLabel(
         for _: DomainAgentSessionLinkEndpointIdentity
     ) -> String? {
+        nil
+    }
+
+    func agentSessionLinkSheetWindow(windowID _: Int) -> NSWindow? {
         nil
     }
 
@@ -683,6 +862,7 @@ enum AgentSessionLinkCandidateReadinessSignal {
     static var onChange: (() -> Void)?
 
     static func didChange() {
+        ServerNetworkManager.catalogAdvertisementDidChange()
         onChange?()
     }
 }
@@ -729,6 +909,9 @@ enum AgentSessionLinkLocationInvalidationSink {
 @MainActor
 enum AgentSessionLinkInvalidationSink {
     static var invalidateBinding: ((Int, UUID, DomainAgentSessionLinkRevocationReason) -> Void)?
+    /// Advertisement only — never revocation or a grant. Carries the retired session UUID captured
+    /// at the clear, so an in-place replacement cannot redirect it.
+    static var overseerActivationRetired: ((UUID) -> Void)?
 
     /// Revokes only the endpoint incarnations of one exact `(window, tab)` that are no longer live.
     static func bindingEnded(
@@ -737,6 +920,47 @@ enum AgentSessionLinkInvalidationSink {
         reason: DomainAgentSessionLinkRevocationReason
     ) {
         invalidateBinding?(windowID, tabID, reason)
+    }
+}
+
+// MARK: - Delegated Add authority
+
+/// The live delegated-scope authority behind one `session_admin link` Add.
+///
+/// A caller-side check before `addMonitorLink` cannot cover the Add's own suspensions (persistence
+/// admission, the pair lanes, the durable insert, reservation, activation), so the predicate travels
+/// with the transaction and is re-proved synchronously at each commit point, after the preceding hop:
+/// before the durable insert, before and after reservation, immediately before `activateLink`, after
+/// activation, and in the caller-side completion fence. A failed proof fails closed through the
+/// transaction's existing rollback: an unactivated reservation is abandoned, only this transaction's
+/// own grant reference is revoked, and only a durable row this transaction freshly inserted is
+/// compensated (expected token and assertion generation). A pre-existing or concurrently reasserted
+/// row or grant is never removed. Ordinary user Add and launch restoration never carry one.
+///
+/// Compared by identity so a delegated Add never joins another caller's establishment.
+@MainActor
+final class AgentSessionLinkDelegatedAddAuthorization: Hashable {
+    let sourceScopeID: UUID?
+    private let isCurrentPredicate: @MainActor () -> Bool
+
+    init(sourceScopeID: UUID? = nil, isCurrent: @escaping @MainActor () -> Bool) {
+        self.sourceScopeID = sourceScopeID
+        isCurrentPredicate = isCurrent
+    }
+
+    var isCurrent: Bool {
+        isCurrentPredicate()
+    }
+
+    nonisolated static func == (
+        lhs: AgentSessionLinkDelegatedAddAuthorization,
+        rhs: AgentSessionLinkDelegatedAddAuthorization
+    ) -> Bool {
+        lhs === rhs
+    }
+
+    nonisolated func hash(into hasher: inout Hasher) {
+        hasher.combine(ObjectIdentifier(self))
     }
 }
 
@@ -755,9 +979,16 @@ enum AgentSessionLinkInvalidationSink {
 /// - Refetch and publish both endpoints' UI projections from authority change events.
 @MainActor
 final class AgentSessionLinkRuntimeBridge {
+    /// The same immutable authority reference used to construct `shared`. Pure membership
+    /// queries can reach its actor directly without a presentation/MainActor forwarding hop.
+    nonisolated static let sharedLinkAuthority = AppDomainRuntimeComposition.shared.runtime.agentSessionLinkAuthority
     static let shared = AgentSessionLinkRuntimeBridge(
-        authority: AppDomainRuntimeComposition.shared.runtime.agentSessionLinkAuthority
+        authority: sharedLinkAuthority
     )
+
+    /// Explicit UI-only opt-in, exact-incarnation scoped and intentionally not persisted.
+    private var readOnlyApprovalTokens: [DomainAgentSessionLinkEndpointIdentity: UUID] = [:]
+    private var readOnlyApprovalTasks: Set<DomainAgentSessionLinkEndpointIdentity> = []
 
     private var restorePerfRecorder: any WorkspaceRestorePerfRecording
 
@@ -792,7 +1023,16 @@ final class AgentSessionLinkRuntimeBridge {
         }
     }
 
+    private struct TargetPublicationFrame {
+        let endpoint: DomainAgentSessionLinkEndpointIdentity
+        let sourceSequence: UInt64
+        let snapshot: DomainAgentSessionObservationSnapshot
+        let runFacts: AgentRunQuietFacts?
+    }
+
     private final class TargetPublicationChain {
+        var scheduledFrame: TargetPublicationFrame?
+
         let endpoint: DomainAgentSessionLinkEndpointIdentity
         var token: AgentSessionLinkObservationToken?
         var tail: Task<Void, Never>?
@@ -831,6 +1071,18 @@ final class AgentSessionLinkRuntimeBridge {
     /// Pasted-ID Add and launch restoration pass no constraints and retain their existing UUID
     /// resolution semantics. Exact callers supply both endpoints so duplicate UUID incarnations do
     /// not introduce ambiguity and a stale presentation can never mint against a replacement.
+    /// Only the creator can construct this proof, after the exact new lane's durable first save.
+    private struct LaneCreationActivationBasis: Hashable {
+        let activation: AgentSessionOverseerActivation
+        let target: DomainAgentSessionLinkEndpointIdentity
+        let bindingToken: AgentSessionRestorationBindingToken
+    }
+
+    private enum LaneCreationCallerBasis {
+        case linked
+        case activated(AgentSessionOverseerActivation)
+    }
+
     private struct AddEndpointExpectations: Equatable, Hashable {
         let observer: DomainAgentSessionLinkEndpointIdentity?
         let target: DomainAgentSessionLinkEndpointIdentity?
@@ -839,21 +1091,35 @@ final class AgentSessionLinkRuntimeBridge {
         let requiresExistingOutboundLink: Bool
         /// Only lane creation needs an exact direct relationship, in either direction.
         let requiresExistingDirectLink: Bool
+        let laneCreationActivation: LaneCreationActivationBasis?
+        /// Delegated (`session_admin`) Adds carry the caller's live scope authority through the
+        /// transaction; see `AgentSessionLinkDelegatedAddAuthorization`.
+        let delegatedAuthorization: AgentSessionLinkDelegatedAddAuthorization?
 
         init(
             observer: DomainAgentSessionLinkEndpointIdentity?,
             target: DomainAgentSessionLinkEndpointIdentity?,
             requiresExistingOutboundLink: Bool = false,
-            requiresExistingDirectLink: Bool = false
+            requiresExistingDirectLink: Bool = false,
+            laneCreationActivation: LaneCreationActivationBasis? = nil,
+            delegatedAuthorization: AgentSessionLinkDelegatedAddAuthorization? = nil
         ) {
             self.observer = observer
             self.target = target
             self.requiresExistingOutboundLink = requiresExistingOutboundLink
             self.requiresExistingDirectLink = requiresExistingDirectLink
+            self.laneCreationActivation = laneCreationActivation
+            self.delegatedAuthorization = delegatedAuthorization
         }
 
         var isEmpty: Bool {
             observer == nil && target == nil
+        }
+
+        /// Caller authority that can end while the transaction is suspended, and so is re-proved at
+        /// the durable insert, around reservation, and around activation — not only up front.
+        var requiresLiveRecheck: Bool {
+            laneCreationActivation != nil || delegatedAuthorization != nil
         }
 
         func matches(
@@ -895,13 +1161,14 @@ final class AgentSessionLinkRuntimeBridge {
         /// token that is still current and delete the intent the user reasserted in the meantime.
         /// The generation is what makes that owner compare out.
         let assertionGeneration: UInt64?
+        let observerEndpoint: DomainAgentSessionLinkEndpointIdentity
+        let targetEndpoint: DomainAgentSessionLinkEndpointIdentity
     }
 
-    private enum IntentPersistenceAdmission {
+    private enum IntentContinuityLookup {
         /// No durable layer is installed in this process.
         case noDurableLayer
         case available(AgentSessionOversightIntentStore)
-        case refused(String)
     }
 
     /// What one fresh establishment attempt produced.
@@ -959,36 +1226,149 @@ final class AgentSessionLinkRuntimeBridge {
         let task: Task<Void, Never>
     }
 
-    /// One-shot gate shared by a shutdown phase and the total deadline that bounds it.
+    /// One-shot gate shared by transaction settlement and its cancellation/deadline branch.
     ///
     /// MainActor-confined, so the single-resume guarantee is a plain flag rather than a lock, and the
     /// losing branch is abandoned rather than awaited.
     @MainActor
-    private final class ShutdownPhaseGate {
+    private final class TransactionSettlementGate {
         private var continuation: CheckedContinuation<Bool, Never>?
+        private var result: Bool?
 
-        init(_ continuation: CheckedContinuation<Bool, Never>) {
+        init(_ continuation: CheckedContinuation<Bool, Never>? = nil) {
             self.continuation = continuation
         }
 
+        func wait() async -> Bool {
+            await withCheckedContinuation { continuation in
+                if let result {
+                    continuation.resume(returning: result)
+                } else {
+                    self.continuation = continuation
+                }
+            }
+        }
+
         func finish(_ completed: Bool) {
-            guard let continuation else { return }
+            guard result == nil else { return }
+            result = completed
+            let continuation = continuation
             self.continuation = nil
-            continuation.resume(returning: completed)
+            continuation?.resume(returning: completed)
         }
     }
 
+    /// `NSWindow` for a logical window ID through the installed host — nil when absent or no host.
+    func agentSessionLinkSheetWindow(windowID: Int?) -> NSWindow? {
+        guard let windowID else { return nil }
+        return host?.agentSessionLinkSheetWindow(windowID: windowID)
+    }
+
     private let authority: DomainAgentSessionLinkAuthority
+    private var localInputGenerations: [DomainAgentSessionLinkEndpointIdentity: UInt64] = [:]
+    private var localInputReleaseTasks: [DomainAgentSessionLinkEndpointIdentity: Task<Void, Never>] = [:]
     private weak var host: AgentSessionLinkEndpointHost?
+    private var creatorNames = AgentSessionCreatorNames()
+
+    /// Settles UI-only name changes at the source owner; no authority or candidate sweep on rename.
+    func noteCreatorNameSourceChanged(windowID: Int, sources: [UUID: AgentSessionCreatorNames.Source]) {
+        guard !isFrozenForTermination else { return }
+        let previous = creatorNames.snapshot
+        creatorNames.update(windowID: windowID, sources: sources)
+        guard previous != creatorNames.snapshot else { return }
+        host?.agentSessionLinkPublishCreatorNames(creatorNames.snapshot)
+        // Every live target menu can include this name among linked/available peers. Repaint from
+        // cached membership in the existing coalesced UI-only lane, never the authoritative lane.
+        requestMonitorProjectionRefresh(forExactObserverEndpoints: creatorNames.liveEndpoints.intersection(menuCatalog?.endpoints ?? []))
+        notifyCandidateAvailabilityChanged()
+    }
+
+    private func settleCreatorNames(_ candidates: [AgentSessionLinkEndpointCandidate]) {
+        creatorNames.replaceLive(candidates.filter {
+            !AgentSessionDeletionRegistry.shared.isPermanentlyDeleted(sessionID: $0.sessionID)
+        })
+        host?.agentSessionLinkPublishCreatorNames(creatorNames.snapshot)
+    }
+
+    /// Delegation-scope state (an authority *input* to oversight; it owns none of the four owners'
+    /// responsibilities). Like `intentStore`, its durable store is installed by app composition.
+    let delegationScopes: DelegationScopeRuntime
+    private var scopedLinkConsentInstalled = false
+
+    func ensureScopedLinkConsent() async -> Bool {
+        if !scopedLinkConsentInstalled {
+            scopedLinkConsentInstalled = true
+            delegationScopes.liveScopesDidChange = { [weak self] in self?.noteTopologyMayHaveChanged() }
+            delegationScopes.scopesDidInvalidate = { [weak self] ids in
+                Task { @MainActor [weak self] in
+                    guard let self, !isFrozenForTermination else { return }
+                    let captured = bookkeepingByReference
+                    let notices = await authority.revokeLinks(sourceScopeIDs: ids)
+                    await reconcile(after: notices, capturedBookkeeping: captured)
+                }
+            }
+        }
+        await authority.installCapabilityElevation(delegationScopes.authorization.linkCapabilityElevation)
+        return await authority.installScopeConsent(delegationScopes.linkConsent)
+    }
+
+    /// Durable worktree ownership for delegated worktree creation/release; installed at launch.
+    let worktreeOwnership = WorktreeOwnershipStore()
+    /// The single shared administration service behind `session_admin` and future UI dispatchers.
+    private(set) lazy var sessionAdministration = AgentSessionAdministrationCore.makeProduction(
+        scopes: delegationScopes,
+        worktreeOwnership: worktreeOwnership
+    )
+    /// `session_admin`'s entry point: filters, preview, idempotency, undo, and apply-on-approval over
+    /// `sessionAdministration`, which keeps the single authority check. Registers the organizing ops
+    /// and the structure/lifecycle/worktree ops.
+    private(set) lazy var sessionAdministrationFrontDoor: AgentSessionAdministrationFrontDoor = {
+        let frontDoor = AgentSessionAdministrationFrontDoor.production(
+            core: sessionAdministration,
+            scopes: delegationScopes,
+            workspaceLocations: HistoryWorkspaceLocationResolver(workspaceStore: {
+                AppDomainRuntimeComposition.shared.runtime.workspaceStore
+            })
+        )
+        frontDoor.registerStructureHandlers(
+            scopes: delegationScopes, worktreeOwnership: worktreeOwnership,
+            structureHost: SessionAdminWindowsStructureHost(bridge: { [unowned self] in self })
+        )
+        return frontDoor
+    }()
+
+    /// Read-only oversight inventory for `session_admin links`/`tree`: every live link plus every
+    /// durable intent. Authority over any of them is decided elsewhere; unlinking still goes through
+    /// `stopMonitorLink`, so the link authority stays the sole owner of link lifecycle.
+    func oversightInventory(includeLocation: Bool = true) async -> (
+        live: [DomainAgentSessionLinkInventoryItem],
+        persisted: [AgentSessionOversightIntent]
+    ) {
+        // Every live link's observer is a tracked observer endpoint or a current candidate.
+        let observers = Set(knownObserverEndpoints.map(\.sessionID))
+            .union(host?.agentSessionLinkCandidates(includeLocation: includeLocation).map(\.sessionID) ?? [])
+        let live = await authority.linkItems(forObservers: observers)
+        let persisted = await intentStore?.allIntents() ?? []
+        return (live, persisted)
+    }
+
     /// Durable oversight intent, installed by app composition.
     ///
     /// Deliberately not constructed here. The bridge is a process singleton, so a self-bootstrapping
     /// store would perform production Application Support I/O inside every focused test that builds a
     /// bridge. Until one is installed, Add and Stop still linearize by pair but persist nothing.
     private var intentStore: AgentSessionOversightIntentStore?
+    private var didFinishInitialIntentLoad = false
+    private var didSeedLaunchEntries = false
     /// Bounded automatic reauthorization of the launch snapshot. Created lazily so a bridge with no
     /// durable layer never allocates one.
     private var launchCoordinator: AgentSessionOversightLaunchCoordinator?
+    private var launchPreparedTargetIDs: Set<UUID> = []
+    private weak var launchPreparationWindowHost: (any PreparedAgentSessionRuntimeRegistry)?
+    var overseeWatchNow: @MainActor () -> Date = Date.init
+    #if DEBUG
+        var test_activeOverseeWatches = 0
+    #endif
     /// The single process-wide durable-oversight level every window renders.
     private var persistencePresentation = AgentSessionOversightPersistencePresentation.noDurableLayer
     /// Termination freeze. Set synchronously, before any async shutdown work, and never cleared:
@@ -1021,6 +1401,7 @@ final class AgentSessionLinkRuntimeBridge {
     /// Creator-scoped admission tickets. A settled target is the same slot as its active grant.
     private enum LaneCreationReservation { case pending, session(UUID) }
     private var laneCreationCapReservations: [UUID: [UUID: LaneCreationReservation]] = [:]
+    /// Versions reservations and exact activation-backed task membership, including outer compensation gaps.
     private var laneCreationCapGeneration: [UUID: UInt64] = [:]
     private var retiringTargets: Set<DomainAgentSessionLinkEndpointIdentity> = []
     /// One retirement lane per pair. Every durable removal for a pair — user Stop, launch
@@ -1044,6 +1425,11 @@ final class AgentSessionLinkRuntimeBridge {
     /// of resuming a backlog its previous incarnation collected under authority it no longer holds.
     private var passiveNoticesByObserver:
         [DomainAgentSessionLinkEndpointIdentity: AgentSessionLinkPassiveStatusNotices] = [:]
+    /// Read-only exact-incarnation count. No reducer, publication or receipt is created by a read.
+    func pendingAttentionOccurrenceCount(for endpoint: DomainAgentSessionLinkEndpointIdentity) -> Int {
+        passiveNoticesByObserver[endpoint]?.pendingAttentionOccurrenceCount ?? 0
+    }
+
     private var chains: [UUID: TargetPublicationChain] = [:]
     /// Never reset per target record. A re-installed chain therefore continues above any high-water
     /// mark a previous incarnation left behind, so its first publication is never rejected as stale.
@@ -1082,6 +1468,25 @@ final class AgentSessionLinkRuntimeBridge {
     private var changeFeedTask: Task<Void, Never>?
     private var inboundAdvertisementCountByTargetSession: [UUID: Int] = [:]
     private var refreshTask: Task<Void, Never>?
+    /// Derived UI inputs only. The coalesced authoritative refresh lane is the sole installer.
+    private var menuCatalog: DomainAgentSessionLinkPresentationSnapshot?
+    /// UI-only observer census shared by closed rows, never consulted by authority or Add.
+    /// Invalidation contract: every eligibility OR existence input must synchronously emit a
+    /// candidate-readiness change after mutation, or advance the authority revision. This includes
+    /// durable binding/incarnation, hydration, parentage, MCP control/origin, role policy, binding
+    /// transitions, deletion, closing windows and live-session removal. An async teardown hop or
+    /// a pre-mutation notification cannot substitute for the post-mutation presentation fence.
+    private struct SidebarObserverIndex {
+        let authorityRevision: UInt64
+        let eligibleEndpoints: Set<DomainAgentSessionLinkEndpointIdentity>
+        let eligibleCountBySession: [UUID: Int]
+    }
+
+    private var sidebarObserverIndex: SidebarObserverIndex?
+    private var projectedEndpoints: Set<DomainAgentSessionLinkEndpointIdentity> = []
+    private var candidateAvailabilityNotificationPending = false
+    /// Collapses readiness bursts into one queued settle.
+    private var candidatePresentationRefreshPending = false
     private var pendingRefreshScope: ProjectionRefreshScope?
     /// Exact target incarnations whose effective location label changed and whose observers still
     /// have to be repainted. Coalesced: a burst of worktree/branch/workspace edits costs one pass.
@@ -1091,8 +1496,63 @@ final class AgentSessionLinkRuntimeBridge {
     private var pendingMonitorObserverEndpoints: Set<DomainAgentSessionLinkEndpointIdentity> = []
     private var monitorProjectionRefreshTask: Task<Void, Never>?
     private var bindingChangeCancellable: AnyCancellable?
+    private var continuityChangeCancellable: AnyCancellable?
 
     #if DEBUG
+        var test_afterPresentationSnapshot: (@MainActor () async -> Void)?
+        var test_beforePassiveObservationSnapshot: (@MainActor (DomainAgentSessionLinkEndpointIdentity) async -> Void)?
+        var test_afterPassiveObservationSnapshot: (@MainActor (DomainAgentSessionLinkEndpointIdentity) async -> Void)?
+        var test_onPassiveSample: (@MainActor (AgentSessionLinkPassiveStatusNotices.Sample) -> Void)?
+
+        func test_pairedRunStatus(for endpoint: DomainAgentSessionLinkEndpointIdentity) async -> AgentSessionLinkPassiveStatusNotices.Status? {
+            guard let envelope = await authority.observationSnapshot(forTargetEndpoint: endpoint) else { return nil }
+            return .init(envelope.snapshot.status)
+        }
+
+        func test_pairedRunFacts(for endpoint: DomainAgentSessionLinkEndpointIdentity) async -> AgentRunQuietFacts? {
+            await authority.observationSnapshot(forTargetEndpoint: endpoint)?.runFacts
+        }
+
+        /// Deterministic completion supersession; no production suspension is added.
+        var test_afterTargetPublicationAcceptance: (@MainActor (UInt64) async -> Void)?
+        /// Opt-in whole facts-only fanout wall duration, including actor hops and coalescer wait.
+        var test_onFactsFanout: (@MainActor (Duration) -> Void)?
+
+        var test_afterMonitorProjection: (@MainActor () async -> Void)?
+        /// Fault injection for native tracking tests: hide coherent UI inputs without installing
+        /// another catalog or blocking AppKit's nested run loop on an async authority turn.
+        var test_menuCatalogUnavailable = false
+
+        /// True while any candidate-presentation work is queued or a sibling task (monitor
+        /// repaint, availability notification) is still outstanding.
+        private var test_presentationRefreshUnsettled: Bool {
+            candidatePresentationRefreshPending
+                || monitorProjectionRefreshTask != nil || candidateAvailabilityNotificationPending
+        }
+
+        /// Polls until presentation work is quiescent; returns false once `maxYields` polls are
+        /// spent. Polls also elapse while the monitor lane awaits the authority actor, so a bounded
+        /// call measures scheduling opportunities, not progress — keep budgets generous.
+        private func test_drainPresentationPipelines(maxYields: Int) async -> Bool {
+            var remainingYields = maxYields
+            while test_presentationRefreshUnsettled {
+                guard remainingYields > 0 else { return false }
+                remainingYields -= 1
+                await Task.yield()
+            }
+            return true
+        }
+
+        @discardableResult
+        func test_settleCandidateAvailabilityNotifications(maxYields: Int = .max) async -> Bool {
+            await test_drainPresentationPipelines(maxYields: maxYields)
+        }
+
+        func test_enqueueProjectionRefresh(sessionIDs: Set<UUID>) {
+            let scope = ProjectionRefreshScope.sessions(sessionIDs)
+            pendingRefreshScope = pendingRefreshScope?.merged(with: scope) ?? scope
+        }
+
         /// Runs after the terminal survivor authority hop, before release to the observer.
         var test_afterTerminalWaitSurvivorAuthorityValidation: (@MainActor () -> Void)?
         /// Parks managed prompt projection after authority validation and before release.
@@ -1102,6 +1562,9 @@ final class AgentSessionLinkRuntimeBridge {
         var test_beforeSynchronousSeed: (@MainActor () -> Void)?
 
         var test_beforeDurableIntentSettlement: (@MainActor (AgentSessionOversightIntent) async -> Void)?
+        var test_beforeLaunchAuditRevocation: (@MainActor () async -> Void)?
+        var test_afterDurableIntentRemoval: (@MainActor () async -> Void)?
+        var test_afterStopAdmission: (@MainActor () async -> Void)?
         /// Deterministic interleaving seam after activation is live and bookkeeping is installed, but
         /// before the post-activation deletion/token fence.
         var test_afterActivationBeforeDeletionFence: (@MainActor (AgentSessionOversightIntent) async -> Void)?
@@ -1115,8 +1578,26 @@ final class AgentSessionLinkRuntimeBridge {
         var test_afterRetireAuthorizationBeforeFence: (@MainActor () async -> Void)?
         /// Holds a claimed key before its first admission hop; replays must join this task.
         var test_afterLaneCreationClaim: (@MainActor () async -> Void)?
+        /// Parks bootstrap after route success, before its terminal no-link authority sample.
+        var test_afterBootstrapRouteValidation: (@MainActor () async -> Void)?
+        var test_afterTargetedLink: (@MainActor () async -> Void)?
+        var test_afterTargetedDelivery: (@MainActor () async -> Void)?
+        var test_beforeIntentBootstrap: (@MainActor () -> Void)?
+        /// Signals a linked-basis creation waiting for an exact bootstrap establishment to settle.
+        var test_beforeLaneCreationBootstrapSettlement: (@MainActor () -> Void)?
+        /// Emulates scheduling delay before the independent-grant actor hop and before its returned
+        /// value is consumed. Tests retain the real authority sample; neither seam replaces it.
+        var test_beforeLaneCreationIndependentGrantSample: (@MainActor (Set<DomainAgentSessionLinkEndpointIdentity>) async -> Void)?
+        var test_afterLaneCreationIndependentGrantSample: (@MainActor (DomainAgentSessionLinkGrant?) async -> Void)?
         var test_afterLaneCapInventoryBeforeRevision: (@MainActor () async -> Void)?
+        /// Emulates scheduling delay at the final cap-admission caller authorization hop.
+        var test_beforeLaneCapCallerValidation: (@MainActor () async -> Void)?
         var test_afterAddInsertionBeforeEstablishment: (@MainActor (AgentSessionOversightIntent) async -> Void)?
+        /// Deterministic interleaving seam inside the pair retirement lane, after persistence admission
+        /// and the Add's own precondition hops, immediately before the final pre-insert fence.
+        var test_beforeDurableAddInsert: (@MainActor (AgentSessionOversightIntent) async -> Void)?
+        /// Parks the exact entry owner after its mutation, before outer compensation/cap release.
+        var test_afterActivationBackedEstablishmentMutation: (@MainActor (AgentSessionOversightIntent, Bool) async -> Void)?
         /// Signals that an Add is waiting behind another complete establishment for the same
         /// semantic UUID pair. Tests use it instead of timing assumptions.
         var test_beforePairEstablishmentWait:
@@ -1136,23 +1617,65 @@ final class AgentSessionLinkRuntimeBridge {
             await ServerNetworkManager.shared.notifyToolListChangedForAgentSession(sessionID)
         },
         now: @escaping @Sendable () -> Date = { Date() },
-        restorePerfRecorder: any WorkspaceRestorePerfRecording = NoopWorkspaceRestorePerfRecorder()
+        restorePerfRecorder: any WorkspaceRestorePerfRecording = NoopWorkspaceRestorePerfRecorder(),
+        delegationScopes: DelegationScopeRuntime? = nil
     ) {
+        self.delegationScopes = delegationScopes ?? DelegationScopeRuntime(
+            persistenceMode: AppLaunchConfiguration.isUnitTestProcess ? .ephemeral : .requiresStore
+        )
         self.restorePerfRecorder = restorePerfRecorder
         self.authority = authority
         self.host = host
         self.toolAdvertisementInvalidator = toolAdvertisementInvalidator
         self.now = now
+        continuityChangeCancellable = NotificationCenter.default.publisher(for: .agentOverseerContinuityDidChange)
+            .sink { [weak self] _ in
+                Task { @MainActor [weak self] in await self?.refreshContinuityDiagnostics() }
+            }
+    }
+
+    /// Continuity notifications also observe a recovered initial read. Only the first ready snapshot
+    /// seeds the ordinary launch coordinator; later save notifications repaint diagnostics only.
+    private func refreshContinuityDiagnostics() async {
+        guard let intentStore, !isFrozenForTermination else { return }
+        if didFinishInitialIntentLoad, !didSeedLaunchEntries,
+           let load = await intentStore.readyLaunchLoad
+        {
+            let mode = await intentStore.persistenceMode
+            guard self.intentStore === intentStore, !isFrozenForTermination else { return }
+            seedLaunchEntriesIfNeeded(load, mode: mode, recovered: true)
+        }
+        let state = await intentStore.saveState
+        let detail = await intentStore.diagnostic
+        if state == "saved" {
+            persistencePresentation.availability = await intentStore.persistenceMode == .enabled ? .ready : .dormant
+            persistencePresentation.dismissWarnings(ids: ["oversight.continuity.save"])
+            if let detail { persistencePresentation.appendWarning(id: "oversight.continuity.recovery", message: detail) }
+        } else if state == "pending" {
+            persistencePresentation.availability = .saving
+        } else if state == "not_persisted" {
+            persistencePresentation.availability = .suppressed
+        } else {
+            persistencePresentation.availability = .blocked(detail ?? "Live links apply now; continuity saving is \(state), not durable or shared.")
+        }
+        publishPersistencePresentation()
     }
 
     // MARK: - Attachment
 
     func attach(host: AgentSessionLinkEndpointHost) {
+        if self.host !== host { invalidateMenuCatalog() }
         self.host = host
         AgentSessionLinkInvalidationSink.invalidateBinding = { [weak self] windowID, tabID, reason in
             guard let self else { return }
             Task { @MainActor in
                 await self.invalidateBinding(windowID: windowID, tabID: tabID, reason: reason)
+            }
+        }
+        AgentSessionLinkInvalidationSink.overseerActivationRetired = { [weak self] sessionID in
+            Task { @MainActor in
+                guard let self, !self.isFrozenForTermination else { return }
+                await self.invalidateToolAdvertisement(forObserverSession: sessionID)
             }
         }
         AgentSessionLinkCandidateReadinessSignal.onChange = { [weak self] in
@@ -1164,12 +1687,20 @@ final class AgentSessionLinkRuntimeBridge {
         AgentSessionLinkLocationInvalidationSink.refreshObservedTargets = { [weak self] workspaceID in
             self?.requestMonitorLocationRefreshForObservedTargets(inWorkspace: workspaceID)
         }
+        // Session removal cannot race unopened/restoring/blocked scope persistence. Before the
+        // first attach the production registry is closed; this predicate follows the existing scope
+        // runtime rather than duplicating its readiness state. Explicit ephemeral test bridges own
+        // no saved authority and must not leave a dead weak predicate in the process-global fixture.
+        // Suppressed production still has a requiresStore owner and remains fenced.
+        if delegationScopes.persistenceMode == .requiresStore {
+            AgentSessionDeletionRegistry.shared.installScopePersistenceAdmission(for: delegationScopes)
+        }
         // Awaited by the registry rather than spawned: the deleting caller must not proceed to
         // metadata cleanup, the next batch file, or view-model teardown while this UUID's grants are
         // still live and its saved rows still on disk.
-        AgentSessionDeletionRegistry.shared.commitObserver = { [weak self] sessionID in
+        AgentSessionDeletionRegistry.shared.commitObserver = { [weak self] sessionID, origin, fileRemoved in
             guard let self else { return }
-            await handleCommittedSessionDeletion(sessionID)
+            await handleCommittedSessionDeletion(sessionID, origin: origin, fileRemoved: fileRemoved)
             self.host?.agentSessionLinkForgetDeletedSubagent(sessionID)
         }
         AgentSessionDeletionRegistry.shared.changeObserver = { [weak self] in
@@ -1182,6 +1713,16 @@ final class AgentSessionLinkRuntimeBridge {
         // late window from losing all three; attach itself still restores nothing.
         host.agentSessionLinkPublishPersistencePresentation(persistencePresentation)
         noteTopologyMayHaveChanged()
+        Task { @MainActor [weak self] in
+            await self?.requestProjectionRefresh()
+        }
+    }
+
+    /// Qualifies passive row preparation without inventing an endpoint or accepting duplicate claims.
+    func canPrepareSidebarSession(_ descriptor: AgentSessionLinkComposeTabDescriptor) -> Bool {
+        guard !isFrozenForTermination, let host else { return false }
+        let claims = host.agentSessionLinkComposeTabDescriptors().filter { $0.sessionID == descriptor.sessionID }
+        return claims == [descriptor]
     }
 
     /// Subscribes to the authoritative persistent-binding seam.
@@ -1221,6 +1762,11 @@ final class AgentSessionLinkRuntimeBridge {
                     await invalidateToolAdvertisement(for: event)
                     await requestProjectionRefresh(scope(for: event))
                 case .revoked, .targetStateChanged, .draining, .shutdown:
+                    if event.kind == .targetStateChanged, let target = event.targetSessionID {
+                        // Preserve producer completion ordering before the ordinary event refresh.
+                        // The accepted snapshot and facts themselves already live atomically in authority.
+                        await chains[target]?.tail?.value
+                    }
                     await requestProjectionRefresh(scope(for: event))
                     await invalidateToolAdvertisement(for: event)
                 }
@@ -1239,10 +1785,9 @@ final class AgentSessionLinkRuntimeBridge {
             let observers = await authority.links(forTarget: targetSessionID).items.map(\.observerSessionID)
             return .sessions(Set(observers))
         case .activated, .revoked:
-            // Every target menu intersects live candidates with the authority-wide set of exact
-            // endpoints holding outbound grants. A membership change can cross an observer's 0↔1
-            // boundary and therefore change availability in otherwise unrelated target rows.
-            return .full
+            // Unlinked rows derive choices at opening. Only this pair needs authoritative writes;
+            // catalog-key removals (including unrelated notice eviction) are reconciled by the pass.
+            return .sessions(Set([event.observerSessionID, event.targetSessionID].compactMap(\.self)))
         case .draining, .shutdown:
             return .full
         }
@@ -1304,6 +1849,24 @@ final class AgentSessionLinkRuntimeBridge {
             await requestProjectionRefresh()
         }
 
+        func test_settleTargetPublications() async {
+            for chain in Array(chains.values) {
+                await chain.tail?.value
+            }
+        }
+
+        func test_refreshStatus(sessionIDs: Set<UUID>) async {
+            await requestProjectionRefresh(.sessions(sessionIDs))
+        }
+
+        func test_reinstallObservation(for candidate: AgentSessionLinkEndpointCandidate) {
+            installObservation(for: candidate, initialActivity: nil)
+        }
+
+        func test_sourcePublicationSequence(for sessionID: UUID) -> UInt64? {
+            nextSourcePublicationSequenceBySession[sessionID]
+        }
+
         /// Test seam: starts the authority change feed alone.
         ///
         /// `attach(host:)` also installs the process-wide invalidation sink and a Combine binding
@@ -1316,6 +1879,32 @@ final class AgentSessionLinkRuntimeBridge {
     #endif
 
     // MARK: - Durable intent store
+
+    private(set) var activityRecorder: AgentSessionLinkActivityRecorder?
+
+    func installActivityRecorder(_ recorder: AgentSessionLinkActivityRecorder) {
+        activityRecorder = recorder
+    }
+
+    func recordAcceptedWake(_ claim: AgentSessionLinkOutboundPromptClaim, at acceptedAt: Date) {
+        guard let activityRecorder, let passive = claim.passive else { return }
+        let links = passive.receipt.deliveredStatuses.map {
+            AgentSessionLinkActivityRecorder.Link(
+                id: $0.reference.linkID, generation: $0.reference.generation,
+                observer: claim.observerSessionID, target: $0.targetEndpoint.sessionID
+            )
+        } + passive.deliveredAttentionLinks.map {
+            AgentSessionLinkActivityRecorder.Link(
+                id: $0.reference.linkID, generation: $0.reference.generation,
+                observer: claim.observerSessionID, target: $0.targetSessionID
+            )
+        }
+        activityRecorder.record(.wake, links: links, at: acceptedAt)
+    }
+
+    private func recordInstruction(_ lease: DomainAgentSessionLinkLease, at acceptedAt: Date) {
+        activityRecorder?.record(.instruction, links: [lease.activityLink], at: acceptedAt)
+    }
 
     /// Installs (or clears) the durable intent store this process uses.
     ///
@@ -1333,7 +1922,18 @@ final class AgentSessionLinkRuntimeBridge {
     /// Deliberately independent of window-session restore. The manifest is loaded even when
     /// auto-restore is off — dormant intent must survive, not be silently discarded because the user
     /// turned window restoration off for one launch.
+    /// Restore consent continuity before any derived intent can attempt establishment.
+    func bootstrapContinuity(scopeStore: DelegationScopeStore, intentStore: AgentSessionOversightIntentStore) async {
+        await delegationScopes.bootstrap(store: scopeStore)
+        await bootstrapIntentStore(intentStore)
+    }
+
     func bootstrapIntentStore(_ store: AgentSessionOversightIntentStore) async {
+        guard !isFrozenForTermination else { return }
+        #if DEBUG
+            test_beforeIntentBootstrap?()
+        #endif
+        _ = await ensureScopedLinkConsent()
         guard !isFrozenForTermination else { return }
         intentStore = store
         let mode = await store.persistenceMode
@@ -1342,7 +1942,25 @@ final class AgentSessionLinkRuntimeBridge {
         // a launch worklist during shutdown.
         guard !isFrozenForTermination else { return }
         let result = await store.loadForLaunch()
-        guard !isFrozenForTermination else { return }
+        guard intentStore === store, !isFrozenForTermination else { return }
+        didFinishInitialIntentLoad = true
+        let outcome = switch result {
+        case .suppressed: 0
+        case .blocked: 1
+        case .ready: 2
+        }
+        var loadFields = ["recovered": 0, "outcome": outcome]
+        if case let .ready(load) = result {
+            loadFields["entries"] = load.tokenByPair.count
+            loadFields["repository_rows"] = load.repositoryRowCount
+            loadFields["invalid_rows"] = load.invalidRowCount
+        }
+        restorePerfRecorder.startupPhase(.oversightIntentLoad, fields: loadFields)
+        restorePerfRecorder.startupPhase(.oversightRestoreAdmission, fields: [
+            "persistence_enabled": mode.allowsAutomaticRestore ? 1 : 0,
+            "performs_io": mode.performsProductionFileIO ? 1 : 0,
+            "outer_admitted": host?.agentSessionLinkRestoreTopologyState().admitsAutomaticRestore == true ? 1 : 0
+        ])
         switch result {
         case .suppressed:
             persistencePresentation.availability = .suppressed
@@ -1358,12 +1976,29 @@ final class AgentSessionLinkRuntimeBridge {
                     message: AgentSessionOversightPersistenceCopy.quarantined
                 )
             }
-            launchCoordinatorIfNeeded().loadLaunchEntries(
-                load,
-                automaticRestoreEnabled: mode.allowsAutomaticRestore
-            )
+            seedLaunchEntriesIfNeeded(load, mode: mode, recovered: false)
         }
         publishPersistencePresentation()
+        noteTopologyMayHaveChanged()
+    }
+
+    private func seedLaunchEntriesIfNeeded(
+        _ load: AgentSessionOversightIntentReadyLoad,
+        mode: AgentSessionOversightPersistenceMode,
+        recovered: Bool
+    ) {
+        guard !didSeedLaunchEntries, !isFrozenForTermination else { return }
+        didSeedLaunchEntries = true
+        if recovered {
+            restorePerfRecorder.startupPhase(.oversightIntentLoad, fields: ["recovered": 1, "outcome": 2, "entries": load.tokenByPair.count, "repository_rows": load.repositoryRowCount, "invalid_rows": load.invalidRowCount])
+        }
+        let topology = host?.agentSessionLinkRestoreTopologyState()
+        restorePerfRecorder.startupPhase(.oversightRestoreAdmission, fields: [
+            "persistence_enabled": mode.allowsAutomaticRestore ? 1 : 0,
+            "performs_io": mode.performsProductionFileIO ? 1 : 0,
+            "outer_admitted": topology?.admitsAutomaticRestore == true ? 1 : 0
+        ])
+        launchCoordinatorIfNeeded().loadLaunchEntries(load, automaticRestoreEnabled: mode.allowsAutomaticRestore)
         noteTopologyMayHaveChanged()
     }
 
@@ -1422,7 +2057,9 @@ final class AgentSessionLinkRuntimeBridge {
     /// Called on attach, window registration/unregistration, restore-gate transitions, and discovery
     /// completion. The event never carries state; the coordinator always rereads the level snapshot.
     func noteTopologyMayHaveChanged() {
-        guard !isFrozenForTermination, let launchCoordinator else { return }
+        guard !isFrozenForTermination else { return }
+        requestCandidatePresentationRefresh()
+        guard let launchCoordinator else { return }
         if let host {
             launchCoordinator.updateTopologyState(host.agentSessionLinkRestoreTopologyState())
         }
@@ -1453,9 +2090,8 @@ final class AgentSessionLinkRuntimeBridge {
     /// exists to keep.
     private func auditObserverEligibility() async {
         guard !isFrozenForTermination, let host else { return }
-        let live = host.agentSessionLinkCandidates()
         for endpoint in knownObserverEndpoints {
-            guard let candidate = live.first(where: { $0.domainEndpoint == endpoint }) else { continue }
+            guard let candidate = host.agentSessionLinkCandidate(for: endpoint, includeLocation: false) else { continue }
             guard AgentSessionLinkEndpointEligibility.observerOperationEligibility(
                 candidate.eligibilityInput,
                 roleAllowsOutboundMonitoring: candidate.roleAllowsOutboundMonitoring
@@ -1485,6 +2121,10 @@ final class AgentSessionLinkRuntimeBridge {
             launchCoordinator?.reservationStartCount ?? 0
         }
 
+        func test_launchRefusedEstablishmentCount(for pair: AgentSessionOversightIntent) -> Int {
+            launchCoordinator?.refusedEstablishmentCount(for: pair) ?? 0
+        }
+
         /// Test seam: runs the eager observer-eligibility audit synchronously.
         ///
         /// `noteCandidateReadinessChanged()` fires it from a detached task because its callers are
@@ -1494,20 +2134,11 @@ final class AgentSessionLinkRuntimeBridge {
         }
     #endif
 
-    /// Classifies whether persistence currently admits a mutation.
-    ///
-    /// `loadForLaunch()` is idempotent and reports the settled classification, so Add and Stop both
-    /// observe exactly what the launch load decided rather than re-reading the file.
-    private func intentPersistenceAdmission() async -> IntentPersistenceAdmission {
+    /// Live admission never opens or awaits the continuity database. Bootstrap/background save
+    /// notifications own diagnostics; a stalled file cannot delay a real user-approved task.
+    private func intentContinuityLookup() -> IntentContinuityLookup {
         guard let intentStore else { return .noDurableLayer }
-        switch await intentStore.loadForLaunch() {
-        case .ready:
-            return .available(intentStore)
-        case .suppressed:
-            return .refused(AgentSessionOversightPersistenceCopy.suppressedLaunch)
-        case let .blocked(reason):
-            return .refused(AgentSessionOversightPersistenceCopy.message(for: reason))
-        }
+        return .available(intentStore)
     }
 
     /// Whether this establishment's durable token is still the current one for its pair.
@@ -1566,12 +2197,24 @@ final class AgentSessionLinkRuntimeBridge {
     /// oversight, not tear it down one window-close notification at a time.
     func freezeForTermination() {
         guard !isFrozenForTermination else { return }
+        ServerNetworkManager.catalogAdvertisementDidChange()
         isFrozenForTermination = true
+        // The deletion registry owns reported per-session removals. Closing its admission and
+        // checking both disk attempts and commit callbacks in this same MainActor turn proves that
+        // no later reported removal can invalidate a clean scope seal. If anything is pending, leave the
+        // scope document open and require fresh approval next launch. Ephemeral fixtures have no
+        // scope document to seal and must not freeze the process-global deletion fixture.
+        let mayRestoreScopes = delegationScopes.availability == .ready
+            && AgentSessionDeletionRegistry.shared.freezeNewDeletionAdmissionForTermination()
+        delegationScopes.freezeForTermination(allowRestoration: mayRestoreScopes)
         // Presentation-only work is dropped rather than drained: a queued projection repaint has no
         // durable or agent-visible consequence, so nothing about quitting has to wait for it.
         pendingMonitorTargetEndpoints.removeAll()
         pendingMonitorObserverEndpoints.removeAll()
         monitorSeenByReference.removeAll()
+        menuCatalog = nil
+        sidebarObserverIndex = nil
+        projectedEndpoints.removeAll()
         // Queued sends die with the process by design. They are pre-authorization for a delivery the
         // user is not present for, and quitting ends the turn that authorized them; nothing about a
         // queued message is expected back next launch.
@@ -1600,7 +2243,7 @@ final class AgentSessionLinkRuntimeBridge {
     ///
     /// The deadline is total and the losing branch is never awaited: a transaction stuck behind a
     /// hung filesystem must not hold up quit. Anything unsettled is logged as a count and abandoned;
-    /// the write-through store means every *reported* Add or Stop is already durable.
+    /// live action results and continuity-save acknowledgement are reported separately.
     func settleIntentTransactions(
         deadlineSeconds: TimeInterval = AgentSessionLinkRuntimeBridge.defaultIntentSettlementSeconds
     ) async {
@@ -1625,8 +2268,8 @@ final class AgentSessionLinkRuntimeBridge {
             reachedDeadline = !cleanupSettled
         }
         if !reachedDeadline {
-            // Write-through, so this is a linearization point rather than a flush: it only confirms
-            // that every operation registered before it crossed the store actor.
+            // Await the current outbox attempt. A failed save remains observable and is not
+            // represented as durable; do not hold quit open for an unbounded retry loop.
             let barrierSettled = await withinDeadline(deadline) { [weak self] in
                 await self?.intentStore?.serializationBarrier()
             }
@@ -1674,8 +2317,8 @@ final class AgentSessionLinkRuntimeBridge {
     /// Runs one shutdown phase, abandoning it when the total deadline elapses first.
     ///
     /// The losing branch is never awaited and never structurally joined: a phase stuck behind a hung
-    /// filesystem must not hold up quit, and the write-through store means everything already
-    /// reported to the user is already durable.
+    /// filesystem must not hold up quit. Only acknowledged row commits are durable; a successful
+    /// live decision by itself is not a continuity-save acknowledgement.
     ///
     /// - Returns: `false` when the deadline elapsed before the phase completed.
     private func withinDeadline(
@@ -1686,7 +2329,7 @@ final class AgentSessionLinkRuntimeBridge {
         guard remaining > 0 else { return false }
         var timeout: Task<Void, Never>?
         let completed = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
-            let gate = ShutdownPhaseGate(continuation)
+            let gate = TransactionSettlementGate(continuation)
             timeout = Task { @MainActor in
                 do {
                     try await Task.sleep(nanoseconds: UInt64(remaining * 1_000_000_000))
@@ -1730,7 +2373,7 @@ final class AgentSessionLinkRuntimeBridge {
     enum DurableIntentPolicy: Equatable {
         /// Quitting. The relationship is expected back next launch.
         case preserveIntent
-        /// Any ordinary lifecycle end. v1 creates no invisible dormant subscriptions.
+        /// Default lifecycle cleanup; exact captured close ownership may override settlement.
         case removeIntent
     }
 
@@ -1776,14 +2419,20 @@ final class AgentSessionLinkRuntimeBridge {
                 linkID: notice.linkID,
                 generation: notice.generation
             )
+            let activityLink = AgentSessionLinkActivityRecorder.Link(
+                id: notice.linkID, generation: notice.generation,
+                observer: notice.observerSessionID, target: notice.targetSessionID
+            )
             // Read from the caller's *pre-hop* capture, never from the mutable table. Every
             // invalidation entry point crosses at least one reentrant actor hop before it gets here,
             // and a concurrent Stop, re-add, or rebind can remove or replace this reference's
             // bookkeeping in that window — leaving this owner to either skip its own removal or act
             // on a mapping newer work installed.
             let bookkeeping = capturedBookkeeping[reference]
-            if let bookkeeping, bookkeepingByReference[reference] == bookkeeping {
-                bookkeepingByReference.removeValue(forKey: reference)
+            defer {
+                if let bookkeeping, bookkeepingByReference[reference] == bookkeeping {
+                    bookkeepingByReference.removeValue(forKey: reference)
+                }
             }
             guard let bookkeeping else { continue }
             guard Self.durableIntentPolicy(for: notice.reason) == .removeIntent else { continue }
@@ -1805,13 +2454,31 @@ final class AgentSessionLinkRuntimeBridge {
             // The authority hop happened before this method. Entering the same pair lane Add holds
             // prevents a later reassertion from interleaving with the write; the assertion generation
             // compares out a reassertion that already completed during that authority hop.
-            let receipt = await withPairRetirementLane(bookkeeping.pair) {
-                await intentStore.remove(
+            let receipt: AgentSessionOversightIntentMutationReceipt? = await withPairRetirementLane(bookkeeping.pair) {
+                guard !self.preservesClose(reference, bookkeeping: bookkeeping, reason: notice.reason) else { return nil }
+                // Submitted removal cannot be retracted: end close-capture eligibility before the hop.
+                if self.bookkeepingByReference[reference] == bookkeeping {
+                    self.bookkeepingByReference.removeValue(forKey: reference)
+                }
+                let receipt = await intentStore.remove(
                     bookkeeping.pair,
                     ifCurrent: token,
                     assertedAt: bookkeeping.assertionGeneration
                 )
+                switch receipt.outcome {
+                case .applied, .unchanged, .absent:
+                    self.activityRecorder?.retire(activityLink)
+                case .tokenMismatch, .writeFailed, .blocked:
+                    break
+                }
+                #if DEBUG
+                    await self.test_afterDurableIntentRemoval?()
+                #endif
+                return receipt
             }
+            guard let receipt,
+                  !preservesClose(reference, bookkeeping: bookkeeping, reason: notice.reason)
+            else { continue }
             switch receipt.outcome {
             case .applied, .unchanged, .absent:
                 launchCoordinator?.noteRevocation(
@@ -1826,22 +2493,47 @@ final class AgentSessionLinkRuntimeBridge {
             case .writeFailed, .blocked:
                 // Authority stays revoked. The saved row survives and may be restored next launch, so
                 // the user is told rather than left with a silent inconsistency.
-                launchCoordinator?.noteRevocation(
-                    pair: bookkeeping.pair,
-                    assertedAt: bookkeeping.assertionGeneration,
-                    preservesIntent: false
-                )
-                launchCoordinatorIfNeeded().noteCleanupPending(
-                    pair: bookkeeping.pair,
-                    token: token,
-                    assertedAt: bookkeeping.assertionGeneration
-                )
-                reportPersistenceWarning(
-                    id: AgentSessionOversightWarningID.cleanupFailed,
-                    message: AgentSessionOversightPersistenceCopy.automaticCleanupFailed
-                )
+                queueFailedIntentCleanup(bookkeeping)
             }
         }
+    }
+
+    private func queueFailedIntentCleanup(_ bookkeeping: ReferenceBookkeeping) {
+        guard let token = bookkeeping.token else { return }
+        launchCoordinatorIfNeeded().noteCleanupPending(
+            pair: bookkeeping.pair, token: token, assertedAt: bookkeeping.assertionGeneration
+        )
+        reportPersistenceWarning(
+            id: AgentSessionOversightWarningID.cleanupFailed,
+            message: AgentSessionOversightPersistenceCopy.automaticCleanupFailed
+        )
+    }
+
+    func noteOversightWindowClosing(windowID: Int) {
+        guard !isFrozenForTermination else { return }
+        for (reference, bookkeeping) in bookkeepingByReference {
+            let closing = [bookkeeping.observerEndpoint, bookkeeping.targetEndpoint]
+                .filter { $0.windowID == windowID }
+            guard !closing.isEmpty, let token = bookkeeping.token,
+                  let generation = bookkeeping.assertionGeneration
+            else { continue }
+            launchCoordinatorIfNeeded().noteWindowClose(
+                pair: bookkeeping.pair, token: token, assertedAt: generation,
+                reference: reference
+            )
+        }
+    }
+
+    private func preservesClose(
+        _ reference: DomainAgentSessionLinkReference,
+        bookkeeping: ReferenceBookkeeping,
+        reason: DomainAgentSessionLinkRevocationReason
+    ) -> Bool {
+        reason != .userRequested && reason != .sessionDeleted
+            && launchCoordinator?.preservesClosedReference(
+                reference, pair: bookkeeping.pair, token: bookkeeping.token,
+                assertedAt: bookkeeping.assertionGeneration
+            ) == true
     }
 
     // MARK: - Durable deletion fence
@@ -1852,7 +2544,12 @@ final class AgentSessionLinkRuntimeBridge {
     /// of that UUID in any window may still be read through a grant. Only then is durable intent
     /// removed, and a disk failure there is recorded as a warning rather than pretending the deletion
     /// rolled back.
-    private func handleCommittedSessionDeletion(_ sessionID: UUID) async {
+    private func handleCommittedSessionDeletion(_ sessionID: UUID, origin: AgentSessionDeletionOrigin, fileRemoved: Bool?) async {
+        creatorNames.remove(sessionID)
+        host?.agentSessionLinkPublishCreatorNames(creatorNames.snapshot)
+        // Revoke synchronously before the first suspension. The deletion registry retains its
+        // commit task through this callback, so an overlapping quit cannot seal stale scope intent.
+        delegationScopes.revokeAll(involving: sessionID, origin: origin, fileRemoved: fileRemoved)
         await invalidateSession(sessionID, reason: .sessionDeleted)
         guard !isFrozenForTermination, let intentStore else { return }
         // `removeAll` snapshots every attempted current token and assertion generation in the same
@@ -2018,7 +2715,8 @@ final class AgentSessionLinkRuntimeBridge {
         token: AgentSessionOversightIntentToken?,
         assertedAt generation: UInt64?,
         proof: AgentSessionOversightRestorationProof? = nil,
-        expectedEndpoints: AddEndpointExpectations = AddEndpointExpectations(observer: nil, target: nil)
+        expectedEndpoints: AddEndpointExpectations = AddEndpointExpectations(observer: nil, target: nil),
+        preservingActivity: Bool
     ) async -> EstablishmentResult {
         let key = EstablishmentKey(
             pair: pair,
@@ -2039,11 +2737,15 @@ final class AgentSessionLinkRuntimeBridge {
             )
             // Same-token explicit assertions join one establishment. Adopt the newer assertion only
             // after the older task finished writing its bookkeeping, so it cannot overwrite us.
-            if result.outcome.failureMessage == nil, let reference = result.reference {
+            if result.outcome.failureMessage == nil, let reference = result.reference,
+               let observerEndpoint = result.observerEndpoint, let targetEndpoint = result.targetEndpoint
+            {
                 bookkeepingByReference[reference] = ReferenceBookkeeping(
                     pair: pair,
                     token: token,
-                    assertionGeneration: generation
+                    assertionGeneration: generation,
+                    observerEndpoint: observerEndpoint,
+                    targetEndpoint: targetEndpoint
                 )
             }
             return result
@@ -2061,7 +2763,15 @@ final class AgentSessionLinkRuntimeBridge {
             )
         }
         establishmentTasks[key] = task
+        // Membership must advance the sample witness before any suspension, independently of
+        // the earlier cap admission/target assignment and the later outer compensation/defer.
+        if expectedEndpoints.laneCreationActivation != nil {
+            laneCreationCapGeneration[pair.observerSessionID, default: 0] &+= 1
+        }
         #if DEBUG
+            if expectedEndpoints.laneCreationActivation != nil {
+                await test_afterActivationBackedEstablishmentMutation?(pair, true)
+            }
             logPairLane(pair: pair, outcome: "inserted")
         #endif
         let outcome = await validateCompletedEstablishment(
@@ -2072,8 +2782,27 @@ final class AgentSessionLinkRuntimeBridge {
             expectedEndpoints: expectedEndpoints,
             preserveOnExpectationMismatch: false
         )
+        if case .added = outcome.outcome, let reference = outcome.reference {
+            activityRecorder?.bind(
+                .init(
+                    id: reference.linkID,
+                    generation: reference.generation,
+                    observer: pair.observerSessionID,
+                    target: pair.targetSessionID
+                ),
+                preservingHistory: preservingActivity
+            )
+        }
         if establishmentTasks[key] == task {
             establishmentTasks.removeValue(forKey: key)
+            if expectedEndpoints.laneCreationActivation != nil {
+                laneCreationCapGeneration[pair.observerSessionID, default: 0] &+= 1
+            }
+            #if DEBUG
+                if expectedEndpoints.laneCreationActivation != nil {
+                    await test_afterActivationBackedEstablishmentMutation?(pair, false)
+                }
+            #endif
         }
         return outcome
     }
@@ -2242,6 +2971,8 @@ final class AgentSessionLinkRuntimeBridge {
     /// least one outbound link. The same authority that projects the menu enforces the precondition
     /// again at reservation and activation, closing a stale-menu race without preventing other
     /// surfaces from creating an observer's first link.
+    ///
+    /// For "Link overseer" menu picks — that list only offers active observers.
     func addSidebarMonitorLink(
         observerEndpoint: DomainAgentSessionLinkEndpointIdentity,
         targetEndpoint: DomainAgentSessionLinkEndpointIdentity
@@ -2254,6 +2985,32 @@ final class AgentSessionLinkRuntimeBridge {
             expectedObserverEndpoint: observerEndpoint,
             expectedTargetEndpoint: targetEndpoint,
             requiresExistingOutboundLink: true
+        )
+    }
+
+    /// Exact endpoint Add on behalf of a delegated `session_admin link`.
+    ///
+    /// Same shared durable core as every other Add; the delegated authority is re-proved at each of
+    /// its commit points (see `AgentSessionLinkDelegatedAddAuthorization`), so a scope revoked or a
+    /// membership lost while the transaction is suspended fails closed instead of leaving a durable
+    /// managed link behind.
+    func addDelegatedMonitorLink(
+        observerEndpoint: DomainAgentSessionLinkEndpointIdentity,
+        targetEndpoint: DomainAgentSessionLinkEndpointIdentity,
+        authorization: AgentSessionLinkDelegatedAddAuthorization
+    ) async -> AgentMonitorAddOutcome {
+        await addMonitorLink(
+            pair: AgentSessionOversightIntent(
+                observerSessionID: observerEndpoint.sessionID,
+                targetSessionID: targetEndpoint.sessionID,
+                sourceScopeID: authorization.sourceScopeID
+            ),
+            expectedEndpoints: AddEndpointExpectations(
+                observer: observerEndpoint,
+                target: targetEndpoint,
+                delegatedAuthorization: authorization
+            ),
+            proof: nil
         )
     }
 
@@ -2276,7 +3033,15 @@ final class AgentSessionLinkRuntimeBridge {
             requiresExistingOutboundLink: requiresExistingOutboundLink,
             requiresExistingDirectLink: requiresExistingDirectLink
         )
-        return await withPairEstablishmentLane(pair) { [weak self] in
+        return await addMonitorLink(pair: pair, expectedEndpoints: expectedEndpoints, proof: proof)
+    }
+
+    private func addMonitorLink(
+        pair: AgentSessionOversightIntent,
+        expectedEndpoints: AddEndpointExpectations,
+        proof: AgentSessionOversightRestorationProof?
+    ) async -> AgentMonitorAddOutcome {
+        await withPairEstablishmentLane(pair) { [weak self] in
             guard let self else {
                 return .rejected(message: Self.unavailableMessage)
             }
@@ -2293,11 +3058,15 @@ final class AgentSessionLinkRuntimeBridge {
         expectedEndpoints: AddEndpointExpectations,
         proof: AgentSessionOversightRestorationProof?
     ) async -> AgentMonitorAddOutcome {
+        var pair = pair
         guard host != nil else { return .rejected(message: Self.unavailableMessage) }
         guard !isFrozenForTermination else {
             return .rejected(message: AgentSessionOversightPersistenceCopy.shutdownBeforeInsert)
         }
         guard pair.observerSessionID != pair.targetSessionID else { return .failed(.selfMonitor) }
+        if pair.sourceScopeID != nil, await !ensureScopedLinkConsent() {
+            return .rejected(message: "source_scope_unavailable: The exact-target decision owner is unavailable. Call session_admin scope_status; nothing was linked.")
+        }
         if isRetiringEndpoint(in: pair) { return .failed(.closing) }
         // A deleted transcript is not an oversight endpoint, however live its tab still looks: the
         // view-model teardown that removes it from the candidate sweep runs several awaits after the
@@ -2306,17 +3075,21 @@ final class AgentSessionLinkRuntimeBridge {
 
         let transaction = registerTransaction()
         defer { finishTransaction(transaction) }
+        let active = await authority.links(forObserver: pair.observerSessionID)
+        let matching = active.items.filter { $0.targetSessionID == pair.targetSessionID }
+        if matching.count == 1, let existing = matching.first {
+            // Reassertion never changes an already-active grant's consent provenance.
+            pair = AgentSessionOversightIntent(
+                observerSessionID: pair.observerSessionID, targetSessionID: pair.targetSessionID,
+                sourceScopeID: existing.sourceScopeID
+            )
+        }
 
-        let store: AgentSessionOversightIntentStore?
-        switch await intentPersistenceAdmission() {
+        let store: AgentSessionOversightIntentStore? = switch intentContinuityLookup() {
         case .noDurableLayer:
-            store = nil
+            nil
         case let .available(value):
-            store = value
-        case let .refused(message):
-            // Persistence failure blocks the action outright: a session-only link that silently
-            // disappears on the next launch is worse than a refusal the user can act on.
-            return .rejected(message: message)
+            value
         }
 
         // Token B may not reserve until token A's removal and establishment have settled, and the
@@ -2361,6 +3134,13 @@ final class AgentSessionLinkRuntimeBridge {
                       await authority.hasActiveLink(endpoint: observerEndpoint)
                 else { return .refused(.failed(.closing)) }
             }
+            #if DEBUG
+                await test_beforeDurableAddInsert?(pair)
+            #endif
+            // Last fence before anything durable is written; no suspension follows it before the insert.
+            guard !expectedEndpoints.requiresLiveRecheck || liveCandidatesStillMatch(expectedEndpoints, pair: pair) else {
+                return .refused(.failed(.rebinding))
+            }
             guard let store else {
                 return .inserted(
                     token: nil,
@@ -2369,6 +3149,12 @@ final class AgentSessionLinkRuntimeBridge {
                 )
             }
             let receipt = await store.insert(pair)
+            if !receipt.isDurable {
+                persistencePresentation.availability = receipt.saveState == "pending" ? .saving
+                    : receipt.saveState == "not_persisted" ? .suppressed
+                    : .blocked(receipt.saveError ?? "Live link applied; continuity saving failed. It is not durable or shared.")
+                publishPersistencePresentation()
+            }
             switch receipt.outcome {
             case .applied, .unchanged:
                 // Idempotent: an existing pair reuses its token rather than superseding it, so an
@@ -2381,18 +3167,29 @@ final class AgentSessionLinkRuntimeBridge {
                 #if DEBUG
                     if receipt.outcome == .unchanged { logPairLane(pair: pair, outcome: "reused") }
                 #endif
+                // A delegated Add reasserting a row that still owes a cleanup (the user stopped it but
+                // the removal failed to write) only counts as a reassertion once it is established:
+                // its scope authority can still end, and retiring the cleanup now would keep the row
+                // the user stopped. The bumped assertion generation already fences Retry out of this
+                // row until the outcome is settled below.
+                let defersCleanupReassertion = expectedEndpoints.delegatedAuthorization != nil
+                    && receipt.outcome == .unchanged
+                    && launchCoordinator?.pendingCleanupToken(for: pair) == token
                 // Retires any failed automatic cleanup for this pair, still holding the lane: the
                 // user has reasserted it, so neither a queued **Retry saving** nor a launch
                 // retirement may delete what they just recreated.
-                launchCoordinator?.noteInteractiveTokenChange(
-                    pair: pair,
-                    token: token,
-                    assertedAt: assertionGeneration
-                )
+                if !defersCleanupReassertion {
+                    launchCoordinator?.noteInteractiveTokenChange(
+                        pair: pair,
+                        token: token,
+                        assertedAt: assertionGeneration
+                    )
+                }
                 return .inserted(
                     token: token,
                     assertionGeneration: assertionGeneration,
-                    insertedDurableIntent: receipt.outcome == .applied
+                    insertedDurableIntent: receipt.outcome == .applied,
+                    defersCleanupReassertion: defersCleanupReassertion
                 )
             case .writeFailed:
                 return .refused(.rejected(message: AgentSessionOversightPersistenceCopy.addWriteFailed))
@@ -2403,13 +3200,15 @@ final class AgentSessionLinkRuntimeBridge {
         let token: AgentSessionOversightIntentToken?
         let assertionGeneration: UInt64?
         let insertedDurableIntent: Bool
+        let defersCleanupReassertion: Bool
         switch insertion {
         case let .refused(refusal):
             return refusal
-        case let .inserted(value, generation, inserted):
+        case let .inserted(value, generation, inserted, defers):
             token = value
             assertionGeneration = generation
             insertedDurableIntent = inserted
+            defersCleanupReassertion = defers
         }
 
         // The insert is committed. A freeze that lands now preserves the token for the next launch
@@ -2428,9 +3227,21 @@ final class AgentSessionLinkRuntimeBridge {
             token: token,
             assertedAt: assertionGeneration,
             proof: proof,
-            expectedEndpoints: expectedEndpoints
+            expectedEndpoints: expectedEndpoints,
+            preservingActivity: token != nil && !insertedDurableIntent
         )
         let outcome = establishment.outcome
+        // Settles a deferred delegated reassertion: an established link retires the pending cleanup
+        // exactly as an interactive Add does; a failed one moves that cleanup onto the generation this
+        // insert asserted, so **Retry saving** still removes the row the user stopped.
+        if defersCleanupReassertion, let token {
+            if outcome.failureMessage == nil {
+                launchCoordinator?.noteInteractiveTokenChange(pair: pair, token: token, assertedAt: assertionGeneration)
+            } else {
+                launchCoordinator?.noteCleanupPending(pair: pair, token: token, assertedAt: assertionGeneration)
+            }
+            publishPersistencePresentation()
+        }
         guard !establishment.preservesDurableIntentOnFailure else { return outcome }
         // An idempotent `.unchanged` insertion reasserted a row that predates this attempt. A later
         // transient resolution failure must never compensate that existing durable relationship away.
@@ -2551,9 +3362,9 @@ final class AgentSessionLinkRuntimeBridge {
                 endpoint: childEndpoint,
                 candidates: candidates
             ) != nil,
-                case let .success(target) = AgentSessionLinkEndpointResolver.resolve(
-                    sessionID: frozen.sessionID,
-                    candidates: candidates
+                case let .success(target) = resolveAddCandidate(
+                    sessionID: frozen.sessionID, expectedEndpoint: nil,
+                    candidates: candidates, observerSessionID: childEndpoint.sessionID
                 ),
                 target.domainEndpoint == expectedTargetEndpoint
             else {
@@ -2607,7 +3418,8 @@ final class AgentSessionLinkRuntimeBridge {
         case inserted(
             token: AgentSessionOversightIntentToken?,
             assertionGeneration: UInt64?,
-            insertedDurableIntent: Bool
+            insertedDurableIntent: Bool,
+            defersCleanupReassertion: Bool = false
         )
         case refused(AgentMonitorAddOutcome)
     }
@@ -2639,25 +3451,42 @@ final class AgentSessionLinkRuntimeBridge {
     /// callers may select one presented incarnation from that ambiguous set, but only when the full
     /// endpoint identity still exists exactly once and remains target-eligible. A same-UUID
     /// replacement therefore reports rebinding instead of being silently adopted.
+    /// Re-sampled at each endpoint/commit fence, including after full access is switched off.
+    /// This is eligibility only; the ordinary scope/link authority still authorizes every effect.
+    func targetResolveFailure(
+        for candidate: AgentSessionLinkEndpointCandidate, observerSessionID: UUID?
+    ) -> AgentSessionLinkResolveFailure? {
+        guard let observerSessionID else {
+            return AgentSessionLinkEndpointEligibility.targetResolveFailure(for: candidate)
+        }
+        let approved = delegationScopes.authorization.permitsChildLinkTarget(
+            observerSessionID: observerSessionID, targetSessionID: candidate.sessionID
+        )
+        return AgentSessionLinkEndpointEligibility.targetResolveFailure(
+            for: candidate, observerSessionID: observerSessionID, permitsChildTarget: approved
+        )
+    }
+
     private func resolveAddCandidate(
         sessionID: UUID,
         expectedEndpoint: DomainAgentSessionLinkEndpointIdentity?,
-        candidates: [AgentSessionLinkEndpointCandidate]
+        candidates: [AgentSessionLinkEndpointCandidate],
+        observerSessionID: UUID? = nil
     ) -> Result<AgentSessionLinkEndpointCandidate, AgentSessionLinkResolveFailure> {
-        guard let expectedEndpoint else {
-            return AgentSessionLinkEndpointResolver.resolve(
-                sessionID: sessionID,
-                candidates: candidates
-            )
+        let matches = candidates.filter { $0.sessionID == sessionID }
+        guard !matches.isEmpty else { return .failure(.notFound) }
+        let match: AgentSessionLinkEndpointCandidate
+        if let expectedEndpoint {
+            guard expectedEndpoint.sessionID == sessionID else { return .failure(.rebinding) }
+            let exact = matches.filter { $0.domainEndpoint == expectedEndpoint }
+            guard !exact.isEmpty else { return .failure(.rebinding) }
+            guard exact.count == 1 else { return .failure(.ambiguous) }
+            match = exact[0]
+        } else {
+            guard matches.count == 1 else { return .failure(.ambiguous) }
+            match = matches[0]
         }
-        guard expectedEndpoint.sessionID == sessionID else { return .failure(.rebinding) }
-        let sessionMatches = candidates.filter { $0.sessionID == sessionID }
-        guard !sessionMatches.isEmpty else { return .failure(.notFound) }
-        let exactMatches = sessionMatches.filter { $0.domainEndpoint == expectedEndpoint }
-        guard !exactMatches.isEmpty else { return .failure(.rebinding) }
-        guard exactMatches.count == 1 else { return .failure(.ambiguous) }
-        let match = exactMatches[0]
-        if let failure = AgentSessionLinkEndpointEligibility.targetResolveFailure(for: match) {
+        if let failure = targetResolveFailure(for: match, observerSessionID: observerSessionID) {
             return .failure(failure)
         }
         return .success(match)
@@ -2692,17 +3521,15 @@ final class AgentSessionLinkRuntimeBridge {
         switch resolveAddCandidate(
             sessionID: pair.targetSessionID,
             expectedEndpoint: expectedEndpoints.target,
-            candidates: candidates
+            candidates: candidates,
+            observerSessionID: pair.observerSessionID
         ) {
         case let .success(resolved):
             target = resolved
         case let .failure(failure):
             return .failed(failure)
         }
-        guard expectedEndpoints.matches(
-            observer: observer.domainEndpoint,
-            target: target.domainEndpoint
-        ) else {
+        guard liveCandidatesMatch(expectedEndpoints, pair: pair, candidates: [observer, target]) else {
             return .failed(.rebinding)
         }
         return nil
@@ -2727,10 +3554,9 @@ final class AgentSessionLinkRuntimeBridge {
     /// link is ever visible in an uninitialized state.
     /// - Parameter proof: the exact incarnations and binding-qualified hydration outcomes an
     ///   automatic restoration was classified against, or `nil` for a manual Add. Restoration adds
-    ///   this precondition on top of the shared path rather than beside it: the resolver deliberately
-    ///   gates on the legacy `hasLoadedPersistedState` latch, which is also true for a missing
-    ///   payload, a superseded revision, and a thrown load error, so re-deriving readiness here would
-    ///   authorize exactly the state the proof exists to exclude.
+    ///   this precondition on top of the shared path rather than beside it. Compare a unique raw
+    ///   candidate pair before eligibility so a superseded hydration proof retains its typed drift
+    ///   outcome instead of being relabeled as a generic loading refusal.
     private func performFreshEstablishment(
         pair: AgentSessionOversightIntent,
         token: AgentSessionOversightIntentToken?,
@@ -2755,7 +3581,20 @@ final class AgentSessionLinkRuntimeBridge {
         let observerSessionID = pair.observerSessionID
         let targetSessionID = pair.targetSessionID
 
-        let candidates = host.agentSessionLinkCandidates()
+        let candidates = host.agentSessionLinkCandidates(
+            forSessionIDs: [observerSessionID, targetSessionID], includeLocation: true
+        ).values.flatMap(\.self)
+        if let proof, proof.requireObserverAuthoritative {
+            let observers = candidates.filter { $0.sessionID == observerSessionID }
+            let targets = candidates.filter { $0.sessionID == targetSessionID }
+            if observers.count == 1, targets.count == 1,
+               !proof.matches(observer: observers[0], target: targets[0])
+            {
+                // Preserve the restoration drift classification before readiness-aware resolution
+                // rejects either endpoint. Missing and duplicate candidates keep resolver semantics.
+                return EstablishmentResult(outcome: .failed(.rebinding))
+            }
+        }
         let observer: AgentSessionLinkEndpointCandidate
         switch resolveAddCandidate(
             sessionID: observerSessionID,
@@ -2781,7 +3620,8 @@ final class AgentSessionLinkRuntimeBridge {
         switch resolveAddCandidate(
             sessionID: targetSessionID,
             expectedEndpoint: expectedEndpoints.target,
-            candidates: candidates
+            candidates: candidates,
+            observerSessionID: observerSessionID
         ) {
         case let .success(resolved):
             target = resolved
@@ -2818,7 +3658,7 @@ final class AgentSessionLinkRuntimeBridge {
         let observerEndpoint = observer.domainEndpoint
         let targetEndpoint = target.domainEndpoint
         // Exact callers add one more incarnation fence immediately before reservation. Ordinary
-        // Add/restoration pass no expectations and retain their existing candidate-read count.
+        // Add/restoration retain the UUID-unique initial resolution above.
         if !expectedEndpoints.isEmpty,
            !liveCandidatesStillMatch(expectedEndpoints, pair: pair)
         {
@@ -2831,7 +3671,8 @@ final class AgentSessionLinkRuntimeBridge {
             observer: observerEndpoint,
             target: targetEndpoint,
             requiresExistingOutboundLink: expectedEndpoints.requiresExistingOutboundLink,
-            requiresExistingDirectLink: expectedEndpoints.requiresExistingDirectLink
+            requiresExistingDirectLink: expectedEndpoints.requiresExistingDirectLink,
+            sourceScopeID: pair.sourceScopeID
         ) {
         case let .reserved(pending, collateral):
             reservation = pending
@@ -2842,7 +3683,9 @@ final class AgentSessionLinkRuntimeBridge {
             bookkeepingByReference[Self.reference(for: pending)] = ReferenceBookkeeping(
                 pair: pair,
                 token: token,
-                assertionGeneration: assertionGeneration
+                assertionGeneration: assertionGeneration,
+                observerEndpoint: observerEndpoint,
+                targetEndpoint: targetEndpoint
             )
             #if DEBUG
                 await test_afterReservationBeforeActivation?(pair)
@@ -2852,6 +3695,11 @@ final class AgentSessionLinkRuntimeBridge {
                 bookkeepingByReference.removeValue(forKey: Self.reference(for: pending))
                 return EstablishmentResult(outcome: .failed(.closing))
             }
+            guard !expectedEndpoints.requiresLiveRecheck || liveCandidatesStillMatch(expectedEndpoints, pair: pair) else {
+                await authority.abandonReservation(pending)
+                bookkeepingByReference.removeValue(forKey: Self.reference(for: pending))
+                return EstablishmentResult(outcome: .failed(.rebinding))
+            }
             guard !isRetiringEndpoint(observerEndpoint, targetEndpoint) else {
                 await authority.abandonReservation(pending)
                 bookkeepingByReference.removeValue(forKey: Self.reference(for: pending))
@@ -2859,6 +3707,22 @@ final class AgentSessionLinkRuntimeBridge {
             }
         case let .existing(grant):
             let reference = Self.reference(for: grant)
+            @MainActor func existingGrantClosureFailure() async -> EstablishmentResult? {
+                guard await deletionFenceAllowsEstablishment(pair) else {
+                    await revoke(
+                        reference: reference,
+                        reason: .sessionDeleted,
+                        settlesDurableIntent: false
+                    )
+                    return EstablishmentResult(outcome: .failed(.closing))
+                }
+                if isRetiringEndpoint(observerEndpoint, targetEndpoint) {
+                    return EstablishmentResult(
+                        outcome: .failed(.closing), preservesDurableIntentOnFailure: true
+                    )
+                }
+                return nil
+            }
             if isRetiringEndpoint(observerEndpoint, targetEndpoint) {
                 return EstablishmentResult(
                     outcome: .failed(.closing), preservesDurableIntentOnFailure: true
@@ -2885,46 +3749,31 @@ final class AgentSessionLinkRuntimeBridge {
             guard await tokenIsCurrent(token), !isFrozenForTermination else {
                 return EstablishmentResult(outcome: .rejected(message: Self.retiredMessage))
             }
-            guard await deletionFenceAllowsEstablishment(pair) else {
-                await revoke(
-                    reference: reference,
-                    reason: .sessionDeleted,
-                    settlesDurableIntent: false
-                )
-                return EstablishmentResult(outcome: .failed(.closing))
-            }
-            if isRetiringEndpoint(observerEndpoint, targetEndpoint) {
-                return EstablishmentResult(
-                    outcome: .failed(.closing), preservesDurableIntentOnFailure: true
-                )
-            }
+            if let failure = await existingGrantClosureFailure() { return failure }
             if let proof, !liveCandidatesStillMatch(proof) {
                 return EstablishmentResult(outcome: .failed(.rebinding))
+            }
+            guard !expectedEndpoints.requiresLiveRecheck || liveCandidatesStillMatch(expectedEndpoints, pair: pair) else {
+                return EstablishmentResult(outcome: .failed(.rebinding), preservesDurableIntentOnFailure: true)
             }
             bookkeepingByReference[reference] = ReferenceBookkeeping(
                 pair: pair,
                 token: token,
-                assertionGeneration: assertionGeneration
+                assertionGeneration: assertionGeneration,
+                observerEndpoint: observerEndpoint,
+                targetEndpoint: targetEndpoint
             )
-            await requestProjectionRefresh()
+            await sweepKnownEndpointsForMembershipRefresh()
+            await requestProjectionRefresh(.sessions([observerEndpoint.sessionID, targetEndpoint.sessionID]))
             guard await tokenIsCurrent(token) else {
                 await revoke(reference: reference, settlesDurableIntent: false)
                 return EstablishmentResult(outcome: .rejected(message: Self.retiredMessage))
             }
             // Last suspension before success. Deletion is checked after the token hop so a commit
             // during that hop cannot slip through.
-            guard await deletionFenceAllowsEstablishment(pair) else {
-                await revoke(
-                    reference: reference,
-                    reason: .sessionDeleted,
-                    settlesDurableIntent: false
-                )
-                return EstablishmentResult(outcome: .failed(.closing))
-            }
-            if isRetiringEndpoint(observerEndpoint, targetEndpoint) {
-                return EstablishmentResult(
-                    outcome: .failed(.closing), preservesDurableIntentOnFailure: true
-                )
+            if let failure = await existingGrantClosureFailure() { return failure }
+            guard !expectedEndpoints.requiresLiveRecheck || liveCandidatesStillMatch(expectedEndpoints, pair: pair) else {
+                return EstablishmentResult(outcome: .failed(.rebinding), preservesDurableIntentOnFailure: true)
             }
             return EstablishmentResult(
                 outcome: .alreadyLinked(linkID: grant.id, targetSessionID: grant.target.sessionID),
@@ -2936,6 +3785,17 @@ final class AgentSessionLinkRuntimeBridge {
             return EstablishmentResult(outcome: .rejected(message: Self.message(for: rejection)))
         }
 
+        @MainActor func pendingReservationClosureFailure() async -> EstablishmentResult? {
+            guard await deletionFenceAllowsEstablishment(pair),
+                  !isRetiringEndpoint(observerEndpoint, targetEndpoint)
+            else {
+                await authority.abandonReservation(reservation)
+                bookkeepingByReference.removeValue(forKey: Self.reference(for: reservation))
+                return EstablishmentResult(outcome: .failed(.closing))
+            }
+            return nil
+        }
+
         // Reserving can revoke a stale target incarnation's inbound links inside the authority. Those
         // belong to *other* observers, so they get the same follow-through as any other revocation —
         // observation teardown, endpoint pruning, projection refresh, and advertisement invalidation —
@@ -2943,16 +3803,10 @@ final class AgentSessionLinkRuntimeBridge {
         if !collateralRevocations.isEmpty {
             await reconcile(after: collateralRevocations, capturedBookkeeping: capturedBookkeeping)
         }
-        guard await deletionFenceAllowsEstablishment(pair) else {
-            await authority.abandonReservation(reservation)
-            bookkeepingByReference.removeValue(forKey: Self.reference(for: reservation))
-            return EstablishmentResult(outcome: .failed(.closing))
-        }
-        guard !isRetiringEndpoint(observerEndpoint, targetEndpoint) else {
-            await authority.abandonReservation(reservation)
-            bookkeepingByReference.removeValue(forKey: Self.reference(for: reservation))
-            return EstablishmentResult(outcome: .failed(.closing))
-        }
+        if let failure = await pendingReservationClosureFailure() { return failure }
+
+        await host.agentSessionLinkWillActivate(observerEndpoint)
+        await host.agentSessionLinkWillActivate(targetEndpoint)
 
         // Second token fence: the reservation authorizes nothing, so a Stop that committed during
         // the reserve hop is settled by abandoning here rather than by revoking a grant that this
@@ -2962,29 +3816,16 @@ final class AgentSessionLinkRuntimeBridge {
             bookkeepingByReference.removeValue(forKey: Self.reference(for: reservation))
             return EstablishmentResult(outcome: .rejected(message: Self.retiredMessage))
         }
-        guard await deletionFenceAllowsEstablishment(pair) else {
-            await authority.abandonReservation(reservation)
-            bookkeepingByReference.removeValue(forKey: Self.reference(for: reservation))
-            return EstablishmentResult(outcome: .failed(.closing))
-        }
-        guard !isRetiringEndpoint(observerEndpoint, targetEndpoint) else {
-            await authority.abandonReservation(reservation)
-            bookkeepingByReference.removeValue(forKey: Self.reference(for: reservation))
-            return EstablishmentResult(outcome: .failed(.closing))
-        }
+        if let failure = await pendingReservationClosureFailure() { return failure }
         #if DEBUG
             test_beforeSynchronousSeed?()
         #endif
         // Synchronous seed: revalidate both live identities on MainActor, then build the initial
         // sanitized snapshot before the link can become visible to any operation.
-        let liveCandidates = host.agentSessionLinkCandidates()
-        guard !isFrozenForTermination, let liveTarget = liveCandidates.first(where: { $0.domainEndpoint == targetEndpoint }),
-              liveCandidates.contains(where: { $0.domainEndpoint == observerEndpoint }),
-              expectedEndpoints.isEmpty || liveCandidatesMatch(
-                  expectedEndpoints,
-                  pair: pair,
-                  candidates: liveCandidates
-              )
+        guard !isFrozenForTermination,
+              let liveObserver = host.agentSessionLinkCandidate(for: observerEndpoint, includeLocation: true),
+              let liveTarget = host.agentSessionLinkCandidate(for: targetEndpoint, includeLocation: true),
+              expectedEndpoints.isEmpty || liveCandidatesStillMatch(expectedEndpoints, pair: pair)
         else {
             await authority.abandonReservation(reservation)
             bookkeepingByReference.removeValue(forKey: Self.reference(for: reservation))
@@ -2994,12 +3835,13 @@ final class AgentSessionLinkRuntimeBridge {
         // that rebound during the reserve hop can present the same endpoint identity with a fresh
         // pending proof, and reauthorizing that would grant against a transcript this process has
         // not proved it read.
-        if let proof, !proof.matches(liveCandidates: liveCandidates) {
+        if let proof, !proof.matches(observer: liveObserver, target: liveTarget) {
             await authority.abandonReservation(reservation)
             bookkeepingByReference.removeValue(forKey: Self.reference(for: reservation))
             return EstablishmentResult(outcome: .failed(.rebinding))
         }
         let seed = host.agentSessionLinkObservationSnapshot(for: liveTarget)
+        let seedFacts = host.agentSessionLinkRunFacts(for: liveTarget, capturedStatus: seed.status)
         let seedSequence = allocateSourcePublicationSequence(for: targetEndpoint.sessionID)
 
         // Prompt claiming is linearized with this observer's membership write, and the fence has to
@@ -3022,16 +3864,36 @@ final class AgentSessionLinkRuntimeBridge {
         let disposition = await authority.activateLink(
             reservation: reservation,
             initialSnapshot: seed,
-            sourcePublicationSequence: seedSequence
+            sourcePublicationSequence: seedSequence,
+            runFacts: seedFacts
         )
+        /// The new first-lane exception, and a delegated Add whose scope authority ended during the
+        /// activation hop, must not publish inventory for a consumed activation. Rollback remains in
+        /// this transaction owner: it revokes only this activation's own grant and compensates only
+        /// its own fresh durable insert.
+        func settleStaleLaneActivation(_ value: DomainAgentSessionLinkActivation) async -> EstablishmentResult? {
+            guard expectedEndpoints.requiresLiveRecheck,
+                  !liveCandidatesStillMatch(expectedEndpoints, pair: pair) else { return nil }
+            host.agentSessionLinkReleasePromptInventoryHold(hold, for: observerEndpoint, publishing: nil)
+            bookkeepingByReference.removeValue(forKey: Self.reference(for: reservation))
+            let reference = Self.reference(for: value.grant)
+            bookkeepingByReference[reference] = ReferenceBookkeeping(
+                pair: pair, token: token, assertionGeneration: assertionGeneration,
+                observerEndpoint: value.grant.observer, targetEndpoint: value.grant.target
+            )
+            await revoke(reference: reference, settlesDurableIntent: false)
+            return EstablishmentResult(outcome: .failed(.rebinding))
+        }
         let activation: DomainAgentSessionLinkActivation
         switch disposition {
         case let .activated(value):
             activation = value
+            if let refusal = await settleStaleLaneActivation(value) { return refusal }
             // The manager-owned catalog projection must become unready before active inventory is
             // published. Awaiting the existing invalidation path keeps the prompt hold across both
             // authority activation and projection application.
             await invalidateToolAdvertisement(forObserverSession: observerEndpoint.sessionID)
+            if let refusal = await settleStaleLaneActivation(value) { return refusal }
             host.agentSessionLinkReleasePromptInventoryHold(
                 hold,
                 for: observerEndpoint,
@@ -3063,7 +3925,9 @@ final class AgentSessionLinkRuntimeBridge {
         bookkeepingByReference[grantReference] = ReferenceBookkeeping(
             pair: pair,
             token: token,
-            assertionGeneration: assertionGeneration
+            assertionGeneration: assertionGeneration,
+            observerEndpoint: activation.grant.observer,
+            targetEndpoint: activation.grant.target
         )
 
         #if DEBUG
@@ -3091,18 +3955,13 @@ final class AgentSessionLinkRuntimeBridge {
             await revoke(reference: grantReference, settlesDurableIntent: false)
             return EstablishmentResult(outcome: .failed(.closing))
         }
-        // Third restoration fence, for the same reason the token has one: the grant is live from the
-        // instant activation committed, so a proof that stopped holding across that hop has to be
-        // revoked rather than left for a sweep that only looks at identity.
-        if let proof, !liveCandidatesStillMatch(proof) {
-            await revoke(reference: grantReference)
-            return EstablishmentResult(outcome: .failed(.rebinding))
+        @MainActor func activationEndpointsDrifted() -> Bool {
+            if let proof, !liveCandidatesStillMatch(proof) { return true }
+            return !expectedEndpoints.isEmpty && !liveCandidatesStillMatch(expectedEndpoints, pair: pair)
         }
-        if !expectedEndpoints.isEmpty,
-           !liveCandidatesStillMatch(expectedEndpoints, pair: pair)
-        {
-            // Runtime rollback only. The outer Add transaction compensates its own fresh insert,
-            // while an idempotent `.unchanged` assertion preserves the durable intent it found.
+        // Recheck proof after activation: revoke stale runtime authority immediately;
+        // the qualified coordinator retains durable retirement ownership.
+        if activationEndpointsDrifted() {
             await revoke(reference: grantReference, settlesDurableIntent: false)
             return EstablishmentResult(outcome: .failed(.rebinding))
         }
@@ -3124,7 +3983,10 @@ final class AgentSessionLinkRuntimeBridge {
             // replay burst reproduces it and is correctly dropped instead of advancing
             // `change_sequence`.
             lastPublishedSnapshotBySession[targetEndpoint.sessionID] = seed
-            installObservation(for: liveTarget, initialActivity: seed.lastActivityAt)
+            let initialFrame = seedFacts?.supplementalNeedsUser == nil ? nil : TargetPublicationFrame(
+                endpoint: targetEndpoint, sourceSequence: seedSequence, snapshot: seed, runFacts: seedFacts
+            )
+            installObservation(for: liveTarget, initialActivity: seed.lastActivityAt, initialFrame: initialFrame)
         } else if chains[targetEndpoint.sessionID] == nil {
             // The authority already has a target record but this process lost its chain (for example
             // the previous installer's window closed between activations). Reinstalling keeps status
@@ -3140,7 +4002,8 @@ final class AgentSessionLinkRuntimeBridge {
         // Otherwise this activation joined a record whose live chain already owns the dedupe state;
         // overwriting it would discard that chain's next publication.
 
-        await requestProjectionRefresh()
+        await sweepKnownEndpointsForMembershipRefresh()
+        await requestProjectionRefresh(.sessions([observerEndpoint.sessionID, targetEndpoint.sessionID]))
         if activation.installsTargetObservation {
             let targetHoldsOutboundLink = await authority.hasActiveOutboundLink(
                 observerEndpoint: targetEndpoint
@@ -3163,17 +4026,9 @@ final class AgentSessionLinkRuntimeBridge {
             )
             return EstablishmentResult(outcome: .failed(.closing))
         }
-        // The projection refresh, authority lookup, and advertisement invalidation above all
-        // suspend. Exact Add must not report success if either selected incarnation rebound, closed,
-        // or lost eligibility during that tail work. Restoration proofs get the same final fence.
-        if let proof, !liveCandidatesStillMatch(proof) {
-            await revoke(reference: grantReference)
-            return EstablishmentResult(outcome: .failed(.rebinding))
-        }
-        if !expectedEndpoints.isEmpty,
-           !liveCandidatesStillMatch(expectedEndpoints, pair: pair)
-        {
-            // As above, durable compensation belongs solely to the Add that created the intent.
+        // Recheck incarnations after projection/authority/advertisement hops. Runtime proof
+        // rollback leaves durable cleanup with the qualified coordinator.
+        if activationEndpointsDrifted() {
             await revoke(reference: grantReference, settlesDurableIntent: false)
             return EstablishmentResult(outcome: .failed(.rebinding))
         }
@@ -3190,8 +4045,11 @@ final class AgentSessionLinkRuntimeBridge {
 
     /// Whether both proved incarnations are still live with the same authoritative hydration proof.
     private func liveCandidatesStillMatch(_ proof: AgentSessionOversightRestorationProof) -> Bool {
-        guard let host else { return false }
-        return proof.matches(liveCandidates: host.agentSessionLinkCandidates())
+        guard let host,
+              let observer = host.agentSessionLinkCandidate(for: proof.observerEndpoint, includeLocation: true),
+              let target = host.agentSessionLinkCandidate(for: proof.targetEndpoint, includeLocation: true)
+        else { return false }
+        return proof.matches(observer: observer, target: target)
     }
 
     private func liveCandidatesStillMatch(
@@ -3199,11 +4057,19 @@ final class AgentSessionLinkRuntimeBridge {
         pair: AgentSessionOversightIntent
     ) -> Bool {
         guard let host else { return false }
-        return liveCandidatesMatch(
-            expectations,
-            pair: pair,
-            candidates: host.agentSessionLinkCandidates()
-        )
+        // Exact expectations address their presented incarnation. An unspecified endpoint keeps
+        // the pasted-UUID resolver's ambiguity policy, with only that UUID's fresh census.
+        var requestedIDs = Set<UUID>()
+        if expectations.observer == nil { requestedIDs.insert(pair.observerSessionID) }
+        if expectations.target == nil { requestedIDs.insert(pair.targetSessionID) }
+        var candidates = requestedIDs.isEmpty ? [] : host.agentSessionLinkCandidates(
+            forSessionIDs: requestedIDs, includeLocation: true
+        ).values.flatMap(\.self)
+        for endpoint in [expectations.observer, expectations.target].compactMap(\.self) {
+            guard let candidate = host.agentSessionLinkCandidate(for: endpoint, includeLocation: true) else { return false }
+            candidates.append(candidate)
+        }
+        return liveCandidatesMatch(expectations, pair: pair, candidates: candidates)
     }
 
     private func liveCandidatesMatch(
@@ -3211,6 +4077,9 @@ final class AgentSessionLinkRuntimeBridge {
         pair: AgentSessionOversightIntent,
         candidates: [AgentSessionLinkEndpointCandidate]
     ) -> Bool {
+        // Evaluated synchronously with the endpoint proof, so every commit point that re-proves the
+        // exact incarnations also re-proves the delegated scope authority behind the Add.
+        if let delegated = expectations.delegatedAuthorization, !delegated.isCurrent { return false }
         guard case let .success(observer) = resolveAddCandidate(
             sessionID: pair.observerSessionID,
             expectedEndpoint: expectations.observer,
@@ -3219,7 +4088,8 @@ final class AgentSessionLinkRuntimeBridge {
             case let .success(target) = resolveAddCandidate(
                 sessionID: pair.targetSessionID,
                 expectedEndpoint: expectations.target,
-                candidates: candidates
+                candidates: candidates,
+                observerSessionID: pair.observerSessionID
             ),
             AgentSessionLinkEndpointEligibility.addDisabledReason(
                 observer.eligibilityInput,
@@ -3227,6 +4097,13 @@ final class AgentSessionLinkRuntimeBridge {
             ) == nil
         else {
             return false
+        }
+        if let basis = expectations.laneCreationActivation {
+            guard host?.agentSessionLinkBootstrapState(for: observer.domainEndpoint)?.activation == basis.activation,
+                  basis.activation.endpoint == observer.domainEndpoint,
+                  basis.target == target.domainEndpoint,
+                  target.restorationReadiness == .authoritative(basis.bindingToken, .freshBindingDurablyCreated),
+                  host?.agentSessionLinkLaneProvenance(for: target.domainEndpoint) == observer.sessionID else { return false }
         }
         return expectations.matches(
             observer: observer.domainEndpoint,
@@ -3238,40 +4115,63 @@ final class AgentSessionLinkRuntimeBridge {
 
     private static let staleRelationshipMessage = "That oversight relationship is no longer active."
 
-    /// Legacy UUID-addressed adapter. Authority supplies the exact endpoints, then the exact Stop
-    /// core below performs every validation and mutation.
+    /// Legacy adapter: grant or pre-suspension admission supplies exact endpoints to the Stop core.
     func stopMonitorLink(
         observerSessionID: UUID,
         targetSessionID: UUID,
         linkID: UUID,
-        generation: UInt64
+        generation: UInt64,
+        isStillAuthorized: (@MainActor () -> Bool)? = nil
     ) async -> AgentMonitorStopOutcome {
         guard !isFrozenForTermination else {
             return .failed(message: AgentSessionOversightPersistenceCopy.shutdownBeforeInsert)
         }
         let reference = DomainAgentSessionLinkReference(linkID: linkID, generation: generation)
-        guard let grant = await authority.activeGrant(for: reference) else { return .alreadyStopped }
-        guard grant.observer.sessionID == observerSessionID,
-              grant.target.sessionID == targetSessionID
+        let admitted = admittedRetirement(for: reference)
+        let grant = await authority.activeGrant(for: reference)
+        guard let observerEndpoint = grant?.observer ?? admitted?.observerEndpoint,
+              let targetEndpoint = grant?.target ?? admitted?.targetEndpoint
+        else { return .alreadyStopped }
+        guard observerEndpoint.sessionID == observerSessionID,
+              targetEndpoint.sessionID == targetSessionID
         else {
             return .failed(message: Self.staleRelationshipMessage)
         }
-        return await stopMonitorLink(
-            observerEndpoint: grant.observer,
-            targetEndpoint: grant.target,
-            expectedReference: reference
+        return await performStop(
+            observerEndpoint: observerEndpoint, targetEndpoint: targetEndpoint,
+            expectedReference: reference, admitted: admitted, isStillAuthorized: isStillAuthorized
         )
     }
 
-    /// Authority-first durable Stop for one exact observer-target relationship.
-    ///
-    /// The authority grant is the proof. Neither endpoint has to remain in the live candidate list,
-    /// which lets a target unlink an observer whose window already disappeared. Durable removal
-    /// still commits before revocation, and both operations are generation and pair qualified.
+    /// Commits durable removal before revoking the exact relationship. After close, only ownership
+    /// captured at invocation may retire its parked token; no successor can substitute.
     func stopMonitorLink(
         observerEndpoint: DomainAgentSessionLinkEndpointIdentity,
         targetEndpoint: DomainAgentSessionLinkEndpointIdentity,
         expectedReference: DomainAgentSessionLinkReference
+    ) async -> AgentMonitorStopOutcome {
+        await performStop(
+            observerEndpoint: observerEndpoint, targetEndpoint: targetEndpoint,
+            expectedReference: expectedReference, admitted: admittedRetirement(for: expectedReference)
+        )
+    }
+
+    private func admittedRetirement(for reference: DomainAgentSessionLinkReference) -> ReferenceBookkeeping? {
+        guard let mapped = bookkeepingByReference[reference], mapped.token != nil,
+              mapped.assertionGeneration != nil,
+              launchCoordinator?.preservesClosedReference(
+                  reference, pair: mapped.pair, token: mapped.token, assertedAt: mapped.assertionGeneration
+              ) != true
+        else { return nil }
+        return mapped
+    }
+
+    private func performStop(
+        observerEndpoint: DomainAgentSessionLinkEndpointIdentity,
+        targetEndpoint: DomainAgentSessionLinkEndpointIdentity,
+        expectedReference: DomainAgentSessionLinkReference,
+        admitted: ReferenceBookkeeping?,
+        isStillAuthorized: (@MainActor () -> Bool)? = nil
     ) async -> AgentMonitorStopOutcome {
         let pair = AgentSessionOversightIntent(
             observerSessionID: observerEndpoint.sessionID,
@@ -3282,6 +4182,9 @@ final class AgentSessionLinkRuntimeBridge {
         }
         let transaction = registerTransaction()
         defer { finishTransaction(transaction) }
+        #if DEBUG
+            await test_afterStopAdmission?()
+        #endif
         // The lane is installed *before* the removal is awaited, so an Add racing this Stop blocks
         // on it instead of reserving against a token that is being retired.
         let outcome = await withPairRetirementLane(pair) { [weak self] () -> AgentMonitorStopOutcome in
@@ -3289,18 +4192,29 @@ final class AgentSessionLinkRuntimeBridge {
             guard !isFrozenForTermination else {
                 return .failed(message: AgentSessionOversightPersistenceCopy.shutdownBeforeInsert)
             }
-            guard let grant = await authority.activeGrant(for: expectedReference) else {
-                // Never infer a replacement from the UUID pair. A retired generation is simply
-                // already stopped, even if this pair has since been re-added.
-                return .alreadyStopped
-            }
+            let grant = await authority.activeGrant(for: expectedReference)
             guard !isFrozenForTermination else {
                 return .failed(message: AgentSessionOversightPersistenceCopy.shutdownBeforeInsert)
             }
+            if let admitted, admitted.pair == pair,
+               admitted.observerEndpoint == observerEndpoint, admitted.targetEndpoint == targetEndpoint,
+               launchCoordinator?.permitsCloseRetirement(
+                   expectedReference, pair: pair, token: admitted.token, assertedAt: admitted.assertionGeneration
+               ) == true
+            {
+                return await performPairRetirement(
+                    pair: pair, reference: expectedReference, admittedClose: admitted,
+                    isStillAuthorized: isStillAuthorized
+                )
+            }
+            guard let grant else { return .alreadyStopped }
             guard grant.observer == observerEndpoint, grant.target == targetEndpoint else {
                 return .failed(message: Self.staleRelationshipMessage)
             }
-            return await performPairRetirement(pair: pair, reference: expectedReference)
+            if let admitted, bookkeepingByReference[expectedReference] != admitted { return .alreadyStopped }
+            return await performPairRetirement(
+                pair: pair, reference: expectedReference, isStillAuthorized: isStillAuthorized
+            )
         }
         #if DEBUG
             logPairLane(pair: pair, outcome: "retired")
@@ -3324,20 +4238,30 @@ final class AgentSessionLinkRuntimeBridge {
 
     private func performPairRetirement(
         pair: AgentSessionOversightIntent,
-        reference: DomainAgentSessionLinkReference
+        reference: DomainAgentSessionLinkReference,
+        admittedClose: ReferenceBookkeeping? = nil,
+        isStillAuthorized: (@MainActor () -> Bool)? = nil
     ) async -> AgentMonitorStopOutcome {
-        let mapped = bookkeepingByReference[reference]
+        guard isStillAuthorized?() ?? true else {
+            return .failed(message: "Delegated authority ended before the unlink.")
+        }
+        if let admittedClose {
+            guard launchCoordinator?.permitsCloseRetirement(
+                reference, pair: pair, token: admittedClose.token,
+                assertedAt: admittedClose.assertionGeneration
+            ) == true,
+                bookkeepingByReference[reference].map({ $0 == admittedClose }) ?? true
+            else { return .alreadyStopped }
+        }
+        let mapped = admittedClose ?? bookkeepingByReference[reference]
         if let mapped, mapped.pair != pair {
             // The authority endpoints matched before entry, so a different bookkeeping pair is an
             // internal stale-owner mismatch. Neither the durable row nor the grant may be guessed at.
             return .failed(message: Self.staleRelationshipMessage)
         }
 
-        // Never derived from the pair alone. A stale row for reference A can arrive long after the
-        // pair was stopped and re-added under token B; looking the pair up would find B, remove it,
-        // settle B's establishment, and revoke B's grants — a stale UI action terminating a newer
-        // explicit re-add. A missing mapping is an invariant failure, so persistence fails closed and
-        // only the exact runtime reference may be considered.
+        // Never infer ownership from UUIDs: a stale reference must not retire a newer re-add.
+        // Require live bookkeeping or an admitted, still-parked close reference.
         guard let intentStore else {
             #if DEBUG
                 if mapped == nil { logPairLane(pair: pair, outcome: "unmapped_reference") }
@@ -3362,6 +4286,8 @@ final class AgentSessionLinkRuntimeBridge {
             ifCurrent: token,
             assertedAt: mapped.assertionGeneration
         )
+        // A retired close reference cannot retry against a newer assertion, even of the same token.
+        if admittedClose != nil, receipt.outcome == .tokenMismatch { return .alreadyStopped }
         var compensationAttempts = 0
         while receipt.outcome == .tokenMismatch,
               receipt.token(for: pair) == token,
@@ -3373,6 +4299,9 @@ final class AgentSessionLinkRuntimeBridge {
             // mapping and must keep its durable row.
             await settleEstablishment(pair: pair, token: token)
             guard bookkeepingByReference[reference] == mapped, !isFrozenForTermination else { break }
+            guard isStillAuthorized?() ?? true else {
+                return .failed(message: "Delegated authority ended before the unlink.")
+            }
             compensationAttempts += 1
             receipt = await intentStore.remove(pair, ifCurrent: token, assertedAt: nil)
         }
@@ -3384,12 +4313,15 @@ final class AgentSessionLinkRuntimeBridge {
         }
         switch receipt.outcome {
         case .writeFailed:
-            // The grant and the token both stay valid. Reporting success here would tell the user
-            // oversight ended while it is still live and still saved.
+            // Intent stays saved. A captured close may already have revoked authority, but a failed
+            // durable write still cannot report that the user's saved relationship was forgotten.
             return .failed(message: AgentSessionOversightPersistenceCopy.stopWriteFailed)
         case .blocked:
             return .failed(message: AgentSessionOversightPersistenceCopy.unreadable)
         case .absent, .tokenMismatch:
+            if admittedClose != nil, receipt.outcome == .absent {
+                launchCoordinator?.noteRevocation(pair: pair, assertedAt: mapped.assertionGeneration, preservesIntent: false)
+            }
             // A newer token is current, or the pair was already removed. Settle only this stale
             // token's work and revoke only the authority-validated expected reference; never remove
             // the newer token or infer a replacement reference from the UUID pair.
@@ -3411,6 +4343,12 @@ final class AgentSessionLinkRuntimeBridge {
             break
         }
 
+        launchCoordinator?.noteRevocation(pair: pair, assertedAt: mapped.assertionGeneration, preservesIntent: false)
+        // The saved link can be stopped after its runtime reference was already parked on close.
+        activityRecorder?.retire(.init(
+            id: reference.linkID, generation: reference.generation,
+            observer: pair.observerSessionID, target: pair.targetSessionID
+        ))
         // Token A is gone from disk. Settle its establishment first so an in-flight activation
         // cannot leave its grant behind the removal, then retire only the expected reference.
         await settleEstablishment(pair: pair, token: token)
@@ -3425,7 +4363,26 @@ final class AgentSessionLinkRuntimeBridge {
 
     /// Either endpoint may revoke. Both windows update from the same authority transition.
     func revokeLink(linkID: UUID, generation: UInt64) async {
-        await revoke(reference: DomainAgentSessionLinkReference(linkID: linkID, generation: generation))
+        let transaction = registerTransaction()
+        defer { finishTransaction(transaction) }
+        let reference = DomainAgentSessionLinkReference(linkID: linkID, generation: generation)
+        let admitted = admittedRetirement(for: reference)
+        #if DEBUG
+            await test_afterStopAdmission?()
+        #endif
+        // Keep authority-first revocation and its existing best-effort persistence semantics.
+        if let admitted, let current = bookkeepingByReference[reference], current != admitted { return }
+        let revoked = await revoke(reference: reference)
+        guard !revoked, let admitted else { return }
+        await withPairRetirementLane(admitted.pair) { [self] in
+            let outcome = await performPairRetirement(pair: admitted.pair, reference: reference, admittedClose: admitted)
+            // After the write hop, only its still-current parked owner may queue cleanup.
+            if case .failed = outcome, launchCoordinator?.permitsCloseRetirement(
+                reference, pair: admitted.pair, token: admitted.token, assertedAt: admitted.assertionGeneration
+            ) == true {
+                queueFailedIntentCleanup(admitted)
+            }
+        }
     }
 
     @discardableResult
@@ -3454,7 +4411,8 @@ final class AgentSessionLinkRuntimeBridge {
             }
             await reconcile(
                 after: [notice],
-                capturedBookkeeping: settlesDurableIntent ? capturedBookkeeping : [:]
+                capturedBookkeeping: capturedBookkeeping,
+                settlesDurableIntent: settlesDurableIntent
             )
             return true
         }
@@ -3472,6 +4430,7 @@ final class AgentSessionLinkRuntimeBridge {
     ) async {
         let capturedBookkeeping = bookkeepingByReference
         let notices = await authority.invalidate(endpoint: endpoint, reason: reason)
+        await retireLocalInput(for: [endpoint])
         await reconcile(after: notices, capturedBookkeeping: capturedBookkeeping)
         noteLifecycleEnded(sessionIDs: [endpoint.sessionID])
     }
@@ -3485,6 +4444,7 @@ final class AgentSessionLinkRuntimeBridge {
     func invalidateSession(_ sessionID: UUID, reason: DomainAgentSessionLinkRevocationReason) async {
         let capturedBookkeeping = bookkeepingByReference
         let notices = await authority.invalidateSession(sessionID: sessionID, reason: reason)
+        await retireLocalInput(for: localInputGenerations.keys.filter { $0.sessionID == sessionID })
         await reconcile(after: notices, capturedBookkeeping: capturedBookkeeping)
         noteLifecycleEnded(sessionIDs: [sessionID])
     }
@@ -3492,6 +4452,7 @@ final class AgentSessionLinkRuntimeBridge {
     func invalidateWindow(_ windowID: Int, reason: DomainAgentSessionLinkRevocationReason) async {
         let capturedBookkeeping = bookkeepingByReference
         let notices = await authority.invalidateWindow(windowID: windowID, reason: reason)
+        await retireLocalInput(for: localInputGenerations.keys.filter { $0.windowID == windowID })
         await reconcile(after: notices, capturedBookkeeping: capturedBookkeeping)
         noteLifecycleEnded(sessionIDs: Set(notices.flatMap { [$0.observerSessionID, $0.targetSessionID] }))
     }
@@ -3507,6 +4468,9 @@ final class AgentSessionLinkRuntimeBridge {
             windowID: windowID,
             reason: reason
         )
+        await retireLocalInput(for: localInputGenerations.keys.filter {
+            $0.workspaceID == workspaceID && (windowID == nil || $0.windowID == windowID)
+        })
         await reconcile(after: notices, capturedBookkeeping: capturedBookkeeping)
         noteLifecycleEnded(sessionIDs: Set(notices.flatMap { [$0.observerSessionID, $0.targetSessionID] }))
     }
@@ -3535,7 +4499,7 @@ final class AgentSessionLinkRuntimeBridge {
     ) async {
         guard let host else { return }
         let live = Set(host.agentSessionLinkCandidates().map(\.domainEndpoint))
-        let affected = knownObserverEndpoints.union(knownTargetEndpoints).filter {
+        let affected = knownObserverEndpoints.union(knownTargetEndpoints).union(localInputGenerations.keys).filter {
             $0.windowID == windowID && $0.tabID == tabID && !live.contains($0)
         }
         guard !affected.isEmpty else {
@@ -3549,6 +4513,7 @@ final class AgentSessionLinkRuntimeBridge {
         var notices: [DomainAgentSessionLinkRevocationNotice] = []
         for endpoint in affected {
             notices += await authority.invalidate(endpoint: endpoint, reason: reason)
+            await retireLocalInput(for: [endpoint])
             knownObserverEndpoints.remove(endpoint)
             knownTargetEndpoints.remove(endpoint)
             removeChain(forTargetSession: endpoint.sessionID, matching: endpoint)
@@ -3563,6 +4528,15 @@ final class AgentSessionLinkRuntimeBridge {
         await requestProjectionRefresh()
     }
 
+    /// Membership used to refresh full topology, which also settled disappeared grants/input
+    /// owners. Retain that lifecycle fence without discovering or projecting unrelated chats.
+    private func sweepKnownEndpointsForMembershipRefresh() async {
+        guard let host else { return }
+        let endpoints = knownObserverEndpoints.union(knownTargetEndpoints).union(localInputGenerations.keys)
+        let live = endpoints.compactMap { host.agentSessionLinkCandidate(for: $0, includeLocation: false) }
+        await sweepStaleEndpoints(liveCandidates: live)
+    }
+
     /// Revokes every known endpoint incarnation that is no longer live.
     ///
     /// Runs inline inside a refresh pass and therefore must never call `requestProjectionRefresh`:
@@ -3571,7 +4545,7 @@ final class AgentSessionLinkRuntimeBridge {
     /// particular advertisement invalidation, which used to reach these observers only through the
     /// lossy change feed, on exactly the lifecycle path that exists to repair stale state.
     private func sweepStaleEndpoints(liveCandidates: [AgentSessionLinkEndpointCandidate]) async {
-        guard !knownObserverEndpoints.isEmpty || !knownTargetEndpoints.isEmpty else { return }
+        guard !knownObserverEndpoints.isEmpty || !knownTargetEndpoints.isEmpty || !localInputGenerations.isEmpty else { return }
         let live = Set(liveCandidates.map(\.domainEndpoint))
         let capturedBookkeeping = bookkeepingByReference
         var notices: [DomainAgentSessionLinkRevocationNotice] = []
@@ -3594,6 +4568,7 @@ final class AgentSessionLinkRuntimeBridge {
             removeChain(forTargetSession: endpoint.sessionID, matching: endpoint)
         }
 
+        await retireLocalInput(for: localInputGenerations.keys.filter { !live.contains($0) })
         await reconcile(
             after: notices,
             capturedBookkeeping: capturedBookkeeping,
@@ -3609,7 +4584,8 @@ final class AgentSessionLinkRuntimeBridge {
     private func reconcile(
         after notices: [DomainAgentSessionLinkRevocationNotice],
         capturedBookkeeping: [DomainAgentSessionLinkReference: ReferenceBookkeeping],
-        refreshingProjections: Bool = true
+        refreshingProjections: Bool = true,
+        settlesDurableIntent: Bool = true
     ) async {
         for notice in notices {
             let reference = DomainAgentSessionLinkReference(
@@ -3619,6 +4595,25 @@ final class AgentSessionLinkRuntimeBridge {
             // Seen state is generation-qualified: a fresh re-add of the same pair baselines against
             // current activity instead of inheriting an acknowledgement made under removed authority.
             monitorSeenByReference.removeValue(forKey: reference)
+            // The exact grant already ended. A saved relationship's history ends only when
+            // its token-qualified retirement succeeds.
+            let hasDurableIntent = capturedBookkeeping[reference]?.token != nil
+            let preservesActivity = hasDurableIntent || !settlesDurableIntent || isFrozenForTermination
+                || Self.durableIntentPolicy(for: notice.reason) == .preserveIntent
+            activityRecorder?.retire(
+                .init(
+                    id: notice.linkID,
+                    generation: notice.generation,
+                    observer: notice.observerSessionID,
+                    target: notice.targetSessionID
+                ),
+                removingHistory: !preservesActivity
+            )
+            // Retire only the disclosure lease before durable settlement can suspend. A proof
+            // completed just before this known revocation must not survive its disk-write hop.
+            if let observer = notice.observerEndpoint {
+                passiveNoticesByObserver[observer]?.localInputFrontiers.removeValue(forKey: reference)
+            }
         }
         // Generation-qualified for the same reason, and released before anything republishes: a
         // queued message must never outlive the exact grant that admitted it.
@@ -3628,11 +4623,14 @@ final class AgentSessionLinkRuntimeBridge {
         // Runs before the projection work so a revoked link's saved row is already gone by the time
         // the surviving endpoint repaints. Authority was revoked before this call, so a disk failure
         // here can only affect what comes back next launch, never what is operable now.
-        await settleDurableIntent(after: notices, capturedBookkeeping: capturedBookkeeping)
+        if settlesDurableIntent {
+            await settleDurableIntent(after: notices, capturedBookkeeping: capturedBookkeeping)
+        }
         await reconcile(afterTargetSessions: Set(notices.map(\.targetSessionID)))
         await pruneKnownEndpoints(sessionIDs: touched)
         if refreshingProjections {
-            await requestProjectionRefresh()
+            await sweepKnownEndpointsForMembershipRefresh()
+            await requestProjectionRefresh(.sessions(touched))
         }
         // Every revocation path — manual Stop, lifecycle invalidation, stale-endpoint sweep — funnels
         // through here, so this is the one place that covers losing a link the way the add path covers
@@ -3683,7 +4681,8 @@ final class AgentSessionLinkRuntimeBridge {
 
     private func installObservation(
         for candidate: AgentSessionLinkEndpointCandidate,
-        initialActivity: Date?
+        initialActivity: Date?,
+        initialFrame: TargetPublicationFrame? = nil
     ) {
         guard let host else { return }
         let endpoint = candidate.domainEndpoint
@@ -3691,9 +4690,12 @@ final class AgentSessionLinkRuntimeBridge {
             removeChain(forTargetSession: endpoint.sessionID, matching: existing)
         }
         let chain = TargetPublicationChain(endpoint: endpoint, activityHighWater: initialActivity)
+        // The installing seed owns this frame; ignored joining seeds must remain unseeded.
+        chain.scheduledFrame = initialFrame
         chains[endpoint.sessionID] = chain
-        chain.token = host.agentSessionLinkInstallObservation(for: candidate) { [weak self] in
-            self?.publishTargetSnapshot(forTargetSession: endpoint.sessionID)
+        chain.token = host.agentSessionLinkInstallObservation(for: candidate) { [weak self, weak chain] in
+            guard let chain else { return }
+            self?.publishTargetSnapshot(endpoint: endpoint, originatingChain: chain)
         }
         guard chain.token != nil else {
             // The endpoint disappeared between activation and observation install. Fail closed.
@@ -3723,26 +4725,39 @@ final class AgentSessionLinkRuntimeBridge {
         chain.tail = nil
     }
 
+    private enum CandidateLookup {
+        case unqueried
+        /// nil is authoritative absence, not permission to rediscover candidates.
+        case resolved(AgentSessionLinkEndpointCandidate?)
+    }
+
     /// Builds the sanitized snapshot on MainActor, allocates its source publication sequence
     /// synchronously, then appends the publish to this target's retained serial chain.
     ///
     /// Sequence allocation happens before the actor hop, so ordering is decided by MainActor order
     /// rather than by task scheduling; the authority's high-water rule is the second line of defence.
+    private func publishTargetSnapshot(forTargetSession sessionID: UUID) {
+        guard let chain = chains[sessionID] else { return }
+        publishTargetSnapshot(endpoint: chain.endpoint, originatingChain: chain)
+    }
+
     private func publishTargetSnapshot(
-        forTargetSession sessionID: UUID,
-        validatedCandidate: AgentSessionLinkEndpointCandidate? = nil
+        endpoint: DomainAgentSessionLinkEndpointIdentity,
+        originatingChain chain: TargetPublicationChain,
+        lookup: CandidateLookup = .unqueried
     ) {
-        guard let chain = chains[sessionID], let host else { return }
-        let endpoint = chain.endpoint
-        // Resolved by exact incarnation, never by session UUID. A UUID lookup that demands a unique
-        // match reports "ambiguous" the moment a second live incarnation of this UUID opens, which
-        // would revoke this still-valid grant as `.targetIdentityDrift`; a lookup that tolerated
-        // ambiguity would publish some other incarnation's state under this grant.
-        guard let candidate = validatedCandidate ?? host.agentSessionLinkCandidates()
-            .first(where: { $0.domainEndpoint == endpoint }),
-            candidate.domainEndpoint == endpoint
-        else {
-            // Identity drift: revoke rather than publish state for a different incarnation.
+        let sessionID = endpoint.sessionID
+        // Ownership precedes lookup, sampling, sequence allocation AND cleanup. Endpoint equality
+        // alone cannot distinguish reinstalling an observation on the same exact incarnation.
+        guard !isFrozenForTermination, chains[sessionID] === chain,
+              chain.endpoint == endpoint, let host else { return }
+        let current: AgentSessionLinkEndpointCandidate? = switch lookup {
+        case .unqueried:
+            host.agentSessionLinkCandidate(for: endpoint, includeLocation: false)
+        case let .resolved(candidate):
+            candidate
+        }
+        guard let candidate = current, candidate.domainEndpoint == endpoint else {
             removeChain(forTargetSession: sessionID, matching: endpoint)
             Task { [weak self] in
                 await self?.invalidate(endpoint: endpoint, reason: .targetIdentityDrift)
@@ -3752,24 +4767,56 @@ final class AgentSessionLinkRuntimeBridge {
 
         let snapshot = host.agentSessionLinkObservationSnapshot(for: candidate)
         observeActivity(snapshot.lastActivityAt, for: endpoint)
-        // Drop no-op rebuilds (notably the replay burst every new `@Published` subscription emits) so
-        // an unchanged target never advances `change_sequence` or wakes a parked waiter.
-        guard lastPublishedSnapshotBySession[sessionID] != snapshot else { return }
+        let facts = host.agentSessionLinkRunFacts(for: candidate, capturedStatus: snapshot.status)
+        // An initial unknown pair adds no proof to an already seeded public snapshot. Preserve the
+        // upstream no-op behavior of unrelated/default-unknown hosts and temporarily unreadable tabs.
+        if chain.scheduledFrame == nil, facts == nil, lastPublishedSnapshotBySession[sessionID] == snapshot { return }
+        // Deduplicate the pair. Private settlement advancement is not public activity/readiness.
+        guard chain.scheduledFrame?.snapshot != snapshot || chain.scheduledFrame?.runFacts != facts else { return }
+        let publicChanged = lastPublishedSnapshotBySession[sessionID]?.hasSamePublishedState(as: snapshot) != true
         lastPublishedSnapshotBySession[sessionID] = snapshot
-        // The one readiness trigger a queued send has. It hangs off an *accepted* publication, so an
-        // unchanged target produces none at all and nothing ever polls for readiness.
-        if snapshot.idleForSend {
+        if publicChanged, snapshot.idleForSend {
             notePendingSendReadiness(forTargetSession: sessionID)
         }
         let sequence = allocateSourcePublicationSequence(for: sessionID)
+        let frame = TargetPublicationFrame(endpoint: endpoint, sourceSequence: sequence, snapshot: snapshot, runFacts: facts)
+        chain.scheduledFrame = frame
         let previous = chain.tail
-        chain.tail = Task { [authority] in
+        chain.tail = Task { [weak self, weak chain, weak host, authority] in
             await previous?.value
-            _ = await authority.publishTargetSnapshot(
-                endpoint: endpoint,
-                snapshot: snapshot,
-                sourcePublicationSequence: sequence
+            let result = await authority.publishTargetSnapshot(
+                endpoint: endpoint, snapshot: snapshot, sourcePublicationSequence: sequence, runFacts: facts
             )
+            #if DEBUG
+                await self?.test_afterTargetPublicationAcceptance?(sequence)
+            #endif
+            guard let self, let chain, let host, self.host === host,
+                  !isFrozenForTermination, chains[sessionID] === chain,
+                  chain.endpoint == endpoint, chain.scheduledFrame?.sourceSequence == sequence
+            else { return }
+            switch result {
+            case .accepted:
+                // The existing change feed owns the single public-change refresh.
+                return
+            case .unchanged:
+                // Every deduplicated, owner-current unchanged completion must deliver, even nil.
+                // A superseded completion need not have populated any private bridge cache.
+                break
+            default: return
+            }
+            // Private run facts and census availability lack an authority event. Reuse the existing directional
+            // inbound query and coalescer. Its inherited O(links) scans are measured, not optimized.
+            #if DEBUG
+                let fanoutStart = test_onFactsFanout.map { _ in ContinuousClock.now }
+                defer {
+                    if let fanoutStart { test_onFactsFanout?(fanoutStart.duration(to: .now)) }
+                }
+            #endif
+            let observers = await authority.links(forTarget: sessionID).items.map(\.observerSessionID)
+            guard chains[sessionID] === chain, chain.scheduledFrame?.sourceSequence == sequence,
+                  chain.endpoint == endpoint, self.host === host,
+                  !isFrozenForTermination else { return }
+            await requestProjectionRefresh(.sessions(Set(observers)))
         }
     }
 
@@ -3804,61 +4851,224 @@ final class AgentSessionLinkRuntimeBridge {
     }
 
     private func performProjectionRefresh(_ scope: ProjectionRefreshScope) async {
-        guard let host else { return }
-        var candidates = host.agentSessionLinkCandidates()
+        guard !isFrozenForTermination, let host else { return }
+        var fullCandidates: [AgentSessionLinkEndpointCandidate] = []
         if scope.isFull {
-            // Only a full pass sweeps: status churn cannot invalidate an endpoint, and lifecycle
-            // seams (window/workspace/binding/session) all request a full refresh.
-            await sweepStaleEndpoints(liveCandidates: candidates)
-            // Re-read after the sweep so a projection is never built from a candidate the sweep just
-            // proved stale.
-            candidates = host.agentSessionLinkCandidates()
+            await sweepStaleEndpoints(liveCandidates: host.agentSessionLinkCandidates(includeLocation: false))
+            guard !isFrozenForTermination, self.host === host else { return }
+            fullCandidates = host.agentSessionLinkCandidates(includeLocation: false)
         }
-        // Keyed by exact incarnation. A `[sessionID: candidate]` map with first-wins uniquing picks
-        // an arbitrary incarnation when one session UUID is live in two windows, which would source
-        // outbound status/provider/location and inbound names from the wrong one.
-        let byEndpoint = Dictionary(
-            candidates.map { ($0.domainEndpoint, $0) },
-            uniquingKeysWith: { first, _ in first }
-        )
-        let rebuilt: [AgentSessionLinkEndpointCandidate] = switch scope {
+        let previousCatalog = menuCatalog
+        let previousKeys = previousCatalog?.endpoints ?? []
+        let retained = previousKeys.union(projectedEndpoints).union(passiveNoticesByObserver.keys)
+        let snapshot = await authority.presentationSnapshot(additionalEndpoints: retained)
+        #if DEBUG
+            await test_afterPresentationSnapshot?()
+        #endif
+        guard !isFrozenForTermination, self.host === host,
+              snapshot.authorityRevision >= (menuCatalog?.authorityRevision ?? 0)
+        else { return }
+        // Equal revisions are intentionally installable: dismissal changes notices, not revision.
+        // No other lane installs, so equal-revision snapshots follow transaction order.
+        let availabilityChanged = menuCatalog == nil
+            || menuCatalog?.activeOutboundObserverEndpoints != snapshot.activeOutboundObserverEndpoints
+        // Notice eviction/dismissal can change an owner that still has links and is outside scope.
+        // Compare actual old/new inputs, not only key removal or authority revisions.
+        let changedNoticeOwners = previousKeys.union(snapshot.endpoints).filter {
+            (previousCatalog?.inputs[$0]?.notices ?? []) != (snapshot.inputs[$0]?.notices ?? [])
+        }
+        menuCatalog = snapshot
+        let removed = previousKeys.subtracting(snapshot.endpoints)
+        var endpoints: Set<DomainAgentSessionLinkEndpointIdentity> = switch scope {
         case .full:
-            candidates
+            snapshot.endpoints.union(retained)
         case let .sessions(sessionIDs):
-            candidates.filter { sessionIDs.contains($0.sessionID) }
+            snapshot.endpoints.union(retained).filter { sessionIDs.contains($0.sessionID) }
         }
-        for candidate in rebuilt {
-            let projection = await makeProjection(
-                for: candidate,
-                candidates: candidates,
-                candidatesByEndpoint: byEndpoint
-            )
-            host.agentSessionLinkPublishProjection(projection.props, to: candidate.domainEndpoint)
-            // Both projections are built from one authority read, but only the pill is published
-            // unconditionally. The prompt inventory here was read before this line — possibly several
-            // hops ago, since each candidate costs its own `projectionInputs` — and a membership
-            // write may have fenced this endpoint in between. The host refuses the write in that
-            // case; the write's own release publishes the post-mutation inventory instead, and the
-            // refresh this method is called from again afterwards reconciles the pill.
-            host.agentSessionLinkPublishPromptInventory(
-                projection.promptInventory,
-                to: candidate.domainEndpoint
-            )
-            // Published after the inventory it will later be joined to, and only for an observer
-            // holding a queue. A fenced endpoint refuses the inventory above while accepting this,
-            // which is exactly the state the revision match is for: the snapshot simply stays
-            // undeliverable until the pass after the membership write republishes both.
-            if let passiveNotices = projection.passiveNotices {
-                host.agentSessionLinkPublishPassiveStatusNotices(
-                    passiveNotices,
-                    to: candidate.domainEndpoint
-                )
+        endpoints.formUnion(removed)
+        endpoints.formUnion(changedNoticeOwners)
+        endpoints.formUnion(Set(passiveNoticesByObserver.keys).subtracting(snapshot.endpoints))
+        var fullMap: [DomainAgentSessionLinkEndpointIdentity: AgentSessionLinkEndpointCandidate] = [:]
+        if scope.isFull {
+            // Discovery proves topology without resolving N execution locations. Only exact peers
+            // recorded by this authority snapshot contribute display fields to linked/notice rows.
+            var peers: Set<DomainAgentSessionLinkEndpointIdentity> = []
+            for inputs in snapshot.inputs.values {
+                peers.formUnion(inputs.outboundTargetEndpoints.values)
+                peers.formUnion(inputs.inboundObserverEndpoints.values)
+                for notice in inputs.notices {
+                    if let observer = notice.observerEndpoint { peers.insert(observer) }
+                    if let target = notice.targetEndpoint { peers.insert(target) }
+                }
+            }
+            for peer in peers {
+                if let current = host.agentSessionLinkCandidate(for: peer, includeLocation: true) {
+                    fullMap[peer] = current
+                }
             }
         }
+        for endpoint in endpoints {
+            guard !isFrozenForTermination, self.host === host else { return }
+            // Re-read exact ownership after the authority hop; a displaced endpoint cannot clear
+            // or label its successor. UI empty defaults never enter this publication path.
+            guard let candidate = host.agentSessionLinkCandidate(for: endpoint, includeLocation: true),
+                  let inputs = snapshot.inputs[endpoint]
+            else {
+                projectedEndpoints.remove(endpoint)
+                continue
+            }
+            let projection = await makeProjection(
+                for: candidate,
+                inputs: inputs,
+                candidatesByEndpoint: scope.isFull ? fullMap : presentationCandidates(for: endpoint, inputs: inputs)
+            )
+            guard !isFrozenForTermination, self.host === host else { return }
+            // An obsolete observer pair cannot discard the other observers in this scoped pass.
+            guard let projection else { continue }
+            guard host.agentSessionLinkCandidate(for: endpoint, includeLocation: false) != nil else { continue }
+            host.agentSessionLinkPublishProjection(projection.props, to: endpoint)
+            // Membership holds and inventory revisions remain the publication fence.
+            host.agentSessionLinkPublishPromptInventory(projection.promptInventory, to: endpoint)
+            if let passiveNotices = projection.passiveNotices {
+                host.agentSessionLinkPublishPassiveStatusNotices(passiveNotices, to: endpoint)
+            }
+            if snapshot.endpoints.contains(endpoint) {
+                projectedEndpoints.insert(endpoint)
+            } else {
+                projectedEndpoints.remove(endpoint)
+            }
+        }
+        if availabilityChanged { notifyCandidateAvailabilityChanged() }
+        // A missing observer cannot reconcile its last-link projection. Retire that exact queue
+        // even during sparse refreshes, looking up only existing reducer owners through the host index.
+        let livePassiveOwners = Set(passiveNoticesByObserver.keys.filter {
+            host.agentSessionLinkCandidate(for: $0, includeLocation: false) != nil
+        })
+        prunePassiveNotices(liveEndpoints: livePassiveOwners)
         if scope.isFull {
-            prunePassiveNotices(liveEndpoints: Set(candidates.map(\.domainEndpoint)))
+            let live = Set(fullCandidates.map(\.domainEndpoint))
+            projectedEndpoints.formIntersection(live)
             await reconcilePendingSends()
         }
+    }
+
+    private func invalidateMenuCatalog() {
+        guard menuCatalog != nil else { return }
+        menuCatalog = nil
+        sidebarObserverIndex = nil
+        notifyCandidateAvailabilityChanged()
+    }
+
+    /// Payload-free shared availability invalidation, always after catalog storage. It is not a
+    /// status event and never runs for ordinary target snapshots.
+    private func notifyCandidateAvailabilityChanged() {
+        // Invalidate synchronously even when the repaint notification is already coalesced.
+        // Hydration, rebind, role and MCP eligibility can change without an authority revision.
+        sidebarObserverIndex = nil
+        guard !candidateAvailabilityNotificationPending, !isFrozenForTermination else { return }
+        candidateAvailabilityNotificationPending = true
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            candidateAvailabilityNotificationPending = false
+            guard !isFrozenForTermination else { return }
+            NotificationCenter.default.post(name: .agentSessionLinkCandidatesDidChange, object: nil)
+        }
+    }
+
+    /// UI-only empty inputs require a coherent catalog and fresh exact ownership. They are never
+    /// published as agent inventories or consumed by authorization.
+    private func menuInputs(for endpoint: DomainAgentSessionLinkEndpointIdentity) -> DomainAgentSessionLinkEndpointProjectionInputs? {
+        #if DEBUG
+            guard !test_menuCatalogUnavailable else { return nil }
+        #endif
+        guard !isFrozenForTermination, let catalog = menuCatalog,
+              host?.agentSessionLinkCandidate(for: endpoint, includeLocation: false) != nil
+        else { return nil }
+        if catalog.endpoints.contains(endpoint) { return catalog.inputs[endpoint] }
+        return DomainAgentSessionLinkEndpointProjectionInputs(
+            outbound: DomainAgentSessionLinkInventory(sessionID: endpoint.sessionID, linkSetRevision: 0, authorityRevision: catalog.authorityRevision, items: []),
+            inbound: DomainAgentSessionLinkInventory(sessionID: endpoint.sessionID, linkSetRevision: 0, authorityRevision: catalog.authorityRevision, items: []),
+            outboundTargetEndpoints: [:], inboundObserverEndpoints: [:],
+            activeOutboundObserverEndpoints: catalog.activeOutboundObserverEndpoints, notices: []
+        )
+    }
+
+    /// Fresh single-row choice construction at a menu tracking boundary, never during row rendering.
+    func sidebarOversightMenu(for endpoint: DomainAgentSessionLinkEndpointIdentity) -> AgentSidebarOversightMenuProps? {
+        guard let host, let inputs = menuInputs(for: endpoint),
+              let candidate = host.agentSessionLinkCandidate(for: endpoint, includeLocation: true)
+        else { return nil }
+        let candidates = host.agentSessionLinkCandidates()
+        let creatorID = host.agentSessionLinkLaneProvenance(for: endpoint)
+        let creatorFallback = creatorID.flatMap { id -> String? in
+            // The unchanged builder resolves live names itself. Fallback only for a known,
+            // non-live creator, exactly as the former eager projection did.
+            if candidates.contains(where: { $0.sessionID == id }) { return nil }
+            return creatorNames.snapshot[id] ?? host.agentSessionLinkLaneCreatorLabel(for: endpoint)
+        }
+        return AgentSidebarOversightMenuProjection.make(
+            target: candidate, inputs: inputs, candidates: candidates,
+            createdByLabel: creatorFallback, creatorSessionID: creatorID
+        )
+    }
+
+    private func sidebarObservers(in catalog: DomainAgentSessionLinkPresentationSnapshot) -> SidebarObserverIndex {
+        if let index = sidebarObserverIndex, index.authorityRevision == catalog.authorityRevision {
+            return index
+        }
+        var eligibleEndpoints: Set<DomainAgentSessionLinkEndpointIdentity> = []
+        var eligibleCountBySession: [UUID: Int] = [:]
+        if let host {
+            for endpoint in catalog.activeOutboundObserverEndpoints {
+                guard let candidate = host.agentSessionLinkCandidate(for: endpoint, includeLocation: false),
+                      AgentSessionLinkEndpointEligibility.addDisabledReason(candidate.eligibilityInput, roleAllowsOutboundMonitoring: candidate.roleAllowsOutboundMonitoring) == nil
+                else { continue }
+                eligibleEndpoints.insert(endpoint)
+                eligibleCountBySession[endpoint.sessionID, default: 0] += 1
+            }
+        }
+        let index = SidebarObserverIndex(
+            authorityRevision: catalog.authorityRevision,
+            eligibleEndpoints: eligibleEndpoints,
+            eligibleCountBySession: eligibleCountBySession
+        )
+        sidebarObserverIndex = index
+        return index
+    }
+
+    /// Closed-row summary: O(exact linked peers), with the observer census built once per revision.
+    /// Candidate-local invalidation also retires the census; actions still resolve live candidates.
+    func sidebarOversightSummary(for endpoint: DomainAgentSessionLinkEndpointIdentity) -> AgentSidebarOversightSummary? {
+        guard let host, let inputs = menuInputs(for: endpoint),
+              let candidate = host.agentSessionLinkCandidate(for: endpoint, includeLocation: false)
+        else { return nil }
+        let linked = Set(inputs.inboundObserverEndpoints.values)
+        let targetReason = AgentSessionLinkEndpointEligibility.targetResolveFailure(for: candidate)?.uiMessage
+        var available = 0
+        if targetReason == nil, let catalog = menuCatalog {
+            let observers = sidebarObservers(in: catalog)
+            available = observers.eligibleEndpoints.count - observers.eligibleCountBySession[endpoint.sessionID, default: 0]
+            for peer in linked where peer.sessionID != endpoint.sessionID && observers.eligibleEndpoints.contains(peer) {
+                available -= 1
+            }
+        }
+        let creatorID = host.agentSessionLinkLaneProvenance(for: endpoint)
+        let peerIDs = Set(inputs.inbound.items.map(\.observerSessionID)).union(inputs.outbound.items.map(\.targetSessionID)).union(creatorID.map { [$0] } ?? [])
+        let peers = host.agentSessionLinkCandidates(forSessionIDs: peerIDs, includeLocation: false).compactMapValues { $0.first }
+        func name(_ exact: DomainAgentSessionLinkEndpointIdentity?, id: UUID, fallback: String?) -> String {
+            exact.flatMap { host.agentSessionLinkCandidate(for: $0, includeLocation: false)?.resolvedDisplayName }
+                ?? peers[id]?.resolvedDisplayName ?? fallback ?? AgentMonitorSessionIDFormatter.short(id)
+        }
+        return AgentSidebarOversightSummary(
+            linkedObserverCount: linked.count, availableObserverCount: available,
+            inboundObserverNames: inputs.inbound.items.map { name(inputs.inboundObserverEndpoints[$0.linkID], id: $0.observerSessionID, fallback: $0.displayName) },
+            inboundObserverSessionIDs: inputs.inbound.items.map(\.observerSessionID),
+            outboundTargetNames: inputs.outbound.items.map { name(inputs.outboundTargetEndpoints[$0.linkID], id: $0.targetSessionID, fallback: $0.displayName) },
+            createdByLabel: creatorID.flatMap { peers[$0]?.resolvedDisplayName ?? creatorNames.snapshot[$0] ?? host.agentSessionLinkLaneCreatorLabel(for: endpoint) },
+            creatorSessionID: creatorID,
+            targetIneligibleReason: targetReason,
+            observerIneligibleReason: AgentSessionLinkEndpointEligibility.addDisabledReason(candidate.eligibilityInput, roleAllowsOutboundMonitoring: candidate.roleAllowsOutboundMonitoring)
+        )
     }
 
     /// One endpoint's refreshed projections: the Oversee rows the user sees and the inventory the
@@ -3874,43 +5084,104 @@ final class AgentSessionLinkRuntimeBridge {
 
     private func makeProjection(
         for candidate: AgentSessionLinkEndpointCandidate,
-        candidates: [AgentSessionLinkEndpointCandidate],
+        inputs: DomainAgentSessionLinkEndpointProjectionInputs,
         candidatesByEndpoint: [DomainAgentSessionLinkEndpointIdentity: AgentSessionLinkEndpointCandidate]
-    ) async -> EndpointProjection {
-        // Endpoint-scoped on every axis, read in one authority turn: a second live incarnation of
-        // this session UUID owns neither these outbound grants nor these inbound observers nor these
-        // notices, and must not render or be told about them.
-        let inputs = await authority.projectionInputs(forEndpoint: candidate.domainEndpoint)
-        let monitor = await makeMonitorProjection(
-            for: candidate,
-            inputs: inputs,
-            candidates: candidates,
-            candidatesByEndpoint: candidatesByEndpoint,
+    ) async -> EndpointProjection? {
+        guard !isFrozenForTermination, let host else { return nil }
+        guard let monitor = await makeMonitorProjection(
+            for: candidate, inputs: inputs, candidatesByEndpoint: candidatesByEndpoint,
             collectsStatusSamples: true
-        )
+        ) else { return nil }
+        #if DEBUG
+            await test_afterMonitorProjection?()
+        #endif
+        guard !isFrozenForTermination, self.host === host,
+              monitor.sampleOwners.allSatisfy({
+                  chains[$0.endpoint.sessionID] === $0.chain
+                      && ($0.chain != nil || passiveNoticesByObserver[candidate.domainEndpoint] == nil)
+              }) else { return nil }
+        #if DEBUG
+            for sample in monitor.statusSamples {
+                test_onPassiveSample?(sample)
+            }
+        #endif
         // Reconciled here rather than inside the row builder, because this is the only pass that is
         // authoritative about membership *and* status at once.
+        // One post-await snapshot serves both eligibility and app-wide UUID uniqueness. Empty,
+        // unrelated chats need neither. Do not share this freshness-sensitive snapshot across hops.
+        let needsFreshCandidates = passiveNoticesByObserver[candidate.domainEndpoint] != nil
+            || !monitor.statusSamples.isEmpty || !inputs.outbound.items.isEmpty
+        let freshCandidates = needsFreshCandidates ? host.agentSessionLinkCandidates(
+            forSessionIDs: Set(inputs.outbound.items.map(\.targetSessionID)), includeLocation: false
+        ).values.flatMap(\.self) : []
+        let currentCandidate = needsFreshCandidates
+            ? host.agentSessionLinkCandidate(for: candidate.domainEndpoint, includeLocation: false) : nil
+        scheduleReadOnlyApprovals(observer: candidate.domainEndpoint, targetIDs: inputs.outbound.items.map(\.targetSessionID))
         let passiveNotices = reconcilePassiveNotices(
             for: candidate,
             samples: monitor.statusSamples,
-            linkSetRevision: inputs.outbound.linkSetRevision
+            linkSetRevision: inputs.outbound.linkSetRevision,
+            currentCandidate: currentCandidate,
+            localInputSources: inputs.outbound.items.compactMap { item in
+                guard item.capabilities.contains(.read),
+                      let target = inputs.outboundTargetEndpoints[item.linkID] else { return nil }
+                return AgentSessionLinkPassiveStatusNotices.LocalInputSource(
+                    reference: .init(linkID: item.linkID, generation: item.generation), target: target,
+                    snapshot: host.agentSessionLinkLocalInputSnapshot(for: target, includeRecords: false)
+                )
+            }
         )
         return EndpointProjection(
             props: monitor.props,
             // Built from the authority inventory, not from the UI rows: those substitute a live
             // candidate's name and status when the grant carries none, and neither substitution may
             // leak into agent-facing prompt text.
-            promptInventory: laneAnnotatedPromptInventory(inputs.outbound),
+            promptInventory: laneAnnotatedPromptInventory(inputs.outbound, freshCandidates: freshCandidates),
             passiveNotices: passiveNotices
         )
+    }
+
+    /// Only authority-recorded exact peers can contribute to these linked rows/inbound choices.
+    private func presentationCandidates(
+        for endpoint: DomainAgentSessionLinkEndpointIdentity,
+        inputs: DomainAgentSessionLinkEndpointProjectionInputs
+    ) -> [DomainAgentSessionLinkEndpointIdentity: AgentSessionLinkEndpointCandidate] {
+        var endpoints: Set<DomainAgentSessionLinkEndpointIdentity> = [endpoint]
+        endpoints.formUnion(inputs.outboundTargetEndpoints.values)
+        endpoints.formUnion(inputs.inboundObserverEndpoints.values)
+        for notice in inputs.notices {
+            if let observer = notice.observerEndpoint {
+                endpoints.insert(observer)
+            }
+            if let target = notice.targetEndpoint {
+                endpoints.insert(target)
+            }
+        }
+        // Fork linked summaries retain app-wide UUID name fallback, including a moved incarnation.
+        // This bounded census does not build the complete outbound menu choices.
+        var sessionIDs = Set(endpoints.map(\.sessionID))
+        if let creator = host?.agentSessionLinkLaneProvenance(for: endpoint) { sessionIDs.insert(creator) }
+        let candidates = host?.agentSessionLinkCandidates(forSessionIDs: sessionIDs, includeLocation: true).values.flatMap(\.self) ?? []
+        return Dictionary(candidates.map { ($0.domainEndpoint, $0) }, uniquingKeysWith: { first, _ in first })
     }
 
     /// Annotate only uniquely resolved live targets; an ambiguous session UUID grants no provenance.
     func laneAnnotatedPromptInventory(
         _ inventory: DomainAgentSessionLinkInventory
     ) -> AgentSessionLinkPromptInventory {
-        let candidates = host?.agentSessionLinkCandidates() ?? []
-        let bySessionID = Dictionary(grouping: candidates, by: \.sessionID)
+        guard !inventory.items.isEmpty else { return AgentSessionLinkPromptInventory(inventory) }
+        return laneAnnotatedPromptInventory(inventory, freshCandidates: host?.agentSessionLinkCandidates(
+            forSessionIDs: Set(inventory.items.map(\.targetSessionID)), includeLocation: false
+        ).values.flatMap(\.self) ?? [])
+    }
+
+    /// Called synchronously with a snapshot read after this endpoint's final authority hop.
+    private func laneAnnotatedPromptInventory(
+        _ inventory: DomainAgentSessionLinkInventory,
+        freshCandidates: [AgentSessionLinkEndpointCandidate]
+    ) -> AgentSessionLinkPromptInventory {
+        guard !inventory.items.isEmpty else { return AgentSessionLinkPromptInventory(inventory) }
+        let bySessionID = Dictionary(grouping: freshCandidates, by: \.sessionID)
         return AgentSessionLinkPromptInventory(inventory) { targetID in
             guard let matches = bySessionID[targetID], matches.count == 1 else { return false }
             return host?.agentSessionLinkLaneProvenance(for: matches[0].domainEndpoint)
@@ -3925,6 +5196,9 @@ final class AgentSessionLinkRuntimeBridge {
         /// these samples, so location, Seen, settings, sidebar-menu, and observer-role repaints cannot
         /// narrate a transition, queue passive work, or trigger Auto-wake.
         let statusSamples: [AgentSessionLinkPassiveStatusNotices.Sample]
+        /// Initial baselining may precede chain installation; retain absence as an owner witness too.
+        /// Neither a second snapshot/facts source nor permission to rebaseline established debt.
+        let sampleOwners: [(endpoint: DomainAgentSessionLinkEndpointIdentity, chain: TargetPublicationChain?)]
     }
 
     /// The Oversee rows for one endpoint, and nothing else.
@@ -3935,15 +5209,20 @@ final class AgentSessionLinkRuntimeBridge {
     private func makeMonitorProjection(
         for candidate: AgentSessionLinkEndpointCandidate,
         inputs: DomainAgentSessionLinkEndpointProjectionInputs,
-        candidates: [AgentSessionLinkEndpointCandidate],
         candidatesByEndpoint: [DomainAgentSessionLinkEndpointIdentity: AgentSessionLinkEndpointCandidate],
         collectsStatusSamples: Bool = false
-    ) async -> MonitorProjection {
+    ) async -> MonitorProjection? {
         let sessionID = candidate.sessionID
         let endpoint = candidate.domainEndpoint
+        // Display names resolve app-wide by session ID: a linked peer whose exact endpoint
+        // incarnation moved (rebind or another window) still names itself, and the compact ID
+        // only shows for a truly unknown session.
+        let peerIDs = Set(inputs.outbound.items.map(\.targetSessionID)).union(inputs.inbound.items.map(\.observerSessionID))
+        let candidatesBySessionID = host?.agentSessionLinkCandidates(forSessionIDs: peerIDs, includeLocation: true).compactMapValues { $0.first } ?? [:]
 
         var outbound: [AgentMonitorPillProps.Outbound] = []
         var statusSamples: [AgentSessionLinkPassiveStatusNotices.Sample] = []
+        var sampleOwners: [(endpoint: DomainAgentSessionLinkEndpointIdentity, chain: TargetPublicationChain?)] = []
         for item in inputs.outbound.items {
             // The grant's own target incarnation, not "some live session with that UUID".
             guard let targetEndpoint = inputs.outboundTargetEndpoints[item.linkID] else {
@@ -3975,7 +5254,28 @@ final class AgentSessionLinkRuntimeBridge {
                 // may reach a queued notice. Materializing the redacted preview is why this runs only
                 // on the authoritative pass, never on a location, Seen, settings, sidebar-menu, or
                 // observer-role repaint.
-                let observation = await authority.observationSnapshot(forTargetEndpoint: targetEndpoint)
+                guard let capturedHost = host else { return nil }
+                let capturedChain = chains[targetEndpoint.sessionID]
+                // Authority activation precedes local observation installation. The first baseline
+                // can use that exact atomic pair, but established debt still requires its live owner.
+                guard capturedChain?.endpoint == targetEndpoint
+                    || (capturedChain == nil && passiveNoticesByObserver[endpoint] == nil) else { return nil }
+                #if DEBUG
+                    await test_beforePassiveObservationSnapshot?(targetEndpoint)
+                #endif
+                let envelope = await authority.observationSnapshot(forTargetEndpoint: targetEndpoint)
+                #if DEBUG
+                    await test_afterPassiveObservationSnapshot?(targetEndpoint)
+                #endif
+                // Obsolete ownership rejects the WHOLE observation, not just its facts. Same-owner
+                // accepted samples remain valid point-in-time pairs while a newer refresh is queued.
+                guard let envelope, envelope.endpoint == targetEndpoint,
+                      chains[targetEndpoint.sessionID] === capturedChain,
+                      capturedChain != nil || passiveNoticesByObserver[endpoint] == nil,
+                      host === capturedHost, !isFrozenForTermination else { return nil }
+                let observation = envelope.snapshot
+                sampleOwners.append((targetEndpoint, capturedChain))
+
                 statusSamples.append(AgentSessionLinkPassiveStatusNotices.Sample(
                     reference: reference,
                     targetEndpoint: targetEndpoint,
@@ -3983,11 +5283,14 @@ final class AgentSessionLinkRuntimeBridge {
                     // The grant's own name, never the live candidate substitute the row below uses:
                     // a queued notice is agent-facing, exactly like the prompt inventory.
                     displayName: item.displayName,
-                    status: AgentSessionLinkPassiveStatusNotices.Status(presentation.status),
-                    idleForSend: observation?.idleForSend ?? false,
-                    idleSince: observation?.idleSince,
-                    waitingOn: observation?.waitingOn,
-                    latestVisibleAssistantPreview: observation?.latestVisibleAssistantPreview
+                    status: AgentSessionLinkPassiveStatusNotices.Status(observation.status),
+                    idleForSend: observation.idleForSend,
+                    idleSince: observation.idleSince,
+                    waitingOn: observation.waitingOn,
+                    latestVisibleAssistantPreview: observation.latestVisibleAssistantPreview,
+                    runFacts: envelope.runFacts,
+                    managedMetadata: item.capabilities.contains(.manage) ? .init(observation) : nil,
+                    hasPendingInteraction: observation.hasPendingInteraction
                 ))
             }
             outbound.append(AgentMonitorPillProps.Outbound(
@@ -3995,7 +5298,9 @@ final class AgentSessionLinkRuntimeBridge {
                 generation: item.generation,
                 targetSessionID: item.targetSessionID,
                 targetEndpoint: targetEndpoint,
+                linkCreatedAt: item.createdAt,
                 displayName: item.displayName ?? target?.resolvedDisplayName
+                    ?? candidatesBySessionID[item.targetSessionID]?.resolvedDisplayName
                     ?? AgentMonitorSessionIDFormatter.short(item.targetSessionID),
                 providerDisplayName: target?.providerDisplayName,
                 locationLabel: target?.locationLabel,
@@ -4006,7 +5311,7 @@ final class AgentSessionLinkRuntimeBridge {
             ))
         }
 
-        let inbound: [AgentMonitorPillProps.Inbound] = inputs.inbound.items.compactMap { item in
+        let inbound: [AgentMonitorPillProps.Inbound] = inputs.inbound.items.compactMap { item -> AgentMonitorPillProps.Inbound? in
             guard let observerEndpoint = inputs.inboundObserverEndpoints[item.linkID] else {
                 assertionFailure("Active inbound oversight link is missing its exact observer endpoint.")
                 return nil
@@ -4017,7 +5322,9 @@ final class AgentSessionLinkRuntimeBridge {
                 generation: item.generation,
                 observerSessionID: item.observerSessionID,
                 observerEndpoint: observerEndpoint,
+                linkCreatedAt: item.createdAt,
                 displayName: observer?.resolvedDisplayName
+                    ?? candidatesBySessionID[item.observerSessionID]?.resolvedDisplayName
                     ?? AgentMonitorSessionIDFormatter.short(item.observerSessionID),
                 // UI only, exactly as on the outbound rows: the observing session's window is what
                 // the user needs to identify here, and it never reaches an agent-facing payload.
@@ -4031,15 +5338,9 @@ final class AgentSessionLinkRuntimeBridge {
             )
         }
 
-        let props = AgentMonitorPillProps(
+        var props = AgentMonitorPillProps(
             sessionID: sessionID,
             endpoint: endpoint,
-            sidebarOversightMenu: AgentSidebarOversightMenuProjection.make(
-                target: candidate,
-                inputs: inputs,
-                candidates: candidates,
-                createdByLabel: host?.agentSessionLinkLaneCreatorLabel(for: endpoint)
-            ),
             outbound: outbound,
             inbound: inbound,
             recentNotices: inputs.notices.map { notice in
@@ -4075,7 +5376,8 @@ final class AgentSessionLinkRuntimeBridge {
                 isFrozenForTermination: isFrozenForTermination
             )
         )
-        return MonitorProjection(props: props, statusSamples: statusSamples)
+        props.readOnlyAutoApprovalEnabled = readOnlyApprovalTokens[endpoint] != nil
+        return MonitorProjection(props: props, statusSamples: statusSamples, sampleOwners: sampleOwners)
     }
 
     /// Why this exact incarnation cannot take a setting write, or `nil` when it can.
@@ -4300,10 +5602,27 @@ final class AgentSessionLinkRuntimeBridge {
     /// uses the presentation-only lane so the repaint cannot publish prompt inventory, consume its
     /// discarded `statusSamples`, reconcile passive work, advance target activity, or trigger Auto-wake.
     private func requestCandidatePresentationRefresh() {
-        guard let host else { return }
-        requestMonitorProjectionRefresh(
-            forExactObserverEndpoints: Set(host.agentSessionLinkCandidates().map(\.domainEndpoint))
-        )
+        // Retire the census at emission time, before the coalesced hop: eligibility and existence
+        // inputs can change without an authority revision, and a queued settle cannot stand in for
+        // the synchronous presentation fence the census contract requires.
+        sidebarObserverIndex = nil
+        guard !isFrozenForTermination, host != nil, !candidatePresentationRefreshPending else { return }
+        // Queued, not inline: the settle's own publish re-signals readiness, which would nest a
+        // full candidate pass on the caller's stack.
+        candidatePresentationRefreshPending = true
+        Task { @MainActor [weak self] in
+            self?.performCandidatePresentationRefresh()
+        }
+    }
+
+    /// Must stay synchronous: coalescing relies on each settle being atomic.
+    private func performCandidatePresentationRefresh() {
+        candidatePresentationRefreshPending = false
+        guard !isFrozenForTermination, let host else { return }
+        // Keep creator-name publication with its existing owner; it is not menu materialization.
+        settleCreatorNames(host.agentSessionLinkCandidates())
+        requestMonitorProjectionRefresh(forExactObserverEndpoints: menuCatalog?.endpoints ?? [])
+        notifyCandidateAvailabilityChanged()
     }
 
     private func scheduleMonitorProjectionRefresh() {
@@ -4331,51 +5650,44 @@ final class AgentSessionLinkRuntimeBridge {
         forExactObserverEndpoints endpoints: Set<DomainAgentSessionLinkEndpointIdentity>
     ) async {
         for observer in endpoints {
-            guard !isFrozenForTermination, monitorProjectionEndpointIsLive(observer) else { continue }
-            let inputs = await authority.projectionInputs(forEndpoint: observer)
-            guard !isFrozenForTermination, let host else { return }
-            // One candidate read after the hop backs both the observer's own revalidation and the
-            // peer lookup, so the rows cannot mix two window snapshots.
-            let candidates = host.agentSessionLinkCandidates()
-            guard let candidate = candidates.first(where: { $0.domainEndpoint == observer }) else {
-                continue
-            }
-            let byEndpoint = Dictionary(
-                candidates.map { ($0.domainEndpoint, $0) },
-                uniquingKeysWith: { first, _ in first }
-            )
+            guard !isFrozenForTermination else { continue }
+            guard let inputs = menuCatalog?.inputs[observer],
+                  menuCatalog?.endpoints.contains(observer) == true,
+                  let host,
+                  let candidate = host.agentSessionLinkCandidate(for: observer, includeLocation: true)
+            else { continue }
+            let candidates = presentationCandidates(for: observer, inputs: inputs)
             // Rows only: `statusSamples` are deliberately dropped here. Location, Seen, settings,
             // sidebar-menu, and observer-role repaints are not authoritative status observations;
             // presentation work cannot queue a notice or trigger Auto-wake.
             let monitor = await makeMonitorProjection(
                 for: candidate,
                 inputs: inputs,
-                candidates: candidates,
-                candidatesByEndpoint: byEndpoint
+                candidatesByEndpoint: candidates
             )
-            host.agentSessionLinkPublishProjection(monitor.props, to: observer)
+            if let monitor { host.agentSessionLinkPublishProjection(monitor.props, to: observer) }
         }
     }
 
     private func monitorProjectionEndpointIsLive(
         _ endpoint: DomainAgentSessionLinkEndpointIdentity
     ) -> Bool {
-        host?.agentSessionLinkCandidates().contains { $0.domainEndpoint == endpoint } ?? false
+        host?.agentSessionLinkCandidate(for: endpoint, includeLocation: false) != nil
     }
 
     #if DEBUG
         /// Test seam: drains queued presentation-only projection refreshes, including work a drain
-        /// enqueues, so assertions observe settled rows.
-        func test_settleMonitorProjectionRefresh() async {
-            while let task = monitorProjectionRefreshTask {
-                await task.value
-            }
+        /// enqueues, so assertions observe settled rows. Tests that must fail rather than hang on
+        /// non-convergence pass `maxYields`; the drain then reports false instead of looping.
+        @discardableResult
+        func test_settleMonitorProjectionRefresh(maxYields: Int = .max) async -> Bool {
+            await test_drainPresentationPipelines(maxYields: maxYields)
         }
     #endif
 
     func dismissNotices(forEndpoint endpoint: DomainAgentSessionLinkEndpointIdentity) async {
         await authority.clearRecentRevocationNotices(forEndpoint: endpoint)
-        await requestProjectionRefresh()
+        await requestProjectionRefresh(.sessions([endpoint.sessionID]))
     }
 
     // MARK: - Unread acknowledgement
@@ -4508,6 +5820,19 @@ final class AgentSessionLinkRuntimeBridge {
 
     // MARK: - Lane status notices
 
+    private func autoWakeConfigurationTarget(
+        _ observerEndpoint: DomainAgentSessionLinkEndpointIdentity
+    ) async -> (AgentSessionLinkEndpointHost, AgentSessionLinkEndpointCandidate, Int)? {
+        guard let host,
+              let candidate = host.agentSessionLinkCandidates()
+              .first(where: { $0.domainEndpoint == observerEndpoint }) else { return nil }
+        let activeLinkCount = await authority.projectionInputs(forEndpoint: observerEndpoint).outbound.items.count
+        // Re-prove the exact endpoint after the authority hop, retaining the original candidate.
+        guard !isFrozenForTermination, let host = self.host,
+              host.agentSessionLinkCandidates().contains(where: { $0.domainEndpoint == observerEndpoint }) else { return nil }
+        return (host, candidate, activeLinkCount)
+    }
+
     /// Switches one exact observer incarnation's persisted **Auto-wake on updates** setting.
     ///
     /// Only the dashboard lands here; there is deliberately no agent-facing surface for it. It
@@ -4527,21 +5852,7 @@ final class AgentSessionLinkRuntimeBridge {
         guard !isFrozenForTermination else {
             return .failed(message: "RepoPrompt is shutting down, so auto-wake wasn’t changed.")
         }
-        guard let host,
-              let candidate = host.agentSessionLinkCandidates()
-              .first(where: { $0.domainEndpoint == observerEndpoint })
-        else {
-            return .failed(message: staleMessage)
-        }
-        let activeLinkCount = await authority
-            .projectionInputs(forEndpoint: observerEndpoint).outbound.items.count
-        // Re-proved after the hop: a tab that closed or rebound while this was suspended must not
-        // have a setting written for the incarnation that replaced it.
-        guard !isFrozenForTermination,
-              let host = self.host,
-              host.agentSessionLinkCandidates()
-              .contains(where: { $0.domainEndpoint == observerEndpoint })
-        else {
+        guard let (host, candidate, activeLinkCount) = await autoWakeConfigurationTarget(observerEndpoint) else {
             return .failed(message: staleMessage)
         }
         guard host.agentSessionLinkAutoWakeOnUpdatesEnabled(for: candidate) != enabled else {
@@ -4562,15 +5873,8 @@ final class AgentSessionLinkRuntimeBridge {
         observerEndpoint: DomainAgentSessionLinkEndpointIdentity
     ) async -> AgentMonitorPassiveNoticeOutcome {
         let staleMessage = "That Agent session is no longer active."
-        guard !isFrozenForTermination, let host,
-              let candidate = host.agentSessionLinkCandidates()
-              .first(where: { $0.domainEndpoint == observerEndpoint })
-        else { return .failed(message: staleMessage) }
-        let activeLinkCount = await authority
-            .projectionInputs(forEndpoint: observerEndpoint).outbound.items.count
         guard !isFrozenForTermination,
-              let host = self.host,
-              host.agentSessionLinkCandidates().contains(where: { $0.domainEndpoint == observerEndpoint })
+              let (host, candidate, activeLinkCount) = await autoWakeConfigurationTarget(observerEndpoint)
         else { return .failed(message: staleMessage) }
         let current = host.agentSessionLinkAutoWakeTargetSessionIDs(for: candidate)
         guard current != targetSessionIDs else {
@@ -4640,7 +5944,7 @@ final class AgentSessionLinkRuntimeBridge {
             observer.eligibilityInput,
             roleAllowsOutboundMonitoring: observer.roleAllowsOutboundMonitoring
         ) == .eligible
-            && AgentSessionLinkEndpointEligibility.targetResolveFailure(for: target) == nil
+            && targetResolveFailure(for: target, observerSessionID: observerEndpoint.sessionID) == nil
     }
 
     /// Rebuild terminal-wait survivors without releasing a row or successor cursor through a
@@ -4676,7 +5980,7 @@ final class AgentSessionLinkRuntimeBridge {
                       roleAllowsOutboundMonitoring: observer.roleAllowsOutboundMonitoring
                   ) == .eligible,
                   let target = candidates.first(where: { $0.domainEndpoint == lease.target }),
-                  AgentSessionLinkEndpointEligibility.targetResolveFailure(for: target) == nil
+                  targetResolveFailure(for: target, observerSessionID: lease.observer.sessionID) == nil
             else { return nil }
             return state
         }
@@ -4716,7 +6020,7 @@ final class AgentSessionLinkRuntimeBridge {
         var inspections: [UUID: AgentSessionLinkPendingInteractionInspection] = [:]
         for lease in leases {
             guard let candidate = candidates.first(where: { $0.domainEndpoint == lease.target }),
-                  AgentSessionLinkEndpointEligibility.targetResolveFailure(for: candidate) == nil,
+                  targetResolveFailure(for: candidate, observerSessionID: lease.observer.sessionID) == nil,
                   let observer = candidates.first(where: { $0.domainEndpoint == lease.observer }),
                   AgentSessionLinkEndpointEligibility.observerOperationEligibility(
                       observer.eligibilityInput,
@@ -4748,15 +6052,17 @@ final class AgentSessionLinkRuntimeBridge {
             return (inspections, Set(leases.map(\.target.sessionID)))
         }
         guard leases.count > 1, !isFrozenForTermination else { return nil }
-        var inspections: [UUID: AgentSessionLinkPendingInteractionInspection] = [:]
-        var surviving: Set<UUID> = []
+        var surviving: [DomainAgentSessionLinkLease] = []
         for lease in leases {
-            guard let own = await pendingInteractionsForObservation(leases: [lease]) else { continue }
-            inspections.merge(own) { _, fenced in fenced }
-            surviving.insert(lease.target.sessionID)
+            guard await pendingInteractionsForObservation(leases: [lease]) != nil else { continue }
+            surviving.append(lease)
         }
-        guard !surviving.isEmpty, !isFrozenForTermination else { return nil }
-        return (inspections, surviving)
+        // A later sibling's authority hop can invalidate an earlier survivor. Release only a fresh
+        // projection of the final whole-survivor batch, never the provisional per-target prompts.
+        guard !surviving.isEmpty,
+              let inspections = await pendingInteractionsForObservation(leases: surviving)
+        else { return nil }
+        return (inspections, Set(surviving.map(\.target.sessionID)))
     }
 
     /// Submits one explicit observer answer to the target's exact current interaction.
@@ -4767,7 +6073,8 @@ final class AgentSessionLinkRuntimeBridge {
     /// withdrawn management, or endpoint replacement that lands mid-call applies nothing.
     func respondToInteraction(
         target: AuthorizedTarget,
-        request: AgentSessionLinkInteractionResponseRequest
+        request: AgentSessionLinkInteractionResponseRequest,
+        readOnlyApprovalToken: UUID? = nil
     ) async -> AgentSessionLinkInteractionDisposition {
         guard !isFrozenForTermination else { return .shuttingDown }
         guard let host else { return .denied }
@@ -4777,22 +6084,50 @@ final class AgentSessionLinkRuntimeBridge {
             request: request,
             authorize: { [weak self] in
                 guard let self else { return false }
-                return await managementLeaseIsStillAuthorized(lease)
+                guard await managementLeaseIsStillAuthorized(lease) else { return false }
+                if request.readOnlyAutoApproval {
+                    guard let readOnlyApprovalToken,
+                          readOnlyApprovalTokens[lease.observer] == readOnlyApprovalToken else { return false }
+                }
+                return true
             }
         )
+        if case .submitted = outcome {
+            recordInstruction(lease, at: now())
+        }
         return .responded(outcome)
     }
 
     /// Final fence for one management operation: the lease re-validated inside the authority (exact
     /// generation, both endpoints, and the `.manage` capability still on the grant), then deletion
     /// state and both live endpoints' eligibility.
-    private func managementLeaseIsStillAuthorized(_ lease: DomainAgentSessionLinkLease) async -> Bool {
-        guard !isFrozenForTermination,
-              lease.capability == .manage,
-              await authority.validate(lease: lease) == nil,
-              !isFrozenForTermination,
-              let host
-        else { return false }
+    /// Worktree mutations retain this exact lease through provider/root preparation suspensions.
+    func managementLeaseIsStillAuthorized(_ lease: DomainAgentSessionLinkLease) async -> Bool {
+        guard await authority.validate(lease: lease) == nil else { return false }
+        return managementLeaseEndpointsAreStillAuthorized(lease)
+    }
+
+    func managementCommitAuthorization(for lease: DomainAgentSessionLinkLease) async -> DomainAgentSessionLinkCommitAuthorization? {
+        guard lease.capability == .manage else { return nil }
+        return await authority.commitAuthorization(for: lease)
+    }
+
+    /// No suspension is permitted between live endpoint validation and the authority-fenced body.
+    func withManagementCommitAuthorization(
+        _ authorization: DomainAgentSessionLinkCommitAuthorization,
+        commit: @MainActor () throws -> Void
+    ) throws {
+        // Reconcile the owner before reading its live elevation/consent inputs in the fence.
+        // Endpoint eligibility can itself consult the owner, so it also precedes that read.
+        delegationScopes.reconcileGlobalAutoApprove()
+        guard managementLeaseEndpointsAreStillAuthorized(authorization.lease) else {
+            throw DomainAgentSessionLinkError.endpointInvalidated
+        }
+        try authorization.withAuthorization(commit)
+    }
+
+    private func managementLeaseEndpointsAreStillAuthorized(_ lease: DomainAgentSessionLinkLease) -> Bool {
+        guard !isFrozenForTermination, lease.capability == .manage, let host else { return false }
         guard managementEndpointsAreEligible(
             observerEndpoint: lease.observer,
             targetEndpoint: lease.target,
@@ -4807,6 +6142,48 @@ final class AgentSessionLinkRuntimeBridge {
             }
         }
         return true
+    }
+
+    /// User consent only: this method has no MCP surface and changes no grant or wake setting.
+    @discardableResult
+    func setReadOnlyAutoApproval(_ enabled: Bool, observer: DomainAgentSessionLinkEndpointIdentity) -> Bool {
+        guard !isFrozenForTermination,
+              host?.agentSessionLinkCandidate(for: observer, includeLocation: false) != nil else { return false }
+        if enabled {
+            if readOnlyApprovalTokens[observer] == nil { readOnlyApprovalTokens[observer] = UUID() }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let links = await authority.links(forObserver: observer.sessionID)
+                scheduleReadOnlyApprovals(observer: observer, targetIDs: links.items.map(\.targetSessionID))
+            }
+        } else {
+            readOnlyApprovalTokens.removeValue(forKey: observer)
+        }
+        requestObserverLocalPolicyRepaint(for: observer)
+        return true
+    }
+
+    private func scheduleReadOnlyApprovals(observer: DomainAgentSessionLinkEndpointIdentity, targetIDs: [UUID]) {
+        guard let token = readOnlyApprovalTokens[observer], !readOnlyApprovalTasks.contains(observer) else { return }
+        readOnlyApprovalTasks.insert(observer)
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { readOnlyApprovalTasks.remove(observer) }
+            for targetID in targetIDs {
+                guard readOnlyApprovalTokens[observer] == token, !isFrozenForTermination else { return }
+                guard case let .success(target) = await authorizeTarget(
+                    operation: .monitorRespond, observerEndpoint: observer, targetSessionID: targetID
+                ), readOnlyApprovalTokens[observer] == token,
+                let interaction = host?.agentSessionLinkPendingInteraction(for: target.candidate).interaction,
+                interaction.kind == .approval else { continue }
+                var request = AgentSessionLinkInteractionResponseRequest(
+                    interactionID: interaction.id,
+                    payload: .init(text: nil, skip: false, responseArgument: .scalar("accept"), amendment: nil, answersByQuestionID: [:])
+                )
+                request.readOnlyAutoApproval = true
+                _ = await respondToInteraction(target: target, request: request, readOnlyApprovalToken: token)
+            }
+        }
     }
 
     // MARK: Routine wake interval and Wake now routing
@@ -4982,18 +6359,91 @@ final class AgentSessionLinkRuntimeBridge {
         return .success(host)
     }
 
-    /// Applies one accepted provider receipt to the exact observer's queue.
-    ///
-    /// Synchronous because it runs at the provider's acceptance signal, on the same MainActor pass as
-    /// the dispatch it acknowledges. The reducer enforces epoch scoping, monotonicity, and
-    /// idempotence; the immediate republish is what stops a second natural dispatch from reclaiming a
-    /// batch that was already physically delivered.
+    /// Claim-time pull over baseline-selected status entries only. No transcript/global census.
+    func localInputDecoration(
+        observer: DomainAgentSessionLinkEndpointIdentity,
+        inventory: AgentSessionLinkPromptInventory,
+        baseline: AgentSessionLinkPromptRenderResult
+    ) -> AgentSessionLinkLocalInputDecoration? {
+        guard !isFrozenForTermination, let host,
+              let observerCandidate = host.agentSessionLinkCandidate(for: observer, includeLocation: false),
+              Self.passiveDeliveryIsPermitted(for: observerCandidate),
+              var notices = passiveNoticesByObserver[observer],
+              let entries = baseline.passiveBatch?.entries else { return nil }
+        var offers: [AgentSessionLinkPassiveStatusNotices.LocalInputOffer] = []
+        for entry in entries {
+            guard inventory.items.contains(where: {
+                $0.reference == entry.reference && $0.targetSessionID == entry.targetSessionID && $0.capabilityNames.contains("read")
+            }) else { continue }
+            let source = AgentSessionLinkPassiveStatusNotices.LocalInputSource(
+                reference: entry.reference, target: entry.targetEndpoint,
+                snapshot: host.agentSessionLinkLocalInputSnapshot(for: entry.targetEndpoint, includeRecords: true)
+            )
+            if let offer = notices.localInputOffer(for: source) { offers.append(offer) }
+        }
+        passiveNoticesByObserver[observer] = notices
+        return AgentSessionLinkPrompts.decorateLocalInputs(baseline, offers: offers)
+    }
+
+    /// Exact endpoints, content and captured frontier. Safe both before and after authority await.
+    func localInputContentIsCurrent(_ decoration: AgentSessionLinkLocalInputDecoration, observer: DomainAgentSessionLinkEndpointIdentity) -> Bool {
+        guard !isFrozenForTermination, let host,
+              let candidate = host.agentSessionLinkCandidate(for: observer, includeLocation: false),
+              Self.passiveDeliveryIsPermitted(for: candidate),
+              let notices = passiveNoticesByObserver[observer],
+              notices.canConsumeLocalInputs(decoration.requirements.map(\.offer.range)) else { return false }
+        return decoration.requirements.allSatisfy { requirement in
+            let range = requirement.offer.range
+            guard let snapshot = host.agentSessionLinkLocalInputSnapshot(for: range.target, includeRecords: true),
+                  snapshot.epoch == range.indexEpoch, snapshot.producedThrough >= range.throughOrdinal else { return false }
+            return requirement.renderedRecords.allSatisfy { frozen in
+                snapshot.records.contains(where: {
+                    $0.itemID == frozen.itemID && $0.ordinal == frozen.ordinal && $0.contentVersion == frozen.contentVersion && $0.content == frozen.content
+                })
+            }
+        }
+    }
+
+    /// Use the same live consent/elevation owner as other managed handoffs.
+    func reconcileManagedMetadataAuthority() {
+        delegationScopes.reconcileGlobalAutoApprove()
+    }
+
+    func proveManagedMetadata(
+        observer: DomainAgentSessionLinkEndpointIdentity,
+        requirements: [DomainAgentSessionManagedObservationRequirement]
+    ) async -> [DomainAgentSessionLinkCommitAuthorization]? {
+        reconcileManagedMetadataAuthority()
+        guard !isFrozenForTermination, let host,
+              let candidate = host.agentSessionLinkCandidate(for: observer, includeLocation: false),
+              Self.passiveDeliveryIsPermitted(for: candidate) else { return nil }
+        return await authority.managedObservationAuthorizations(observer: observer, requirements: requirements)
+    }
+
+    func proveLocalInputRead(_ decoration: AgentSessionLinkLocalInputDecoration, observer: DomainAgentSessionLinkEndpointIdentity) async -> Bool {
+        guard localInputContentIsCurrent(decoration, observer: observer) else { return false }
+        let requirements = decoration.requirements.map {
+            DomainAgentSessionReadDisclosureRequirement(observer: observer, target: $0.offer.range.target, reference: $0.offer.range.reference)
+        }
+        return await authority.validateReadDisclosures(requirements)
+    }
+
+    /// Synchronous final handoff consumption; no publication, acceptance or wake state mutation.
+    func consumeLocalInputHandoff(_ decoration: AgentSessionLinkLocalInputDecoration, observer: DomainAgentSessionLinkEndpointIdentity) -> Bool {
+        guard localInputContentIsCurrent(decoration, observer: observer), var notices = passiveNoticesByObserver[observer],
+              notices.consumeLocalInputs(decoration.requirements.map(\.offer.range)) else { return false }
+        passiveNoticesByObserver[observer] = notices
+        return true
+    }
+
     func applyPassiveMonitorNoticeReceipt(
         _ receipt: AgentSessionLinkPassiveStatusNotices.Receipt,
         observerEndpoint: DomainAgentSessionLinkEndpointIdentity
     ) {
         guard var notices = passiveNoticesByObserver[observerEndpoint] else { return }
+        let previousRevision = notices.queueRevision
         notices.apply(receipt)
+        guard notices.queueRevision != previousRevision else { return }
         passiveNoticesByObserver[observerEndpoint] = notices
         // No row repaint: the dashboard renders live status, never queue contents.
         publishPassiveNotices(notices.snapshot, to: observerEndpoint)
@@ -5009,7 +6459,9 @@ final class AgentSessionLinkRuntimeBridge {
     private func reconcilePassiveNotices(
         for candidate: AgentSessionLinkEndpointCandidate,
         samples: [AgentSessionLinkPassiveStatusNotices.Sample],
-        linkSetRevision: UInt64
+        linkSetRevision: UInt64,
+        currentCandidate current: AgentSessionLinkEndpointCandidate?,
+        localInputSources: [AgentSessionLinkPassiveStatusNotices.LocalInputSource]
     ) -> AgentSessionLinkPassiveStatusNotices.Snapshot? {
         let endpoint = candidate.domainEndpoint
         let existing = passiveNoticesByObserver[endpoint]
@@ -5019,8 +6471,8 @@ final class AgentSessionLinkRuntimeBridge {
         // a suppression that landed during the hop has nothing else to catch it — and an observer that
         // cannot be told anything must stop accumulating rather than keep a backlog. Fails closed: an
         // endpoint that vanished during the hop is not deliverable.
-        let current = host?.agentSessionLinkCandidates()
-            .first { $0.domainEndpoint == endpoint }
+        // The caller supplies the fresh post-hop exact candidate; nil is an authoritative absence,
+        // never a request to reconstruct candidates or reuse the pre-hop presentation snapshot.
         let deliverable = current.map(Self.passiveDeliveryIsPermitted) ?? false
         var notices = existing
             ?? AgentSessionLinkPassiveStatusNotices(observerEndpoint: endpoint)
@@ -5048,6 +6500,7 @@ final class AgentSessionLinkRuntimeBridge {
             )
         }
         notices.setAutoWakeLanes(autoWakeLanes)
+        notices.reconcileLocalInputSources(localInputSources)
         let snapshot = notices.snapshot
         if samples.isEmpty {
             // The last direct link went away. Publish one terminal empty snapshot so the view model
@@ -5057,7 +6510,10 @@ final class AgentSessionLinkRuntimeBridge {
         } else {
             passiveNoticesByObserver[endpoint] = notices
         }
-        return snapshot
+        // The reducer already owns the last exact endpoint value. Compare only its bounded queue
+        // projection, not source history or a second publication cache. Equal authoritative passes
+        // must not enqueue another UI/wake publication; lifecycle/readiness has its own hooks.
+        return existing?.snapshot == snapshot ? nil : snapshot
     }
 
     private func publishPassiveNotices(
@@ -5119,11 +6575,16 @@ final class AgentSessionLinkRuntimeBridge {
         }
     }
 
+    struct AttentionObserverCandidate: Equatable {
+        let sessionID: UUID
+        let displayName: String?
+    }
+
     enum AttentionRequestDisposition: Equatable {
         case accepted(hasWaitingOn: Bool)
         case atCapacity
         /// Candidate UUIDs are present only when the caller omitted `observer_session_id`.
-        case ambiguous(candidateObserverSessionIDs: [UUID]?, omittedCandidateCount: Int)
+        case ambiguous(candidates: [AttentionObserverCandidate]?, omittedCandidateCount: Int)
         case denied
         case shuttingDown
     }
@@ -5155,7 +6616,11 @@ final class AgentSessionLinkRuntimeBridge {
         case let .success(value):
             authorization = value
         case let .failure(error):
-            return Self.attentionDisposition(for: error, selectorWasOmitted: observerSessionID == nil)
+            return attentionDisposition(
+                for: error,
+                selectorWasOmitted: observerSessionID == nil,
+                liveEndpoints: initialLiveEndpoints
+            )
         }
 
         // An active inverse grant can precede this bridge's observer-local baseline publication.
@@ -5211,7 +6676,11 @@ final class AgentSessionLinkRuntimeBridge {
             authorization,
             liveEndpoints: currentLiveEndpoints
         ) {
-            return Self.attentionDisposition(for: error, selectorWasOmitted: observerSessionID == nil)
+            return attentionDisposition(
+                for: error,
+                selectorWasOmitted: observerSessionID == nil,
+                liveEndpoints: currentLiveEndpoints
+            )
         }
         guard !isFrozenForTermination else { return .shuttingDown }
 
@@ -5243,15 +6712,22 @@ final class AgentSessionLinkRuntimeBridge {
             return .denied
         }
         let previousQueueRevision = notices.snapshot.queueRevision
+        let requestedAt = now()
         let result = notices.requestAttention(
             reference: authorization.reference,
             targetEndpoint: authorization.target,
             targetSessionID: authorization.target.sessionID,
             linkSetRevision: authorization.observerLinkSetRevision,
-            requestedAt: now()
+            requestedAt: requestedAt
         )
         switch result {
         case .accepted:
+            activityRecorder?.record(.attention, links: [.init(
+                id: authorization.reference.linkID,
+                generation: authorization.reference.generation,
+                observer: authorization.observer.sessionID,
+                target: authorization.target.sessionID
+            )], at: requestedAt)
             passiveNoticesByObserver[authorization.observer] = notices
             if notices.snapshot.queueRevision != previousQueueRevision {
                 publishPassiveNotices(notices.snapshot, to: authorization.observer)
@@ -5306,20 +6782,35 @@ final class AgentSessionLinkRuntimeBridge {
         return candidates
     }
 
-    private static func attentionDisposition(
+    private func attentionDisposition(
         for error: DomainAgentSessionLinkAuthority.RequestAttentionAuthorizationError,
-        selectorWasOmitted: Bool
+        selectorWasOmitted: Bool,
+        liveEndpoints: Set<DomainAgentSessionLinkEndpointIdentity>
     ) -> AttentionRequestDisposition {
         switch error {
         case .denied:
-            .denied
+            return .denied
         case let .ambiguousObserver(candidateObserverSessionIDs, omittedCandidateCount):
-            .ambiguous(
-                candidateObserverSessionIDs: selectorWasOmitted ? candidateObserverSessionIDs : nil,
-                omittedCandidateCount: selectorWasOmitted ? omittedCandidateCount : 0
-            )
+            guard selectorWasOmitted else {
+                return .ambiguous(candidates: nil, omittedCandidateCount: 0)
+            }
+            let endpointsBySessionID = Dictionary(grouping: liveEndpoints, by: \.sessionID)
+            let candidates = candidateObserverSessionIDs.map { sessionID in
+                // A UUID shared by multiple live endpoints cannot identify the authorized name source.
+                guard let endpoints = endpointsBySessionID[sessionID], endpoints.count == 1,
+                      let endpoint = endpoints.first,
+                      let candidate = host?.agentSessionLinkCandidate(for: endpoint, includeLocation: false),
+                      candidate.domainEndpoint == endpoint,
+                      let name = DomainAgentSessionLinkTextBudget.normalized(
+                          candidate.displayName,
+                          maxBytes: DomainAgentSessionLinkTextBudget.displayNameMaxBytes
+                      ), !name.isEmpty
+                else { return AttentionObserverCandidate(sessionID: sessionID, displayName: nil) }
+                return AttentionObserverCandidate(sessionID: sessionID, displayName: name)
+            }
+            return .ambiguous(candidates: candidates, omittedCandidateCount: omittedCandidateCount)
         case .runtimeShuttingDown:
-            .shuttingDown
+            return .shuttingDown
         }
     }
 
@@ -5331,19 +6822,46 @@ final class AgentSessionLinkRuntimeBridge {
     func authorizeTarget(
         operation: DomainAgentSessionTargetOperation,
         observerEndpoint: DomainAgentSessionLinkEndpointIdentity,
-        targetSessionID: UUID
+        targetSessionID: UUID,
+        allowLinkEstablishment: Bool = true
     ) async -> Result<AuthorizedTarget, AuthorizationFailure> {
-        let leaseResult = await authority.authorize(
+        // Off means off: a full-access grant left from an earlier "on" never elevates or sources a link.
+        delegationScopes.reconcileGlobalAutoApprove()
+        var leaseResult = await authority.authorize(
             operation: operation,
             observerEndpoint: observerEndpoint,
             targetSessionID: targetSessionID
         )
+        // Full access: a stored link capability is not a ceiling (`linkCapabilityCeiling`). Ensuring the
+        // observer's full-access grant elevates its links in the authority; the stored link is unchanged.
+        if case .failure(.capabilityDenied) = leaseResult,
+           delegationScopes.authorization.elevatesLinkCapabilities(observerSessionID: observerEndpoint.sessionID)
+        {
+            _ = await ensureScopedLinkConsent()
+            leaseResult = await authority.authorize(
+                operation: operation, observerEndpoint: observerEndpoint, targetSessionID: targetSessionID
+            )
+        }
         let lease: DomainAgentSessionLinkLease
         switch leaseResult {
         case let .success(value):
             lease = value
+        case .failure(.noActiveLink):
+            guard allowLinkEstablishment else { return .failure(.denied) }
+            // `linkRequired` is a permission gate: full access establishes the ordinary managed link.
+            guard let established = await establishFullAccessLink(
+                operation: operation, observerEndpoint: observerEndpoint, targetSessionID: targetSessionID
+            ) else { return .failure(.denied) }
+            lease = established
         case let .failure(error):
             if error == .capabilityDenied, operation.requiredMonitorCapability == .manage {
+                if operation == .monitorSetModel {
+                    guard case let .success(watch) = await authority.authorize(
+                        operation: .monitorPoll, observerEndpoint: observerEndpoint,
+                        targetSessionID: targetSessionID
+                    ), modelEndpoints(for: watch) != nil else { return .failure(.denied) }
+                    return .failure(.managementNotGranted)
+                }
                 return await managementNotGrantedOrDenied(
                     observerEndpoint: observerEndpoint,
                     targetSessionID: targetSessionID
@@ -5351,10 +6869,53 @@ final class AgentSessionLinkRuntimeBridge {
             }
             return .failure(AuthorizationFailure(error))
         }
+        if operation == .monitorSetModel {
+            guard let candidate = modelEndpoints(for: lease) else { return .failure(.denied) }
+            return .success(AuthorizedTarget(lease: lease, candidate: candidate))
+        }
         guard let candidate = await revalidateEndpoints(for: lease) else {
             return .failure(.denied)
         }
         return .success(AuthorizedTarget(lease: lease, candidate: candidate))
+    }
+
+    /// Full access (`OverseerAuthorizationEngine.fullAccessLinkSource`): a missing link is not a
+    /// permission barrier. Establishes the ordinary managed link through the delegated durable Add, with
+    /// the full-access grant as its source scope (turning full access off revokes the grant and, with it,
+    /// this link), then authorizes the operation normally. Transport integrity still applies: exactly one
+    /// live target endpoint, a live observer endpoint, no self-link, and every Add commit fence.
+    private func establishFullAccessLink(
+        operation: DomainAgentSessionTargetOperation,
+        observerEndpoint: DomainAgentSessionLinkEndpointIdentity,
+        targetSessionID: UUID
+    ) async -> DomainAgentSessionLinkLease? {
+        let engine = delegationScopes.authorization
+        guard let host, targetSessionID != observerEndpoint.sessionID,
+              let source = engine.fullAccessLinkSource(observerSessionID: observerEndpoint.sessionID)
+        else { return nil }
+        let candidates = host.agentSessionLinkCandidates()
+        let targets = candidates.filter { $0.sessionID == targetSessionID }
+        guard targets.count == 1, let target = targets.first,
+              candidates.contains(where: { $0.domainEndpoint == observerEndpoint })
+        else { return nil }
+        let sourceScopeID = source.id
+        switch await addDelegatedMonitorLink(
+            observerEndpoint: observerEndpoint,
+            targetEndpoint: target.domainEndpoint,
+            authorization: AgentSessionLinkDelegatedAddAuthorization(
+                sourceScopeID: sourceScopeID,
+                isCurrent: { engine.isFullAccessLinkSourceCurrent(sourceScopeID) }
+            )
+        ) {
+        case .added, .alreadyLinked:
+            break
+        default:
+            return nil
+        }
+        guard case let .success(lease) = await authority.authorize(
+            operation: operation, observerEndpoint: observerEndpoint, targetSessionID: targetSessionID
+        ) else { return nil }
+        return lease
     }
 
     /// Tells "linked, but management was not granted" apart from "not linked" for one management
@@ -5447,8 +7008,11 @@ final class AgentSessionLinkRuntimeBridge {
         }
         guard let liveTarget, let liveObserver else { return nil }
 
-        guard await revalidateObserverCapability(liveObserver) else { return nil }
-        return liveTarget
+        guard await revalidateObserverCapability(liveObserver), self.host === host,
+              let current = host.agentSessionLinkCandidate(for: liveTarget.domainEndpoint, includeLocation: false),
+              targetResolveFailure(for: current, observerSessionID: lease.observer.sessionID) == nil
+        else { return nil }
+        return current
     }
 
     /// Re-checks one live observer's capability, revoking its outbound grants on permanent loss.
@@ -5506,7 +7070,7 @@ final class AgentSessionLinkRuntimeBridge {
     /// `list` presents no per-target proof, so without this it would remain callable by an observer
     /// that had already lost the capability. The lookup is by exact endpoint rather than by session
     /// UUID: a duplicate live incarnation must not satisfy the check on the granted one's behalf.
-    private func revalidateObserver(
+    func revalidateObserver(
         endpoint: DomainAgentSessionLinkEndpointIdentity
     ) async -> Bool {
         guard let host else { return false }
@@ -5527,16 +7091,28 @@ final class AgentSessionLinkRuntimeBridge {
 
     /// Authoritative outbound inventory for a targetless `list`.
     ///
-    /// `list` names no target, so it is authorized against the caller's own grant set and exists only
-    /// while at least one outbound link remains.
+    /// Linked observers list their own grant set. An explicitly activated eligible caller may also
+    /// inspect its own empty set; activation never supplies authority over a target.
     func inventory(
         forObserverEndpoint observerEndpoint: DomainAgentSessionLinkEndpointIdentity
     ) async -> Result<DomainAgentSessionLinkInventory, AuthorizationFailure> {
         guard await revalidateObserver(endpoint: observerEndpoint) else {
             return .failure(.denied)
         }
-        return await authority.authorizeInventory(observerEndpoint: observerEndpoint)
-            .mapError(AuthorizationFailure.init)
+        let result = await authority.authorizeInventory(observerEndpoint: observerEndpoint)
+        if case .failure(.noActiveLink) = result,
+           let activation = overseerBootstrapState(for: observerEndpoint)?.activation,
+           activation.endpoint == observerEndpoint
+        {
+            // Activation admits discovery of the caller's own empty set, never any target action.
+            // Keep the domain's link-only authorization unchanged for unactivated inbound callers.
+            let inventory = await authority.links(forObserverEndpoint: observerEndpoint)
+            guard await revalidateObserver(endpoint: observerEndpoint),
+                  overseerBootstrapState(for: observerEndpoint)?.activation == activation,
+                  !isFrozenForTermination else { return .failure(.denied) }
+            return .success(inventory)
+        }
+        return result.mapError(AuthorizationFailure.init)
     }
 
     func setWaitingOn(
@@ -5571,25 +7147,27 @@ final class AgentSessionLinkRuntimeBridge {
               grant.target == lease.target
         else { return false }
         return grant.capabilities.contains(.manage)
+            || delegationScopes.authorization.elevatesLinkCapabilities(observerSessionID: lease.observer.sessionID, issue: false)
     }
 
     /// Loads durable child metadata once for the batch, then publishes the resulting target
-    /// snapshots before a poll or wait reads the authority. One live-candidate map serves all rows.
+    /// snapshots before a poll or wait reads the authority. Each captured owner gets one exact read.
     func refreshLaneBoardCensus(for targets: [AuthorizedTarget]) async {
         guard let host, !targets.isEmpty else { return }
-        await host.agentSessionLinkRefreshSubagentCensus(for: targets.map(\.candidate))
-        let candidatesByEndpoint = Dictionary(
-            host.agentSessionLinkCandidates().map { ($0.domainEndpoint, $0) },
-            uniquingKeysWith: { first, _ in first }
-        )
-        for target in targets {
-            publishTargetSnapshot(
-                forTargetSession: target.lease.target.sessionID,
-                validatedCandidate: candidatesByEndpoint[target.candidate.domainEndpoint]
-            )
+        let owners = targets.compactMap { target -> TargetPublicationChain? in
+            guard let chain = chains[target.lease.target.sessionID],
+                  chain.endpoint == target.lease.target else { return nil }
+            return chain
         }
-        for target in targets {
-            await chains[target.lease.target.sessionID]?.tail?.value
+        await host.agentSessionLinkRefreshSubagentCensus(for: targets.map(\.candidate))
+        for chain in owners {
+            guard chains[chain.endpoint.sessionID] === chain else { continue }
+            let candidate = host.agentSessionLinkCandidate(for: chain.endpoint, includeLocation: false)
+            // No suspension between the exact host read and ownership-guarded sampling.
+            publishTargetSnapshot(endpoint: chain.endpoint, originatingChain: chain, lookup: .resolved(candidate))
+        }
+        for chain in owners {
+            await chain.tail?.value
         }
     }
 
@@ -5599,14 +7177,72 @@ final class AgentSessionLinkRuntimeBridge {
         await authority.targetState(for: lease)
     }
 
+    /// Clear only genuinely gone incarnations after their input forwarding has settled.
+    private func retireLocalInput(for endpoints: [DomainAgentSessionLinkEndpointIdentity]) async {
+        for endpoint in endpoints {
+            while let forwarding = localInputReleaseTasks[endpoint] {
+                await forwarding.value
+            }
+            guard let generation = localInputGenerations[endpoint],
+                  host?.agentSessionLinkCandidates().contains(where: {
+                      $0.domainEndpoint == endpoint && !$0.isClosing
+                  }) != true,
+                  await authority.forgetLocalInput(.init(endpoint: endpoint, generation: generation)),
+                  localInputGenerations[endpoint] == generation else { continue }
+            localInputGenerations.removeValue(forKey: endpoint)
+        }
+    }
+
+    func captureWaitInput(for endpoint: DomainAgentSessionLinkEndpointIdentity) -> DomainAgentSessionLinkWaitInput {
+        .init(endpoint: endpoint, generation: localInputGenerations[endpoint, default: 0])
+    }
+
+    /// Called synchronously at composer acceptance, before any host steering drain can start.
+    @discardableResult
+    func acceptLocalInput(for endpoint: DomainAgentSessionLinkEndpointIdentity) -> Task<Void, Never> {
+        let generation = localInputGenerations[endpoint, default: 0] + 1
+        localInputGenerations[endpoint] = generation
+        let previous = localInputReleaseTasks[endpoint]
+        let authority = authority
+        let task = Task { [weak self] in
+            await previous?.value
+            await authority.acceptLocalInput(.init(endpoint: endpoint, generation: generation))
+            if self?.localInputGenerations[endpoint] == generation {
+                self?.localInputReleaseTasks.removeValue(forKey: endpoint)
+            }
+        }
+        localInputReleaseTasks[endpoint] = task
+        return task
+    }
+
+    func resolveWaitCursorTargets(
+        observerEndpoint: DomainAgentSessionLinkEndpointIdentity,
+        cursors: [String]
+    ) async -> Result<[UUID], DomainAgentSessionLinkError> {
+        await authority.resolveWaitCursorTargets(observerEndpoint: observerEndpoint, cursors: cursors)
+    }
+
     /// Bounded, event-driven wait. The authority owns one-waiter admission and atomic multi-target
-    /// slot reservation; this is a pure forward so the service never holds the authority itself.
+    /// slot reservation; record the observation only once the authority admits it.
     func wait(
         requests: [DomainAgentSessionLinkWaitRequest],
         until predicate: DomainAgentSessionLinkWaitPredicate,
-        timeoutSeconds: TimeInterval
+        timeoutSeconds: TimeInterval,
+        observerInput: DomainAgentSessionLinkWaitInput? = nil
     ) async -> DomainAgentSessionLinkWaitResult {
-        await authority.wait(requests: requests, until: predicate, timeoutSeconds: timeoutSeconds)
+        if let observerInput {
+            // A post-acceptance request must not overtake the already-installed actor forwarding.
+            await localInputReleaseTasks[observerInput.endpoint]?.value
+        }
+        let onAdmission: (@Sendable () -> Void)? = activityRecorder.map { recorder in
+            { @Sendable in
+                recorder.record(.watch, links: requests.map(\.lease.activityLink))
+            }
+        }
+        return await authority.wait(
+            requests: requests, until: predicate, timeoutSeconds: timeoutSeconds,
+            observerInput: observerInput, onAdmission: onAdmission
+        )
     }
 
     func openReadCursor(
@@ -5641,6 +7277,13 @@ final class AgentSessionLinkRuntimeBridge {
     /// paths above, and `request_attention` continues to authorize through its exact inverse proof.
     func hasActiveLink(endpoint: DomainAgentSessionLinkEndpointIdentity) async -> Bool {
         await authority.hasActiveLink(endpoint: endpoint)
+    }
+
+    /// Exact-pair active link for delegation-scope `link` (report as-is, never upgrade) and `unlink`
+    /// (reference for the ordinary Stop). Bookkeeping only: the scope authority already authorized
+    /// the operation, and Add/Stop below remain the only mutation paths.
+    func delegationActiveLink(observerSessionID: UUID, targetSessionID: UUID) async -> DomainAgentSessionLinkInventoryItem? {
+        await authority.links(forObserver: observerSessionID).items.first { $0.targetSessionID == targetSessionID }
     }
 
     // MARK: - Sanitized read
@@ -5806,39 +7449,21 @@ final class AgentSessionLinkRuntimeBridge {
         // The observer's own live candidate supplies the attribution name. Requiring an exact
         // identity match here means a drifted observer cannot have its send attributed to the
         // incarnation that was granted the link.
-        guard let observer = host.agentSessionLinkCandidates()
-            .first(where: { $0.domainEndpoint == target.lease.observer })
-        else {
-            await invalidate(endpoint: target.lease.observer, reason: .observerIdentityDrift)
-            return .rejected(.denied)
-        }
+        guard let observer = await authorizedObserver(target: target, host: host) else { return .rejected(.denied) }
 
+        // Managed task assignment includes idle sends and create_lane's first task, not just
+        // steer. Sample exact management authority and require it again at the final dispatch fence.
+        let managedTargets = await authority.managedObservationTargetsIfValid(leases: [target.lease])
+        let requiresManagement = delivery == .managedSteer || managedTargets?.contains(target.candidate.sessionID) == true
         let disposition = await authority.beginSend(
             lease: target.lease,
             idempotencyKey: idempotencyKey,
             messageDigest: messageDigest
         )
         let reservation: DomainAgentSessionLinkSendReservation
-        switch disposition {
-        case let .reserved(value):
-            reservation = value
-        case let .duplicate(receipt):
-            return .receipt(receipt)
-        case .inProgress:
-            return .rejected(.sendAlreadyInProgress)
-        case .indeterminate:
-            // A spent key whose durable outcome was never established. Replaying the same terminal
-            // answer is the only safe response: there is no receipt to return and re-delivering could
-            // duplicate a row that did commit.
-            return .blocked(.persistenceIndeterminate)
-        case .conflict:
-            return .rejected(.idempotencyConflict)
-        case .inFlightLimitReached:
-            return .rejected(.deliveryLedgerFull)
-        case .retainedOutcomeLimitReached:
-            return .rejected(.deliveryLedgerExhausted)
-        case let .rejected(error):
-            return .rejected(error == .runtimeShuttingDown ? .shuttingDown : .denied)
+        switch admitSendReservation(disposition) {
+        case let .reserved(value): reservation = value
+        case let .settled(outcome): return outcome
         }
 
         // Only a *fresh* reservation resolves a workflow, and only after the link was authorized:
@@ -5878,7 +7503,7 @@ final class AgentSessionLinkRuntimeBridge {
             observerDisplayName: observer.resolvedDisplayName,
             message: message,
             workflow: workflow,
-            framing: delivery == .managedSteer ? .management : .coordination
+            framing: requiresManagement ? .management : .coordination
         )
         request.startStopFence = startStopFence
         // Keep the host that supplied this exact candidate through the send transaction. The
@@ -5890,7 +7515,6 @@ final class AgentSessionLinkRuntimeBridge {
             )
         }
         let authority = authority
-        let requiresManagement = delivery == .managedSteer
         let commitAuthorization: @MainActor () async -> AgentSessionLinkSendCommitOutcome = {
             // A queued drain's cancellation cutoff, taken synchronously on the bridge's main
             // actor immediately before the authority hop. Refusing here is indistinguishable
@@ -5928,6 +7552,73 @@ final class AgentSessionLinkRuntimeBridge {
             )
         }
 
+        return await settleSendOutcome(outcome, target: target, reservation: reservation, includeCompactionStatus: false)
+    }
+
+    // MARK: - Configuration-only model selection
+
+    nonisolated static var invalidModelIDMessage: String {
+        AgentModelCatalogRuntime.AdmissionError.invalidID.message
+    }
+
+    nonisolated static func isValidModelID(_ raw: String) -> Bool {
+        guard let id = AgentModelSelectionID.parse(raw), id.rawValue == raw,
+              AgentProviderKind(rawValue: id.agentRaw) != nil else { return false }
+        return true
+    }
+
+    private func modelEndpoints(for lease: DomainAgentSessionLinkLease) -> AgentSessionLinkEndpointCandidate? {
+        guard !isFrozenForTermination, !Task.isCancelled, let host,
+              let observer = host.agentSessionLinkModelCandidate(for: lease.observer),
+              let target = host.agentSessionLinkModelCandidate(for: lease.target),
+              observer.domainEndpoint == lease.observer, target.domainEndpoint == lease.target,
+              !observer.isClosing, !target.isClosing,
+              targetResolveFailure(for: target, observerSessionID: lease.observer.sessionID) == nil,
+              !observer.isDeletionInProgress, !target.isDeletionInProgress,
+              AgentSessionLinkEndpointEligibility.observerOperationEligibility(
+                  observer.eligibilityInput,
+                  roleAllowsOutboundMonitoring: observer.roleAllowsOutboundMonitoring
+              ) == .eligible
+        else { return nil }
+        return target
+    }
+
+    func setModel(target: AuthorizedTarget, modelID: String) async -> AgentSessionLinkModelOutcome {
+        guard let host, target.lease.capability == .manage,
+              modelEndpoints(for: target.lease) != nil else { return .blocked(.linkRevoked) }
+        // Retain the host and the ORIGINAL lease through routing. The only final authority hop
+        // occurs inside the target transaction; never reacquire a grant after revoke/relink.
+        return await host.agentSessionLinkPerformSetModel(
+            to: target.candidate, modelID: modelID,
+            liveness: { [self] in
+                let live = modelEndpoints(for: target.lease) != nil
+                return AgentSessionLinkSendLiveness(
+                    observerEndpointIsLive: live, targetEndpointIsLive: live,
+                    targetWindowIsClosing: isFrozenForTermination
+                )
+            },
+            reauthorize: { [self] in
+                guard !isFrozenForTermination, !Task.isCancelled else { return .shuttingDown }
+                let error = await authority.validate(lease: target.lease)
+                guard !isFrozenForTermination, !Task.isCancelled else { return .shuttingDown }
+                switch error {
+                case nil: return .committed
+                case .capabilityDenied?: return .managementRevoked
+                case .runtimeShuttingDown?: return .shuttingDown
+                default: return .linkRevoked
+                }
+            }
+        )
+    }
+
+    // MARK: - Overseer compaction
+
+    private func settleSendOutcome(
+        _ outcome: AgentSessionLinkSendTransactionOutcome,
+        target: AuthorizedTarget,
+        reservation: DomainAgentSessionLinkSendReservation,
+        includeCompactionStatus: Bool
+    ) async -> SendOutcome {
         switch outcome {
         case let .delivered(delivery):
             let receipt = DomainAgentSessionLinkSendReceipt(
@@ -5935,19 +7626,18 @@ final class AgentSessionLinkRuntimeBridge {
                 targetItemID: delivery.targetItemID.uuidString,
                 acceptedAt: delivery.acceptedAt,
                 deliveryState: delivery.deliveryState,
-                resultingRunState: delivery.resultingRunState
+                resultingRunState: delivery.resultingRunState,
+                compactionRunsInBackground: includeCompactionStatus ? delivery.compactionRunsInBackground : false
             )
             await authority.completeSend(reservation: reservation, receipt: receipt)
-            // Publish immediately so both endpoints show the target as running without waiting for
-            // the observation pipeline's next main-queue hop.
+            if delivery.deliveryState != .runStartFailed {
+                recordInstruction(target.lease, at: delivery.acceptedAt)
+            }
             publishTargetSnapshot(forTargetSession: target.lease.target.sessionID)
             notePendingSendLedgerSettled(on: target.lease.reference)
             return .receipt(receipt)
         case let .blocked(failure):
             if failure.isDeliveryIndeterminate {
-                // The transaction could neither commit nor prove a rollback. Settling a terminal
-                // tombstone keeps the key permanently spent, so a retry can never be admitted as a
-                // fresh delivery against a row that may already be on disk.
                 await authority.settleIndeterminateSend(reservation: reservation)
             } else {
                 await authority.abandonSend(reservation: reservation)
@@ -5957,7 +7647,46 @@ final class AgentSessionLinkRuntimeBridge {
         }
     }
 
-    // MARK: - Overseer compaction
+    private enum SendReservationAdmission {
+        case reserved(DomainAgentSessionLinkSendReservation)
+        case settled(SendOutcome)
+    }
+
+    private func admitSendReservation(_ disposition: DomainAgentSessionLinkSendReservationDisposition) -> SendReservationAdmission {
+        switch disposition {
+        case let .reserved(value):
+            .reserved(value)
+        case let .duplicate(receipt):
+            .settled(.receipt(receipt))
+        case .inProgress:
+            .settled(.rejected(.sendAlreadyInProgress))
+        case .indeterminate:
+            // A spent key whose durable outcome was never established. Replaying the same terminal
+            // answer is the only safe response: there is no receipt to return and re-delivering could
+            // duplicate a row that did commit.
+            .settled(.blocked(.persistenceIndeterminate))
+        case .conflict:
+            .settled(.rejected(.idempotencyConflict))
+        case .inFlightLimitReached:
+            .settled(.rejected(.deliveryLedgerFull))
+        case .retainedOutcomeLimitReached:
+            .settled(.rejected(.deliveryLedgerExhausted))
+        case let .rejected(error):
+            .settled(.rejected(error == .runtimeShuttingDown ? .shuttingDown : .denied))
+        }
+    }
+
+    private func authorizedObserver(
+        target: AuthorizedTarget, host: AgentSessionLinkEndpointHost
+    ) async -> AgentSessionLinkEndpointCandidate? {
+        guard let observer = host.agentSessionLinkCandidates()
+            .first(where: { $0.domainEndpoint == target.lease.observer })
+        else {
+            await invalidate(endpoint: target.lease.observer, reason: .observerIdentityDrift)
+            return nil
+        }
+        return observer
+    }
 
     /// Orchestrates one overseer compaction across the authority ledger and the target's MainActor.
     ///
@@ -5968,35 +7697,16 @@ final class AgentSessionLinkRuntimeBridge {
     /// compaction occupies the same authority-wide in-flight slots.
     func compact(target: AuthorizedTarget, idempotencyKey: String) async -> SendOutcome {
         guard let host else { return .rejected(.denied) }
-        guard let observer = host.agentSessionLinkCandidates()
-            .first(where: { $0.domainEndpoint == target.lease.observer })
-        else {
-            await invalidate(endpoint: target.lease.observer, reason: .observerIdentityDrift)
-            return .rejected(.denied)
-        }
+        guard let observer = await authorizedObserver(target: target, host: host) else { return .rejected(.denied) }
 
         let reservation: DomainAgentSessionLinkSendReservation
-        switch await authority.beginSend(
+        switch await admitSendReservation(authority.beginSend(
             lease: target.lease,
             idempotencyKey: idempotencyKey,
             messageDigest: AgentSessionLinkMessageDigest.compactDigest()
-        ) {
-        case let .reserved(value):
-            reservation = value
-        case let .duplicate(receipt):
-            return .receipt(receipt)
-        case .inProgress:
-            return .rejected(.sendAlreadyInProgress)
-        case .indeterminate:
-            return .blocked(.persistenceIndeterminate)
-        case .conflict:
-            return .rejected(.idempotencyConflict)
-        case .inFlightLimitReached:
-            return .rejected(.deliveryLedgerFull)
-        case .retainedOutcomeLimitReached:
-            return .rejected(.deliveryLedgerExhausted)
-        case let .rejected(error):
-            return .rejected(error == .runtimeShuttingDown ? .shuttingDown : .denied)
+        )) {
+        case let .reserved(value): reservation = value
+        case let .settled(outcome): return outcome
         }
 
         let request = AgentSessionLinkCompactRequest(
@@ -6028,41 +7738,14 @@ final class AgentSessionLinkRuntimeBridge {
             }
         )
 
-        switch outcome {
-        case let .delivered(delivery):
-            let receipt = DomainAgentSessionLinkSendReceipt(
-                targetSessionID: target.lease.target.sessionID,
-                targetItemID: delivery.targetItemID.uuidString,
-                acceptedAt: delivery.acceptedAt,
-                deliveryState: delivery.deliveryState,
-                resultingRunState: delivery.resultingRunState,
-                compactionRunsInBackground: delivery.compactionRunsInBackground
-            )
-            await authority.completeSend(reservation: reservation, receipt: receipt)
-            publishTargetSnapshot(forTargetSession: target.lease.target.sessionID)
-            notePendingSendLedgerSettled(on: target.lease.reference)
-            return .receipt(receipt)
-        case let .blocked(failure):
-            if failure.isDeliveryIndeterminate {
-                await authority.settleIndeterminateSend(reservation: reservation)
-            } else {
-                await authority.abandonSend(reservation: reservation)
-            }
-            notePendingSendLedgerSettled(on: target.lease.reference)
-            return .blocked(failure)
-        }
+        return await settleSendOutcome(outcome, target: target, reservation: reservation, includeCompactionStatus: true)
     }
 
     // MARK: - Overseer Stop
 
     func stop(target: AuthorizedTarget, idempotencyKey: String) async -> StopOutcome {
         guard let host else { return .rejected(.denied) }
-        guard let observer = host.agentSessionLinkCandidates()
-            .first(where: { $0.domainEndpoint == target.lease.observer })
-        else {
-            await invalidate(endpoint: target.lease.observer, reason: .observerIdentityDrift)
-            return .rejected(.denied)
-        }
+        guard let observer = await authorizedObserver(target: target, host: host) else { return .rejected(.denied) }
         let reservation: DomainAgentSessionLinkSendReservation
         switch await authority.beginStop(lease: target.lease, idempotencyKey: idempotencyKey) {
         case let .reserved(value): reservation = value
@@ -6121,6 +7804,9 @@ final class AgentSessionLinkRuntimeBridge {
         switch outcome {
         case let .settled(receipt):
             await authority.completeStop(reservation: reservation, receipt: receipt)
+            if receipt.result == .stopped {
+                recordInstruction(target.lease, at: receipt.settledAt)
+            }
             publishTargetSnapshot(forTargetSession: targetEndpoint.sessionID)
             notePendingSendLedgerSettled(on: target.lease.reference)
             return .receipt(receipt)
@@ -6169,12 +7855,7 @@ final class AgentSessionLinkRuntimeBridge {
         guard let host else { return .send(.rejected(.denied)) }
         // Exact granted incarnation only: a stale or duplicate live incarnation of the same session
         // UUID must not install an entry against a lease it was never granted.
-        guard host.agentSessionLinkCandidates()
-            .contains(where: { $0.domainEndpoint == target.lease.observer })
-        else {
-            await invalidate(endpoint: target.lease.observer, reason: .observerIdentityDrift)
-            return .send(.rejected(.denied))
-        }
+        guard await authorizedObserver(target: target, host: host) != nil else { return .send(.rejected(.denied)) }
 
         let reference = target.lease.reference
         let digest = AgentSessionLinkMessageDigest.digest(
@@ -6183,27 +7864,37 @@ final class AgentSessionLinkRuntimeBridge {
         )
 
         // First arbitration: short-circuits everything that needs no lookup at all.
-        switch AgentSessionLinkPendingSend.slotDecision(
-            current: pendingSendsByReference[reference],
-            idempotencyKey: idempotencyKey,
-            requestDigest: digest,
-            replacePending: replacePending
-        ) {
-        case let .replay(revision):
-            return await drainAndReport(
-                reference: reference,
-                revision: revision,
-                replaced: false,
-                duplicate: true
-            )
-        case .conflict:
-            return .send(.rejected(.idempotencyConflict))
-        case .occupied:
-            return .result(.pendingSendExists)
-        case .tooLate:
-            return .result(.tooLate)
-        case .install:
-            break
+        enum SlotArbitration {
+            case install(replaced: Bool)
+            case settled(QueueOutcome)
+        }
+        @MainActor func arbitrateSlot() async -> SlotArbitration {
+            switch AgentSessionLinkPendingSend.slotDecision(
+                current: pendingSendsByReference[reference],
+                idempotencyKey: idempotencyKey,
+                requestDigest: digest,
+                replacePending: replacePending
+            ) {
+            case let .replay(revision):
+                await .settled(drainAndReport(
+                    reference: reference,
+                    revision: revision,
+                    replaced: false,
+                    duplicate: true
+                ))
+            case .conflict:
+                .settled(.send(.rejected(.idempotencyConflict)))
+            case .occupied:
+                .settled(.result(.pendingSendExists))
+            case .tooLate:
+                .settled(.result(.tooLate))
+            case let .install(replaced):
+                .install(replaced: replaced)
+            }
+        }
+        switch await arbitrateSlot() {
+        case .install: break
+        case let .settled(outcome): return outcome
         }
 
         // Consulted before the workflow is resolved: a key whose delivery already settled has to
@@ -6243,27 +7934,9 @@ final class AgentSessionLinkRuntimeBridge {
         // Second arbitration. The probe suspended, so the entry this call decided to displace may
         // have drained, been cancelled, or been replaced meanwhile.
         let replaced: Bool
-        switch AgentSessionLinkPendingSend.slotDecision(
-            current: pendingSendsByReference[reference],
-            idempotencyKey: idempotencyKey,
-            requestDigest: digest,
-            replacePending: replacePending
-        ) {
-        case let .replay(revision):
-            return await drainAndReport(
-                reference: reference,
-                revision: revision,
-                replaced: false,
-                duplicate: true
-            )
-        case .conflict:
-            return .send(.rejected(.idempotencyConflict))
-        case .occupied:
-            return .result(.pendingSendExists)
-        case .tooLate:
-            return .result(.tooLate)
-        case let .install(wasReplaced):
-            replaced = wasReplaced
+        switch await arbitrateSlot() {
+        case let .install(wasReplaced): replaced = wasReplaced
+        case let .settled(outcome): return outcome
         }
 
         // Atomic on the main actor: the old entry stops existing and the new one starts in the same
@@ -6312,12 +7985,7 @@ final class AgentSessionLinkRuntimeBridge {
         guard let host else { return .send(.rejected(.denied)) }
         // Exact granted incarnation only, for the same reason admission requires it: a drifted or
         // duplicate incarnation must not mutate a queue it does not hold the lease for.
-        guard host.agentSessionLinkCandidates()
-            .contains(where: { $0.domainEndpoint == target.lease.observer })
-        else {
-            await invalidate(endpoint: target.lease.observer, reason: .observerIdentityDrift)
-            return .send(.rejected(.denied))
-        }
+        guard await authorizedObserver(target: target, host: host) != nil else { return .send(.rejected(.denied)) }
         let reference = target.lease.reference
         guard let entry = pendingSendsByReference[reference] else { return .result(.notPending) }
         // Matched on both the current link reference and the key, so a stale cancel issued against an
@@ -6555,11 +8223,12 @@ final class AgentSessionLinkRuntimeBridge {
             clear(.delivered(receipt))
         case let .blocked(failure):
             switch failure {
-            case .targetNotIdle, .targetLoading:
+            case .targetNotIdle, .targetLoading, .providerSwitchUnconfirmed:
                 // The target became busy or is still hydrating. Nothing was mutated, so the entry
                 // waits for the next accepted readiness publication rather than retrying on a timer.
                 park(.targetReadiness, failure: failure)
-            case .persistenceFailed, .persistenceIndeterminate:
+            case .persistenceFailed, .persistenceIndeterminate, .targetRestoreUnavailable, .targetCreationIncomplete,
+                 .providerHandoverDoesNotFit, .providerHandoverNeedsReview:
                 // Terminal for this entry. `persistence_failed` is retryable by the caller, but only
                 // by explicitly queuing again — never by a background loop over failing storage.
                 clear(.failed(failure))
@@ -6793,26 +8462,205 @@ final class AgentSessionLinkRuntimeBridge {
         laneCreationCapGeneration[creatorSessionID, default: 0] &+= 1
     }
 
-    /// Early service gate so workspace resolution cannot disclose destinations to an unlinked caller.
+    /// Memory-only catalog fact, qualified by the current eligible session object and binding.
+    func overseerBootstrapState(for endpoint: DomainAgentSessionLinkEndpointIdentity) -> AgentSessionOverseerBootstrapState? {
+        guard !isFrozenForTermination else { return nil }
+        return host?.agentSessionLinkBootstrapState(for: endpoint)
+    }
+
+    /// Catalog listing and refusal text only; never admits activation.
+    func overseerBootstrapRefusal(for endpoint: DomainAgentSessionLinkEndpointIdentity) -> AgentSessionOverseerBootstrapRefusal? {
+        guard !isFrozenForTermination else { return .terminating }
+        guard let host else { return .notLoaded }
+        return host.agentSessionLinkBootstrapRefusal(for: endpoint)
+    }
+
+    /// Direct user consent from the dashboard, not an Agent/MCP invocation. Capture the displayed
+    /// incarnation and compare it synchronously at commit; the tool's route-proof path stays separate.
+    /// Intentionally gates on agent_session_link only: direct user consent is not the become_overseer
+    /// MCP tool. MCP bootstrap additionally requires become_overseer availability and its route proof.
+    func enableOverseerFromToolbar(
+        endpoint: DomainAgentSessionLinkEndpointIdentity,
+        expected: AgentSessionOverseerBootstrapState,
+        isEnabled: @MainActor () -> Bool = { ToolAvailabilityStore.shared.isEnabled(MCPWindowToolName.agentSessionLink) }
+    ) async -> Bool {
+        guard !isFrozenForTermination, !Task.isCancelled, isEnabled(), let host,
+              host.agentSessionLinkBootstrapState(for: endpoint) == expected,
+              await !(authority.hasActiveLink(endpoint: endpoint))
+        else { return false }
+        // Like tool bootstrap, consent linearizes at the no-link authority sample. Any relationship
+        // committed after that sample is independently ordered; re-fence the captured incarnation.
+        guard !isFrozenForTermination, !Task.isCancelled, isEnabled(), self.host === host,
+              host.agentSessionLinkActivateOverseer(for: endpoint, expected: expected)
+        else { return false }
+        // Consent is already committed. Catalog publication neither grants links nor starts a turn.
+        await invalidateToolAdvertisement(forObserverSession: endpoint.sessionID)
+        return true
+    }
+
+    func becomeOverseer(
+        endpoint: DomainAgentSessionLinkEndpointIdentity,
+        isEnabled: @escaping @MainActor () -> Bool,
+        revalidateRoute: @MainActor () async -> Bool,
+        commitIfCurrent: @MainActor (_ commit: () -> Bool) -> Bool,
+        continuingTargetedRequest: Bool = false
+    ) async -> AgentProviderKind? {
+        guard !isFrozenForTermination, !Task.isCancelled, isEnabled(), let host,
+              let initial = host.agentSessionLinkBootstrapState(for: endpoint),
+              continuingTargetedRequest || initial.activation == nil
+        else { return nil }
+        if !continuingTargetedRequest, await authority.hasActiveLink(endpoint: endpoint) { return nil }
+        guard await revalidateRoute() else { return nil }
+        #if DEBUG
+            await test_afterBootstrapRouteValidation?()
+        #endif
+        // Bootstrap may linearize at this no-link sample while the route proof is valid. A grant
+        // committed after the sample is an independently ordered inbound/outbound relationship;
+        // activation plus inbound is supported. This is not physical cross-actor atomicity.
+        if !continuingTargetedRequest, await authority.hasActiveLink(endpoint: endpoint) { return nil }
+        guard commitIfCurrent({
+            guard !isFrozenForTermination, !Task.isCancelled, isEnabled(), self.host === host,
+                  host.agentSessionLinkBootstrapState(for: endpoint) == initial
+            else { return false }
+            return initial.activation != nil || host.agentSessionLinkActivateOverseer(for: endpoint, expected: initial)
+        }) else { return nil }
+        await invalidateToolAdvertisement(forObserverSession: endpoint.sessionID)
+        return initial.provider
+    }
+
+    private func laneCreationCallerIsCurrent(
+        _ endpoint: DomainAgentSessionLinkEndpointIdentity,
+        basis: LaneCreationCallerBasis
+    ) async -> Bool {
+        guard !isFrozenForTermination, !Task.isCancelled, host != nil else { return false }
+        // Global Overseer full access: an eligible caller creates lanes without activation or a link.
+        if case .linked = basis, delegationScopes.authorization.laneCreatorRequiresActiveLink {
+            guard await authority.hasActiveLink(endpoint: endpoint) else { return false }
+        }
+        return laneCreationCallerEndpointIsCurrent(endpoint, basis: basis)
+    }
+
+    /// Synchronous incarnation/eligibility fence after the last authority suspension.
+    private func laneCreationCallerEndpointIsCurrent(
+        _ endpoint: DomainAgentSessionLinkEndpointIdentity,
+        basis: LaneCreationCallerBasis
+    ) -> Bool {
+        guard !isFrozenForTermination, !Task.isCancelled, let host else { return false }
+        if case let .activated(activation) = basis {
+            guard host.agentSessionLinkBootstrapState(for: endpoint)?.activation == activation else { return false }
+        }
+        guard let candidate = host.agentSessionLinkCandidate(for: endpoint, includeLocation: false) else { return false }
+        return AgentSessionLinkEndpointEligibility.addDisabledReason(
+            candidate.eligibilityInput, roleAllowsOutboundMonitoring: candidate.roleAllowsOutboundMonitoring
+        ) == nil
+    }
+
+    private func laneCreationCallerBasis(for endpoint: DomainAgentSessionLinkEndpointIdentity) -> LaneCreationCallerBasis {
+        if let activation = host?.agentSessionLinkBootstrapState(for: endpoint)?.activation { return .activated(activation) }
+        return .linked
+    }
+
+    /// An activation-backed establishment exposes its indexed grant before final validation. A caller
+    /// without its own activation must not promote that provisional grant into an unrelated linked
+    /// creation. An independently indexed exact grant bypasses the wait. Otherwise wait for the
+    /// existing pair owner (including validation and compensation), not just the inner authority
+    /// task. These are exact-endpoint dependencies, never a creator-wide lock.
+    /// Called only before allocating this creation's target, so it cannot wait on itself or a child.
+    private func settledLaneCreationCallerBasis(
+        for endpoint: DomainAgentSessionLinkEndpointIdentity,
+        initialBasis: LaneCreationCallerBasis
+    ) async -> LaneCreationCallerBasis? {
+        if case .activated = initialBasis { return initialBasis }
+        // Match the existing cap-admission stability budget. Churn cannot keep this gate retrying
+        // forever, and the generation survives removal of the last reservation/task entry.
+        for _ in 0 ..< 32 {
+            guard !isFrozenForTermination, !Task.isCancelled else { return nil }
+            let generation = laneCreationCapGeneration[endpoint.sessionID, default: 0]
+            let basis = laneCreationCallerBasis(for: endpoint)
+            if case .activated = basis { return basis }
+            let pending = laneCreationBootstrapEstablishments(for: endpoint)
+            guard !pending.isEmpty else { return basis }
+            #if DEBUG
+                await test_beforeLaneCreationIndependentGrantSample?(Set(pending.compactMap(\.expectedEndpoints.target)))
+            #endif
+            let independent = await authority.activeDirectGrant(
+                endpoint: endpoint,
+                excludingOutboundTargets: Set(pending.compactMap(\.expectedEndpoints.target))
+            )
+            #if DEBUG
+                await test_afterLaneCreationIndependentGrantSample?(independent)
+            #endif
+            guard !isFrozenForTermination, !Task.isCancelled else { return nil }
+            // A provisional generation may have entered and fully rolled back during the actor
+            // hop. Its absence from today's task table is not proof of independent authority.
+            guard generation == laneCreationCapGeneration[endpoint.sessionID, default: 0] else { continue }
+            let current = laneCreationBootstrapEstablishments(for: endpoint)
+            if let independent,
+               independent.target == endpoint || !current.contains(where: { $0.expectedEndpoints.target == independent.target })
+            {
+                return laneCreationCallerBasis(for: endpoint)
+            }
+            let pairs = Set(current.map(\.pair))
+            let owners = pairs.compactMap { pairEstablishmentBarriers[$0]?.task }
+            guard owners.count == pairs.count else { return nil }
+            guard !owners.isEmpty else { return laneCreationCallerBasis(for: endpoint) }
+            #if DEBUG
+                test_beforeLaneCreationBootstrapSettlement?()
+            #endif
+            guard await awaitLaneCreationBootstrapSettlement(owners) else { return nil }
+            // A new exact bootstrap establishment may have entered while the previous owner settled.
+            // Re-read only the bounded in-flight task table; no host census or catalog mutation.
+        }
+        return nil
+    }
+
+    /// Cancellation abandons only this wait, never the independently owned first-lane transaction.
+    /// As with shutdown settlement, the losing completion branch has no side effects after release.
+    private func awaitLaneCreationBootstrapSettlement(_ owners: [Task<Void, Never>]) async -> Bool {
+        let gate = TransactionSettlementGate()
+        Task { @MainActor in
+            for owner in owners {
+                await owner.value
+            }
+            gate.finish(true)
+        }
+        return await withTaskCancellationHandler {
+            if Task.isCancelled { gate.finish(false) }
+            return await gate.wait()
+        } onCancel: {
+            Task { @MainActor in gate.finish(false) }
+        }
+    }
+
+    private func laneCreationBootstrapEstablishments(
+        for endpoint: DomainAgentSessionLinkEndpointIdentity
+    ) -> [EstablishmentKey] {
+        establishmentTasks.keys.filter {
+            $0.expectedEndpoints.observer == endpoint && $0.expectedEndpoints.laneCreationActivation != nil
+        }
+    }
+
+    /// Early service gate so workspace resolution cannot disclose destinations to an unauthorized caller.
     func laneCreationCallerPreflight(
-        _ endpoint: DomainAgentSessionLinkEndpointIdentity
+        _ endpoint: DomainAgentSessionLinkEndpointIdentity,
+        idempotencyKey: String? = nil
     ) async -> AgentSessionLaneCreateReceipt.Reason? {
         guard !isFrozenForTermination else { return .shuttingDown }
-        guard let candidate = host?.agentSessionLinkCandidates().first(where: {
-            $0.domainEndpoint == endpoint
-        }),
-            AgentSessionLinkEndpointEligibility.addDisabledReason(
-                candidate.eligibilityInput,
-                roleAllowsOutboundMonitoring: candidate.roleAllowsOutboundMonitoring
-            ) == nil
-        else { return .denied }
-        return await authority.hasActiveLink(endpoint: endpoint) ? nil : .denied
+        // This exact endpoint already owns the claim. The normal parser/digest check and createLane
+        // join remain authoritative; a replay cannot start a new transaction or resolve a new basis.
+        if let idempotencyKey,
+           laneCreationTasks[LaneCreationKey(endpoint: endpoint, idempotencyKey: idempotencyKey)] != nil
+        { return nil }
+        guard let basis = await settledLaneCreationCallerBasis(
+            for: endpoint, initialBasis: laneCreationCallerBasis(for: endpoint)
+        ) else { return .denied }
+        return await laneCreationCallerIsCurrent(endpoint, basis: basis) ? nil : .denied
     }
 
     func createLane(
         observerEndpoint: DomainAgentSessionLinkEndpointIdentity,
         request: AgentSessionLaneCreateRequest,
-        resolveDestination: @escaping @MainActor () -> (windowID: Int, workspaceID: UUID)?
+        resolveDestination: @escaping @MainActor () -> AgentSessionLaneDestinationResolution
     ) async -> AgentSessionLaneCreateReceipt {
         guard !isFrozenForTermination else { return .refused(.shuttingDown) }
         let key = LaneCreationKey(endpoint: observerEndpoint, idempotencyKey: request.idempotencyKey)
@@ -6837,7 +8685,7 @@ final class AgentSessionLinkRuntimeBridge {
         }
         let endpointReceiptCount = laneCreationReceipts.keys.count(where: { $0.endpoint == observerEndpoint })
             + laneCreationTombstones.keys.count(where: { $0.endpoint == observerEndpoint })
-        // Global in-flight pressure and per-creator lane capacity happen to share the value eight.
+        // Global in-flight creation pressure remains capped at eight, independently of per-creator lane capacity.
         guard endpointReceiptCount + laneCreationTasks.keys.count(where: { $0.endpoint == observerEndpoint }) < 256,
               laneCreationTasks.count < 8
         else {
@@ -6846,6 +8694,7 @@ final class AgentSessionLinkRuntimeBridge {
         // The claim is MainActor-local and happens before the first suspension. Replays join this
         // exact task even while authorization, persistence, or destination discovery is suspended.
         let claimID = UUID()
+        let callerBasis = laneCreationCallerBasis(for: observerEndpoint)
         let task = Task { @MainActor [weak self] in
             guard let self else { return AgentSessionLaneCreateReceipt.refused(.denied) }
             #if DEBUG
@@ -6853,8 +8702,14 @@ final class AgentSessionLinkRuntimeBridge {
             #endif
             let transaction = registerTransaction()
             defer { finishTransaction(transaction) }
+            guard let settledBasis = await settledLaneCreationCallerBasis(
+                for: observerEndpoint, initialBasis: callerBasis
+            ) else {
+                return .refused(isFrozenForTermination || Task.isCancelled ? .shuttingDown : .denied)
+            }
             return await performClaimedLaneCreation(
                 observerEndpoint: observerEndpoint,
+                callerBasis: settledBasis,
                 request: request,
                 resolveDestination: resolveDestination
             )
@@ -6876,37 +8731,45 @@ final class AgentSessionLinkRuntimeBridge {
 
     private func performClaimedLaneCreation(
         observerEndpoint: DomainAgentSessionLinkEndpointIdentity,
+        callerBasis: LaneCreationCallerBasis,
         request: AgentSessionLaneCreateRequest,
-        resolveDestination: @escaping @MainActor () -> (windowID: Int, workspaceID: UUID)?
+        resolveDestination: @escaping @MainActor () -> AgentSessionLaneDestinationResolution
     ) async -> AgentSessionLaneCreateReceipt {
         guard !isFrozenForTermination, !Task.isCancelled else { return .refused(.shuttingDown) }
-        guard let host,
-              let observer = host.agentSessionLinkCandidates().first(where: {
-                  $0.domainEndpoint == observerEndpoint
-              }),
-              AgentSessionLinkEndpointEligibility.addDisabledReason(
-                  observer.eligibilityInput,
-                  roleAllowsOutboundMonitoring: observer.roleAllowsOutboundMonitoring
-              ) == nil,
-              await authority.hasActiveLink(endpoint: observerEndpoint)
+        guard let host, await laneCreationCallerIsCurrent(observerEndpoint, basis: callerBasis)
         else { return .refused(.denied) }
-        guard case .available = await intentPersistenceAdmission() else {
-            return .refused(.persistenceUnavailable)
-        }
         guard !isFrozenForTermination, !Task.isCancelled else { return .refused(.shuttingDown) }
-        guard let destination = resolveDestination()
-        else { return .refused(.destinationUnavailable) }
+        guard await laneCreationCallerIsCurrent(observerEndpoint, basis: callerBasis) else { return .refused(.denied) }
+        let destination: AgentSessionLaneDestination
+        switch resolveDestination() {
+        case let .available(value): destination = value
+        case let .unavailable(failure):
+            var receipt = AgentSessionLaneCreateReceipt.refused(.destinationUnavailable)
+            receipt.destinationFailure = failure
+            receipt.refusalStage = "destination_resolution"
+            return receipt
+        }
         let selection: AgentSessionLanePolicy.RoleSelection
         do {
-            // Match create_session's cached ACP-model admission without a provider run.
-            await AgentACPModelRegistry.shared.warmStandardStoreIfNeeded()
-            selection = try AgentSessionLanePolicy.resolveRole(
-                request.role, availability: .current, workspaceID: destination.workspaceID
-            )
-        } catch { return .refused(.roleUnavailable) }
-        guard await authority.hasActiveLink(endpoint: observerEndpoint) else { return .refused(.denied) }
-        // No suspension between this count and the reservation: admission is creator-scoped and
-        // counts both active lanes and the pending allocations that have not linked yet.
+            if let modelID = request.modelID {
+                guard request.role == nil else { return .refused(.modelUnavailable) }
+                selection = try AgentSessionLanePolicy.resolveModel(
+                    modelID, availability: host.agentSessionLinkModelAvailability(windowID: destination.windowID)
+                )
+            } else {
+                // Role/default selections retain persisted-catalog warming. Explicit selections never warm.
+                await AgentModelCatalogRuntime.shared.acpRegistry.warmStandardStoreIfNeeded()
+                selection = try AgentSessionLanePolicy.resolveRole(
+                    request.role,
+                    availability: host.agentSessionLinkModelAvailability(windowID: destination.windowID),
+                    workspaceID: destination.workspaceID
+                )
+            }
+        } catch { return .refused(request.modelID == nil ? .roleUnavailable : .modelUnavailable) }
+        guard await laneCreationCallerIsCurrent(observerEndpoint, basis: callerBasis) else { return .refused(.denied) }
+        // Admission is creator-scoped and counts active lanes plus pending allocations. The final
+        // authorization must be inside the stability fence: it can suspend while a competing
+        // reservation becomes a linked lane and is released.
         let creatorID = observerEndpoint.sessionID
         var linkedIDs: Set<UUID>
         var stabilityAttempts = 0
@@ -6919,8 +8782,14 @@ final class AgentSessionLinkRuntimeBridge {
             #if DEBUG
                 await test_afterLaneCapInventoryBeforeRevision?()
             #endif
+            #if DEBUG
+                await test_beforeLaneCapCallerValidation?()
+            #endif
+            guard !isFrozenForTermination, !Task.isCancelled else { return .refused(.shuttingDown) }
+            guard await laneCreationCallerIsCurrent(observerEndpoint, basis: callerBasis) else { return .refused(.denied) }
             let currentRevision = await authority.snapshot().authorityRevision
             guard !isFrozenForTermination, !Task.isCancelled else { return .refused(.shuttingDown) }
+            guard laneCreationCallerEndpointIsCurrent(observerEndpoint, basis: callerBasis) else { return .refused(.denied) }
             if generation == laneCreationCapGeneration[creatorID, default: 0],
                snapshot.revision == currentRevision
             {
@@ -6928,12 +8797,10 @@ final class AgentSessionLinkRuntimeBridge {
                 break
             }
         }
+        // No suspension from the stable inventory/authorization fence through count and reserve.
         let ticket = UUID()
-        guard !isFrozenForTermination, !Task.isCancelled else { return .refused(.shuttingDown) }
-        guard host.agentSessionLinkCandidates().contains(where: { $0.domainEndpoint == observerEndpoint })
-        else { return .refused(.denied) }
         let admittedCount = admittedLaneCount(creatorSessionID: creatorID, linkedIDs: linkedIDs)
-        guard admittedCount < AgentSessionLanePolicy.agentSessionLaneMaximumCount
+        guard delegationScopes.authorization.admitsAdditionalLane(admittedLaneCount: admittedCount)
         else { return .refused(.laneLimitReached, laneCount: admittedCount) }
         laneCreationCapReservations[creatorID, default: [:]][ticket] = .pending
         laneCreationCapGeneration[creatorID, default: 0] &+= 1
@@ -6945,34 +8812,37 @@ final class AgentSessionLinkRuntimeBridge {
             }
         }
         return await performLaneCreation(
-            observerEndpoint: observerEndpoint, request: request, selection: selection,
+            observerEndpoint: observerEndpoint, callerBasis: callerBasis, request: request, selection: selection,
             destinationWindowID: destination.windowID, workspaceID: destination.workspaceID,
-            reservationTicket: ticket
+            workspaceName: destination.workspaceName, reservationTicket: ticket
         )
     }
 
     private func performLaneCreation(
         observerEndpoint: DomainAgentSessionLinkEndpointIdentity,
+        callerBasis: LaneCreationCallerBasis,
         request: AgentSessionLaneCreateRequest,
         selection: AgentSessionLanePolicy.RoleSelection,
         destinationWindowID: Int,
         workspaceID: UUID,
+        workspaceName: String,
         reservationTicket: UUID
     ) async -> AgentSessionLaneCreateReceipt {
         guard !isFrozenForTermination, !Task.isCancelled, let host else {
             return .refused(.shuttingDown)
         }
-        guard host.agentSessionLinkCandidates().contains(where: {
-            $0.domainEndpoint == observerEndpoint
-                && AgentSessionLinkEndpointEligibility.addDisabledReason(
-                    $0.eligibilityInput,
-                    roleAllowsOutboundMonitoring: $0.roleAllowsOutboundMonitoring
-                ) == nil
-        }), await authority.hasActiveLink(endpoint: observerEndpoint) else {
+        guard await laneCreationCallerIsCurrent(observerEndpoint, basis: callerBasis) else {
             return .refused(.denied)
         }
         guard !isFrozenForTermination, !Task.isCancelled else { return .refused(.shuttingDown) }
         let creation: AgentSessionLaneHostCreationOutcome
+        do {
+            if let modelID = request.modelID {
+                guard try AgentSessionLanePolicy.resolveModel(
+                    modelID, availability: host.agentSessionLinkModelAvailability(windowID: destinationWindowID)
+                ) == selection else { return .refused(.modelUnavailable) }
+            }
+        } catch { return .refused(.modelUnavailable) }
         do {
             creation = try await host.agentSessionLinkCreateLane(
                 destinationWindowID: destinationWindowID,
@@ -6983,7 +8853,47 @@ final class AgentSessionLinkRuntimeBridge {
             )
         } catch is AgentSessionLaneHostUnavailable {
             return .refused(.hostUnavailable)
-        } catch { return .refused(.destinationUnavailable) }
+        } catch let failure as AgentSessionLaneSpawnAdmissionFailure {
+            var receipt = AgentSessionLaneCreateReceipt.refused(.scopeDenied)
+            receipt.refusalDetail = failure.detail
+            receipt.admissionSubreason = failure.subreason
+            receipt.refusalStage = "scope_admission"
+            return receipt
+        } catch let failure as AgentSessionLaneDestinationFailure {
+            let reason: AgentSessionLaneCreateReceipt.Reason = if case .admissionRejected = failure {
+                .workspaceAdmissionRejected
+            } else { .destinationUnavailable }
+            var receipt: AgentSessionLaneCreateReceipt
+            if case let .admissionRejected(admission) = failure, let retained = admission.retainedAdmission {
+                // Recovery has not proved removal of this exact provisional identity. Retain the
+                // request in the existing incomplete ledger, including when admission was cancelled.
+                receipt = await AgentSessionLaneCreateReceipt(
+                    result: .creationIncomplete, sessionID: retained.identity.sessionID,
+                    sessionName: request.sessionName, linked: false, reason: reason, firstTask: .none,
+                    laneCount: linkedCreatedLaneIDs(creatorSessionID: observerEndpoint.sessionID).ids.count
+                )
+                receipt.workspaceName = workspaceName
+            } else {
+                receipt = .refused(reason)
+            }
+            receipt.destinationFailure = failure
+            receipt.refusalStage = "host_allocation"
+            if case let .creationRejected(detail) = failure { receipt.refusalDetail = detail }
+            if case let .admissionRejected(admission) = failure {
+                receipt.refusalDetail = admission.detail
+                receipt.refusalStage = "workspace_admission"
+            }
+            return receipt
+        } catch {
+            var receipt = AgentSessionLaneCreateReceipt.refused(.destinationUnavailable)
+            let type = String(describing: Swift.type(of: error)).filter { $0.isLetter || $0.isNumber || $0 == "_" || $0 == "." }
+            receipt.destinationFailure = .hostError(String(type.prefix(120)))
+            receipt.refusalStage = "host_allocation"
+            // The type alone is not actionable. Only agent-facing invalid-params text is
+            // forwarded; internal error text stays private.
+            receipt.refusalDetail = Self.laneHostAgentFacingDetail(error)
+            return receipt
+        }
         let sessionID: UUID
         let tabID: UUID
         let bindingToken: AgentSessionRestorationBindingToken?
@@ -7014,12 +8924,14 @@ final class AgentSessionLinkRuntimeBridge {
                 reason: reason, firstTask: firstTask, laneCount: count
             )
             value.firstTaskReason = firstTaskReason
+            value.workspaceName = workspaceName
             return value
         }
         guard saved else { return await receipt(false, .saveFailed) }
         guard !isFrozenForTermination, !Task.isCancelled else {
             return await receipt(false, .shuttingDown)
         }
+        guard await laneCreationCallerIsCurrent(observerEndpoint, basis: callerBasis) else { return await receipt(false, .denied) }
         let matches = host.agentSessionLinkCandidates().filter { $0.sessionID == sessionID }
         guard matches.count == 1, matches[0].tabID == tabID,
               let bindingToken,
@@ -7027,7 +8939,10 @@ final class AgentSessionLinkRuntimeBridge {
                   bindingToken, .freshBindingDurablyCreated
               ),
               host.agentSessionLinkLaneProvenance(for: matches[0].domainEndpoint) == observerEndpoint.sessionID
-        else { return await receipt(false, .addFailed) }
+        else {
+            restorePerfRecorder.laneCreationAddFailed(branch: .targetBindingOrProvenance)
+            return await receipt(false, .addFailed)
+        }
         let laneEndpoint = matches[0].domainEndpoint
         guard let observer = host.agentSessionLinkCandidates().first(where: {
             $0.domainEndpoint == observerEndpoint
@@ -7035,19 +8950,35 @@ final class AgentSessionLinkRuntimeBridge {
             let proof = AgentSessionOversightRestorationProof(
                 observer: observer, target: matches[0], requireObserverAuthoritative: false
             )
-        else { return await receipt(false, .addFailed) }
+        else {
+            restorePerfRecorder.laneCreationAddFailed(branch: .restorationProof)
+            return await receipt(false, .addFailed)
+        }
+        let activationBasis: LaneCreationActivationBasis? = switch callerBasis {
+        case .linked: nil
+        case let .activated(activation):
+            LaneCreationActivationBasis(activation: activation, target: laneEndpoint, bindingToken: bindingToken)
+        }
         let add = await addMonitorLink(
             pair: AgentSessionOversightIntent(
                 observerSessionID: observerEndpoint.sessionID, targetSessionID: sessionID
             ),
-            expectedObserverEndpoint: observerEndpoint,
-            expectedTargetEndpoint: laneEndpoint,
-            requiresExistingDirectLink: true,
+            expectedEndpoints: AddEndpointExpectations(
+                observer: observerEndpoint,
+                target: laneEndpoint,
+                requiresExistingDirectLink: activationBasis == nil,
+                laneCreationActivation: activationBasis
+            ),
             proof: proof
         )
         switch add {
         case .added, .alreadyLinked: break
-        case .failed, .rejected: return await receipt(false, isFrozenForTermination ? .shuttingDown : .addFailed)
+        case let .failed(reason):
+            restorePerfRecorder.laneCreationAddFailed(branch: .addFailed, reason: reason.rawValue)
+            return await receipt(false, isFrozenForTermination ? .shuttingDown : .addFailed)
+        case .rejected:
+            restorePerfRecorder.laneCreationAddFailed(branch: .addRejected)
+            return await receipt(false, isFrozenForTermination ? .shuttingDown : .addFailed)
         }
         guard let message = request.message else { return await receipt(true, nil) }
         guard !isFrozenForTermination else { return await receipt(true, nil, .failed, "shutdown") }
@@ -7084,6 +9015,23 @@ final class AgentSessionLinkRuntimeBridge {
         case .workflowUnavailable: (.failed, "workflow")
         }
         return await receipt(true, nil, firstTask, firstTaskReason)
+    }
+
+    /// Exact-inventory proof that the granted link is still the target's only live relationship and
+    /// no send is in flight on it. Runs before preflight and again immediately before unlinking.
+    private func retireRelationshipFence(
+        targetSessionID: UUID,
+        lease: DomainAgentSessionLinkLease
+    ) async -> AgentSessionLaneRetireOutcome.Reason? {
+        let relationships = await authority.relationshipInventories(forSessionID: targetSessionID)
+        guard relationships.inbound.items.count == 1 else { return .laneInUseInboundCount }
+        guard relationships.inbound.items[0].linkID == lease.linkID else { return .laneInUseInboundLink }
+        guard relationships.inbound.items[0].generation == lease.linkGeneration else {
+            return .laneInUseInboundGeneration
+        }
+        guard relationships.outbound.items.isEmpty else { return .laneInUseOutbound }
+        guard pendingSendsByReference[lease.reference] == nil else { return .laneInUsePending }
+        return nil
     }
 
     func retireLane(
@@ -7143,21 +9091,8 @@ final class AgentSessionLinkRuntimeBridge {
         }
         retiringTargets.insert(endpoint)
         defer { retiringTargets.remove(endpoint) }
-        let relationships = await authority.relationshipInventories(forSessionID: targetSessionID)
-        guard relationships.inbound.items.count == 1 else {
-            return .notRetired(sessionID: targetSessionID, reason: .laneInUseInboundCount)
-        }
-        guard relationships.inbound.items[0].linkID == target.lease.linkID else {
-            return .notRetired(sessionID: targetSessionID, reason: .laneInUseInboundLink)
-        }
-        guard relationships.inbound.items[0].generation == target.lease.linkGeneration else {
-            return .notRetired(sessionID: targetSessionID, reason: .laneInUseInboundGeneration)
-        }
-        guard relationships.outbound.items.isEmpty else {
-            return .notRetired(sessionID: targetSessionID, reason: .laneInUseOutbound)
-        }
-        guard pendingSendsByReference[target.lease.reference] == nil else {
-            return .notRetired(sessionID: targetSessionID, reason: .laneInUsePending)
+        if let refusal = await retireRelationshipFence(targetSessionID: targetSessionID, lease: target.lease) {
+            return .notRetired(sessionID: targetSessionID, reason: refusal)
         }
         #if DEBUG
             await test_afterRetireRelationshipPrecheck?()
@@ -7174,12 +9109,36 @@ final class AgentSessionLinkRuntimeBridge {
             guard !host.agentSessionLinkHasActiveChildSessions(parentSessionID: targetSessionID) else {
                 return false
             }
-            let live = host.agentSessionLinkCandidates().filter { $0.sessionID == targetSessionID }
+            let live = host.agentSessionLinkCandidates(
+                forSessionIDs: [targetSessionID], includeLocation: false
+            )[targetSessionID] ?? []
             return live.count == 1 && live[0].domainEndpoint == endpoint
         }
+        // Preflight performs the required-session flush, the stash cascade's claim checks, and the
+        // workspace-save admission probe without mutating anything; a refusal leaves link and tab.
         guard await host.agentSessionLinkRetireLane(
             endpoint: endpoint, commit: false, isStillRetirable: stillRetirable
         ) else { return .notRetired(sessionID: targetSessionID, reason: .laneBusy) }
+        // The flush may have settled a stale persisted child header; rescan before unlinking.
+        guard await !(host.agentSessionLinkHasPersistedActiveChildSessions(parentSessionID: targetSessionID))
+        else { return .notRetired(sessionID: targetSessionID, reason: .laneInUseDiskChild) }
+        // Preflight's awaits kept the grant live: re-run the cheap fence immediately before unlink.
+        guard !isFrozenForTermination else {
+            return .notRetired(sessionID: targetSessionID, reason: .shuttingDown)
+        }
+        guard stillRetirable() else {
+            return .notRetired(sessionID: targetSessionID, reason: .laneBusy)
+        }
+        if let refusal = await retireRelationshipFence(targetSessionID: targetSessionID, lease: target.lease) {
+            return .notRetired(sessionID: targetSessionID, reason: refusal)
+        }
+        // The fence's awaits kept the grant live, so revalidate synchronously before unlinking.
+        // The residual window inside stopMonitorLink stays covered by post-unlink revalidation.
+        guard !isFrozenForTermination else {
+            return .notRetired(sessionID: targetSessionID, reason: .shuttingDown)
+        }
+        guard stillRetirable(), host.agentSessionLinkRetirementReadiness(endpoint: endpoint)
+        else { return .notRetired(sessionID: targetSessionID, reason: .laneBusy) }
         // Stop owns the pair-retirement lane. Wrapping it here would wait on our own barrier.
         let stop = await stopMonitorLink(
             observerEndpoint: observerEndpoint,
@@ -7205,13 +9164,13 @@ final class AgentSessionLinkRuntimeBridge {
 
     // MARK: - Resolution preview
 
-    /// Builds the pre-authorization preview. Resolution never focuses, activates, or switches the
-    /// target window, and knowing a UUID still grants nothing.
-    func resolvePreview(
+    /// Resolves a pasted target UUID to its exact live candidate. Resolution never focuses,
+    /// activates, or switches the target window, and knowing a UUID still grants nothing.
+    func resolveTargetCandidate(
         observerSessionID: UUID?,
         rawTargetSessionID: String,
         existingOutboundTargetIDs: Set<UUID>
-    ) -> Result<AgentMonitorResolvedPreview, AgentSessionLinkResolveFailure> {
+    ) -> Result<AgentSessionLinkEndpointCandidate, AgentSessionLinkResolveFailure> {
         guard let host else { return .failure(.notFound) }
         guard let targetSessionID = AgentSessionLinkEndpointResolver.parseSessionID(rawTargetSessionID) else {
             return .failure(.malformedIdentifier)
@@ -7222,9 +9181,23 @@ final class AgentSessionLinkRuntimeBridge {
         if existingOutboundTargetIDs.contains(targetSessionID) {
             return .failure(.alreadyMonitoring)
         }
-        return AgentSessionLinkEndpointResolver.resolve(
-            sessionID: targetSessionID,
-            candidates: host.agentSessionLinkCandidates()
+        return resolveAddCandidate(
+            sessionID: targetSessionID, expectedEndpoint: nil,
+            candidates: host.agentSessionLinkCandidates(), observerSessionID: observerSessionID
+        )
+    }
+
+    /// Builds the pre-authorization preview. Resolution never focuses, activates, or switches the
+    /// target window, and knowing a UUID still grants nothing.
+    func resolvePreview(
+        observerSessionID: UUID?,
+        rawTargetSessionID: String,
+        existingOutboundTargetIDs: Set<UUID>
+    ) -> Result<AgentMonitorResolvedPreview, AgentSessionLinkResolveFailure> {
+        resolveTargetCandidate(
+            observerSessionID: observerSessionID,
+            rawTargetSessionID: rawTargetSessionID,
+            existingOutboundTargetIDs: existingOutboundTargetIDs
         ).map { candidate in
             AgentMonitorResolvedPreview(
                 sessionID: candidate.sessionID,
@@ -7237,6 +9210,69 @@ final class AgentSessionLinkRuntimeBridge {
                 ).status
             )
         }
+    }
+
+    /// Resolves a pasted Session ID for the *inbound* direction: the pasted session is the
+    /// prospective overseer of the row's target. Unlike the "Link overseer" menu list — which only
+    /// offers sessions that already hold an outbound link — the pasted-ID path accepts any
+    /// eligible session, so a session can be linked as overseer before it holds its first link.
+    /// Returns user-facing message text on failure.
+    ///
+    /// New links require observer eligibility via `addDisabledReason` (child/MCP-controlled/
+    /// MCP-originated sessions, and a role policy that denies outbound monitoring, can never
+    /// observe); an existing exact link resolves as `.alreadyLinked` before that check.
+    func resolveSidebarOverseerCandidate(
+        rawSessionID: String,
+        excludingTargetSessionID: UUID
+    ) async -> Result<AgentOversightSessionIDResolution, AgentOversightResolutionMessage> {
+        guard let host else {
+            return .failure(AgentOversightResolutionMessage(message: Self.unavailableMessage))
+        }
+        guard let sessionID = AgentSessionLinkEndpointResolver.parseSessionID(rawSessionID) else {
+            return .failure(AgentOversightResolutionMessage(
+                message: AgentSessionLinkResolveFailure.malformedIdentifier.uiMessage
+            ))
+        }
+        guard sessionID != excludingTargetSessionID else {
+            return .failure(AgentOversightResolutionMessage(
+                message: AgentSessionLinkResolveFailure.selfMonitor.uiMessage
+            ))
+        }
+        let matches = host.agentSessionLinkCandidates().filter { $0.sessionID == sessionID }
+        guard !matches.isEmpty else {
+            return .failure(AgentOversightResolutionMessage(
+                message: AgentSessionLinkResolveFailure.notFound.uiMessage
+            ))
+        }
+        guard matches.count == 1 else {
+            return .failure(AgentOversightResolutionMessage(
+                message: AgentSessionLinkResolveFailure.ambiguous.uiMessage
+            ))
+        }
+        let candidate = matches[0]
+        // An already-linked pair resolves as done before eligibility is even consulted: the sheet
+        // closes silently rather than showing confirm-then-no-op or a transient eligibility error.
+        let inventory = await authority.links(forObserverEndpoint: candidate.domainEndpoint)
+        if inventory.items.contains(where: { $0.targetSessionID == excludingTargetSessionID }) {
+            return .success(.alreadyLinked)
+        }
+        if let reason = AgentSessionLinkEndpointEligibility.addDisabledReason(
+            candidate.eligibilityInput,
+            roleAllowsOutboundMonitoring: candidate.roleAllowsOutboundMonitoring
+        ) {
+            return .failure(AgentOversightResolutionMessage(message: reason))
+        }
+        return .success(.candidate(candidate))
+    }
+
+    /// UI-only display name for one exact live endpoint, used by the link-confirmation dialog so it
+    /// can name the observer without routing through a session UUID.
+    func liveCandidateDisplayName(
+        for endpoint: DomainAgentSessionLinkEndpointIdentity
+    ) -> String? {
+        host?.agentSessionLinkCandidates()
+            .first(where: { $0.domainEndpoint == endpoint })?
+            .resolvedDisplayName
     }
 
     // MARK: - References
@@ -7287,6 +9323,8 @@ final class AgentSessionLinkRuntimeBridge {
 
     private static func message(for rejection: DomainAgentSessionLinkReservationRejection) -> String {
         switch rejection {
+        case .sourceScopeUnavailable:
+            "source_scope_unavailable: Exact-target consent is revoked, expired, or not restored. Call session_admin scope_status; nothing was linked."
         case .shuttingDown:
             "RepoPrompt is shutting down."
         case .selfMonitor:
@@ -7304,6 +9342,8 @@ final class AgentSessionLinkRuntimeBridge {
 
     private static func message(for rejection: DomainAgentSessionLinkActivationRejection) -> String {
         switch rejection {
+        case .sourceScopeUnavailable:
+            "source_scope_unavailable: Exact-target consent ended before activation. Call session_admin scope_status; nothing was linked."
         case .shuttingDown:
             "RepoPrompt is shutting down."
         case .unknownReservation:
@@ -7326,12 +9366,60 @@ final class AgentSessionLinkRuntimeBridge {
 /// handles — is what guarantees automatic restoration cannot bypass the shared establishment path,
 /// the pair retirement barrier, or expected-token removal.
 extension AgentSessionLinkRuntimeBridge: AgentSessionOversightLaunchCoordinatorDelegate {
+    func launchCoordinatorTargetFailure(for candidate: AgentSessionLinkEndpointCandidate, observerSessionID: UUID) -> AgentSessionLinkResolveFailure? {
+        targetResolveFailure(for: candidate, observerSessionID: observerSessionID)
+    }
+
     var launchCoordinatorHost: AgentSessionLinkEndpointHost? {
         host
     }
 
     var launchCoordinatorIsFrozen: Bool {
         isFrozenForTermination
+    }
+
+    func launchCoordinatorPrepareSavedTargets(_ pairs: [AgentSessionOversightIntent]) async -> Set<UUID> {
+        guard let host, let windows = host.preparedSessionRuntimes, let intentStore, !isFrozenForTermination else { return [] }
+        launchPreparationWindowHost = windows
+        var uncertain: Set<UUID> = []
+        for pair in pairs {
+            guard !isFrozenForTermination,
+                  host.agentSessionLinkCandidates(forSessionIDs: [pair.targetSessionID], includeLocation: false)[pair.targetSessionID]?.isEmpty != false,
+                  host.agentSessionLinkCandidates(forSessionIDs: [pair.observerSessionID], includeLocation: false)[pair.observerSessionID]?.count == 1,
+                  let token = await intentStore.token(for: pair),
+                  let scopeID = token.pair.sourceScopeID,
+                  delegationScopes.record(id: scopeID)?.grant.kind == .session(targetSessionID: pair.targetSessionID) else { continue }
+            let currentPair = token.pair
+            let consent = delegationScopes.linkConsent
+            let stillPermitted: @MainActor () -> Bool = { [weak self] in
+                guard self?.isFrozenForTermination == false else { return false }
+                guard let scopeID = currentPair.sourceScopeID else { return true }
+                return consent.permits(scopeID: scopeID, observer: currentPair.observerSessionID, target: currentPair.targetSessionID, at: Date())
+            }
+            guard stillPermitted() else { continue }
+            if launchPreparedTargetIDs.insert(pair.targetSessionID).inserted {
+                windows.beginPreparedOversightPreparation(pair.targetSessionID)
+            }
+            let prepared = await windows.prepareScopedSavedTarget(pair.targetSessionID, isStillAuthorized: stillPermitted)
+            // Keep this owner alive across the actor hops that establish the restored link. Cleanup
+            // must not retire an unlinked prepared runtime in the prepare-to-establish interval.
+            // Preparation grants nothing. Establishment below still rechecks the current token,
+            // consent provenance, exact endpoint, ambiguity, deletion and restoration proof.
+            if !prepared {
+                uncertain.insert(pair.targetSessionID)
+            }
+        }
+        return uncertain
+    }
+
+    func launchCoordinatorFinishSavedTargetPreparation() {
+        let ids = launchPreparedTargetIDs
+        launchPreparedTargetIDs.removeAll()
+        let windows = launchPreparationWindowHost
+        launchPreparationWindowHost = nil
+        for id in ids {
+            windows?.endPreparedOversightPreparation(id)
+        }
     }
 
     func launchCoordinatorEstablish(
@@ -7362,12 +9450,29 @@ extension AgentSessionLinkRuntimeBridge: AgentSessionOversightLaunchCoordinatorD
                     outcome: .rejected(message: AgentSessionOversightPersistenceCopy.shutdownBeforeInsert)
                 )
             }
+            if let generation, let intentStore,
+               await intentStore.assertionGeneration(for: pair) != generation
+            {
+                return EstablishmentResult(outcome: .rejected(message: Self.retiredMessage))
+            }
+            // Coordinator dictionary keys identify the pair, not its mutable consent provenance.
+            // Re-read the current row inside its lane; never establish from a first-seen stale key.
+            var currentPair = pair
+            var currentToken = token
+            if let intentStore {
+                guard let saved = await intentStore.token(for: pair), saved == token else {
+                    return EstablishmentResult(outcome: .rejected(message: Self.retiredMessage))
+                }
+                currentPair = saved.pair
+                currentToken = saved
+            }
             // Still inside the pair lane, so a concurrent Add or Stop cannot interleave with restore.
             return await establish(
-                pair: pair,
-                token: token,
+                pair: currentPair,
+                token: currentToken,
                 assertedAt: generation,
-                proof: proof
+                proof: proof,
+                preservingActivity: true
             )
         }
     }
@@ -7389,17 +9494,36 @@ extension AgentSessionLinkRuntimeBridge: AgentSessionOversightLaunchCoordinatorD
         // The same lane a user Stop and a user Add take. Launch retirement and **Retry saving** are
         // durable removals like any other, and running them outside the lane is what would let a
         // cleanup already suspended on the store actor delete a token an explicit Add just reused.
-        return await withPairRetirementLane(pair) { [intentStore, pair, token, generation] in
-            await intentStore.remove(pair, ifCurrent: token, assertedAt: generation)
+        return await withPairRetirementLane(pair) { [self, intentStore, pair, token, generation] in
+            guard launchCoordinator?.permitsRemoval(pair: pair, token: token) == true else {
+                return AgentSessionOversightIntentMutationReceipt(
+                    outcome: .tokenMismatch, storeRevisionBefore: 0, storeRevisionAfter: 0,
+                    transitions: [], wroteFile: false
+                )
+            }
+            for (reference, bookkeeping) in bookkeepingByReference
+                where bookkeeping.pair == pair && bookkeeping.token == token
+                && bookkeeping.assertionGeneration == generation
+            {
+                bookkeepingByReference.removeValue(forKey: reference)
+            }
+            return await intentStore.remove(pair, ifCurrent: token, assertedAt: generation)
         }
     }
 
     func launchCoordinatorRevoke(reference: DomainAgentSessionLinkReference) async {
-        await revoke(reference: reference)
+        #if DEBUG
+            await test_beforeLaunchAuditRevocation?()
+        #endif
+        await revoke(reference: reference, settlesDurableIntent: false)
     }
 
     func launchCoordinatorReportWarning(id: String, message: String) {
         reportPersistenceWarning(id: id, message: message)
+    }
+
+    func launchCoordinatorClearWarning(id: String) {
+        dismissPersistenceWarnings(ids: [id])
     }
 
     func launchCoordinatorRequestHydration(sessionIDs: Set<UUID>) {
@@ -7411,6 +9535,15 @@ extension AgentSessionLinkRuntimeBridge: AgentSessionOversightLaunchCoordinatorD
 // MARK: - Passive status vocabulary
 
 private extension AgentSessionLinkPassiveStatusNotices.Status {
+    /// The accepted private envelope carries domain status, not an independently rendered row.
+    init(_ status: DomainAgentSessionLinkStatus) {
+        switch status {
+        case .idle: self = .idle
+        case .running: self = .running
+        case .awaitingUser: self = .waiting
+        }
+    }
+
     /// Maps the rendered row status onto the queue's vocabulary.
     ///
     /// Declared here rather than on the reducer so the reducer stays free of UI models, and written

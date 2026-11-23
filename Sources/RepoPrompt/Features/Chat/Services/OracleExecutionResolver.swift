@@ -1,5 +1,62 @@
 import Foundation
+import RepoPromptAIContracts
 import RepoPromptDomainRuntime
+import RepoPromptSettingsCore
+
+enum AppOracleGroupRouting {
+    static func usesGroup(additionalModelRaws: [String]) -> Bool {
+        !additionalModelRaws.isEmpty
+    }
+
+    static func executionProfile(for model: AIModel) -> OracleExecutionProfile? {
+        let effort: String?
+        if model.providerType == .grokBuild {
+            let snapshot = AgentModelCatalogRuntime.shared.acpRegistry.resolvedSnapshotIncludingStandardStore(for: .grokBuild)
+            effort = GrokBuildModelSpecifier.decompose(
+                raw: model.modelName,
+                options: snapshot?.options ?? []
+            )?.explicitEffort?.rawValue
+        } else {
+            effort = model.defaultReasoningEffort
+        }
+        return try? OracleExecutionProfile(
+            providerID: providerID(for: model),
+            modelID: model.modelName,
+            effectiveReasoningEffort: effort
+        )
+    }
+
+    static func providerID(for model: AIModel) -> String {
+        if case let .customProvider(_, provider, _) = model {
+            return provider
+        }
+        return providerID(for: model.providerType)
+    }
+
+    private static func providerID(for provider: AIProviderType) -> String {
+        switch provider {
+        case .anthropic: "anthropic"
+        case .openAI: "openAI"
+        case .ollama: "ollama"
+        case .azure: "azure"
+        case .openRouter: "openRouter"
+        case .gemini: "gemini"
+        case .deepseek: "deepseek"
+        case .customProvider: "customProvider"
+        case .fireworks: "fireworks"
+        case .grok: "grok"
+        case .groq: "groq"
+        case .zAI: "zAI"
+        case .claudeCode: "claudeCode"
+        case .codex: "codex"
+        case .openCode: "openCode"
+        case .cursor: "cursor"
+        case .grokBuild: "grokBuild"
+        case .antigravity: "antigravity"
+        case .devin: "devin"
+        }
+    }
+}
 
 struct OraclePromptConfiguration {
     let chatPreset: ChatPreset
@@ -93,19 +150,23 @@ struct ResolvedOracleExecution {
     let models: [AIModel]
     let promptConfiguration: OraclePromptConfiguration
     let selection: OracleExecutionSelection
+    /// Caller-facing delivery policy, never provider prompt configuration or canonical history.
+    let reconciliationGuidance: String?
 
     fileprivate init(
         mode: OracleMode,
         roster: OracleRoster,
         models: [AIModel],
         promptConfiguration: OraclePromptConfiguration,
-        selection: OracleExecutionSelection
+        selection: OracleExecutionSelection,
+        reconciliationGuidance: String?
     ) {
         self.mode = mode
         self.roster = roster
         self.models = models
         self.promptConfiguration = promptConfiguration
         self.selection = selection
+        self.reconciliationGuidance = reconciliationGuidance
     }
 
     var primaryModel: AIModel {
@@ -137,6 +198,7 @@ enum OracleExecutionResolutionError: LocalizedError, Equatable {
     case presetsUnavailable(String)
     case presetNotFound(String)
     case presetModeUnsupported(name: String, mode: String)
+    case missingConfiguredOracleModel
     case invalidRoster(String)
     case invalidModel(presetName: String?, laneIndex: Int, modelID: String)
     case unavailableModel(presetName: String?, laneIndex: Int, model: AIModel)
@@ -156,6 +218,8 @@ enum OracleExecutionResolutionError: LocalizedError, Equatable {
             "Model preset '\(choice)' was not found."
         case let .presetModeUnsupported(name, mode):
             "Model preset '\(name)' does not support \(mode.capitalized) mode."
+        case .missingConfiguredOracleModel:
+            "Choose an Oracle model before starting a conversation."
         case let .invalidRoster(message):
             message
         case let .invalidModel(presetName, laneIndex, modelID):
@@ -214,17 +278,18 @@ struct OracleExecutionResolver {
     func resolve(
         choice: OracleStartChoice,
         mode rawMode: String,
-        snapshot: OracleSelectionSnapshot
+        snapshot: OracleSelectionSnapshot,
+        additionalOracles: [String]? = nil
     ) throws -> ResolvedOracleExecution {
         let mode = try normalizedMode(rawMode)
         if snapshot.origin == .contextBuilderUI {
-            return try resolveContextBuilderUI(mode: mode, snapshot: snapshot)
+            return try resolveContextBuilderUI(mode: mode, snapshot: snapshot, additionalOracles: additionalOracles)
         }
 
         let presetsExposed = snapshot.modelPresetsExposed && !snapshot.modelPresetsTemporarilyDisabled
         switch choice {
         case .automatic:
-            return try resolveAutomatic(mode: mode, snapshot: snapshot, presetsExposed: presetsExposed)
+            return try resolveAutomatic(mode: mode, snapshot: snapshot, presetsExposed: presetsExposed, additionalOracles: additionalOracles)
         case let .contextBuilderPreset(identifier):
             guard presetsExposed else {
                 throw OracleExecutionResolutionError.presetsUnavailable(identifier)
@@ -232,13 +297,14 @@ struct OracleExecutionResolver {
             guard let preset = matchingPreset(identifier, in: snapshot.modelPresets) else {
                 throw OracleExecutionResolutionError.presetNotFound(identifier)
             }
-            return try resolvePreset(preset, mode: mode, snapshot: snapshot, automatic: false)
+            return try resolvePreset(preset, mode: mode, snapshot: snapshot, automatic: false, additionalOracles: additionalOracles)
         case let .oracleSend(identifier):
             return try resolveOracleSendChoice(
                 identifier,
                 mode: mode,
                 snapshot: snapshot,
-                presetsExposed: presetsExposed
+                presetsExposed: presetsExposed,
+                additionalOracles: additionalOracles
             )
         }
     }
@@ -266,7 +332,8 @@ struct OracleExecutionResolver {
             presetName: nil,
             chatPreset: chatPreset,
             mode: mode,
-            selection: .conversation
+            selection: .conversation,
+            profile: snapshot.agentModelsProfile
         )
     }
 
@@ -274,14 +341,15 @@ struct OracleExecutionResolver {
         _ identifier: String,
         mode: OracleMode,
         snapshot: OracleSelectionSnapshot,
-        presetsExposed: Bool
+        presetsExposed: Bool,
+        additionalOracles: [String]?
     ) throws -> ResolvedOracleExecution {
         let normalized = identifier.trimmingCharacters(in: .whitespacesAndNewlines)
         if presetsExposed, let preset = exactMatchingPreset(normalized, in: snapshot.modelPresets) {
-            return try resolvePreset(preset, mode: mode, snapshot: snapshot, automatic: false)
+            return try resolvePreset(preset, mode: mode, snapshot: snapshot, automatic: false, additionalOracles: additionalOracles)
         }
         if normalized.caseInsensitiveCompare("current_chat_model") == .orderedSame {
-            return try resolveAgentModels(mode: mode, snapshot: snapshot)
+            return try resolveAgentModels(mode: mode, snapshot: snapshot, additionalOracles: additionalOracles)
         }
         if resolveModel(normalized) != nil {
             let roster = [normalized] + snapshot.agentModelsProfile.additionalOracleModelRaws
@@ -290,11 +358,13 @@ struct OracleExecutionResolver {
                 presetName: nil,
                 chatPreset: defaultChatPreset(mode: mode, snapshot: snapshot),
                 mode: mode,
-                selection: .rawPrimaryOverride(normalized)
+                selection: .rawPrimaryOverride(normalized),
+                profile: snapshot.agentModelsProfile,
+                additionalOracles: additionalOracles
             )
         }
         if presetsExposed, let preset = fuzzyMatchingPreset(normalized, in: snapshot.modelPresets) {
-            return try resolvePreset(preset, mode: mode, snapshot: snapshot, automatic: false)
+            return try resolvePreset(preset, mode: mode, snapshot: snapshot, automatic: false, additionalOracles: additionalOracles)
         }
         if !presetsExposed, matchingPreset(normalized, in: snapshot.modelPresets) != nil {
             throw OracleExecutionResolutionError.presetsUnavailable(identifier)
@@ -305,10 +375,11 @@ struct OracleExecutionResolver {
     private func resolveAutomatic(
         mode: OracleMode,
         snapshot: OracleSelectionSnapshot,
-        presetsExposed: Bool
+        presetsExposed: Bool,
+        additionalOracles: [String]?
     ) throws -> ResolvedOracleExecution {
         guard presetsExposed, !snapshot.modelPresets.isEmpty else {
-            return try resolveAgentModels(mode: mode, snapshot: snapshot)
+            return try resolveAgentModels(mode: mode, snapshot: snapshot, additionalOracles: additionalOracles)
         }
         let supporting = snapshot.modelPresets.filter { $0.supports(mode: mode.rawValue) }
         guard !supporting.isEmpty else {
@@ -319,11 +390,16 @@ struct OracleExecutionResolver {
         }
         var failures: [String] = []
         for preset in supporting {
+            // Preserve whole-roster eligibility; subset errors must not trigger preset fallback.
+            let execution: ResolvedOracleExecution
             do {
-                return try resolvePreset(preset, mode: mode, snapshot: snapshot, automatic: true)
+                execution = try resolvePreset(preset, mode: mode, snapshot: snapshot, automatic: true)
             } catch {
                 failures.append(error.localizedDescription)
+                continue
             }
+            if additionalOracles == nil { return execution }
+            return try resolvePreset(preset, mode: mode, snapshot: snapshot, automatic: true, additionalOracles: additionalOracles)
         }
         throw OracleExecutionResolutionError.noUsablePreset(
             mode: mode.rawValue,
@@ -335,7 +411,8 @@ struct OracleExecutionResolver {
         _ preset: ModelPreset,
         mode: OracleMode,
         snapshot: OracleSelectionSnapshot,
-        automatic: Bool
+        automatic: Bool,
+        additionalOracles: [String]? = nil
     ) throws -> ResolvedOracleExecution {
         guard preset.supports(mode: mode.rawValue) else {
             throw OracleExecutionResolutionError.presetModeUnsupported(name: preset.name, mode: mode.rawValue)
@@ -359,29 +436,35 @@ struct OracleExecutionResolver {
             mode: mode,
             selection: automatic
                 ? .automaticPreset(id: preset.id, name: preset.name)
-                : .explicitPreset(id: preset.id, name: preset.name)
+                : .explicitPreset(id: preset.id, name: preset.name),
+            profile: snapshot.agentModelsProfile,
+            additionalOracles: additionalOracles
         )
     }
 
     private func resolveAgentModels(
         mode: OracleMode,
-        snapshot: OracleSelectionSnapshot
+        snapshot: OracleSelectionSnapshot,
+        additionalOracles: [String]?
     ) throws -> ResolvedOracleExecution {
         guard let primary = snapshot.agentModelsProfile.planningModelRaw else {
-            throw OracleExecutionResolutionError.invalidRoster("Choose an Oracle model before starting a conversation.")
+            throw OracleExecutionResolutionError.missingConfiguredOracleModel
         }
         return try makeExecution(
             modelStrings: [primary] + snapshot.agentModelsProfile.additionalOracleModelRaws,
             presetName: nil,
             chatPreset: defaultChatPreset(mode: mode, snapshot: snapshot),
             mode: mode,
-            selection: .agentModels
+            selection: .agentModels,
+            profile: snapshot.agentModelsProfile,
+            additionalOracles: additionalOracles
         )
     }
 
     private func resolveContextBuilderUI(
         mode: OracleMode,
-        snapshot: OracleSelectionSnapshot
+        snapshot: OracleSelectionSnapshot,
+        additionalOracles: [String]?
     ) throws -> ResolvedOracleExecution {
         guard let modelStrings = snapshot.contextBuilderUIModelStrings,
               let chatPreset = snapshot.contextBuilderUIChatPreset
@@ -393,7 +476,9 @@ struct OracleExecutionResolver {
             presetName: nil,
             chatPreset: chatPreset,
             mode: mode,
-            selection: .contextBuilderUI
+            selection: .contextBuilderUI,
+            profile: snapshot.agentModelsProfile,
+            additionalOracles: additionalOracles
         )
     }
 
@@ -402,7 +487,9 @@ struct OracleExecutionResolver {
         presetName: String?,
         chatPreset: ChatPreset,
         mode: OracleMode,
-        selection: OracleExecutionSelection
+        selection: OracleExecutionSelection,
+        profile: AgentModelsSettingsProfile,
+        additionalOracles: [String]? = nil
     ) throws -> ResolvedOracleExecution {
         let roster: OracleRoster
         do {
@@ -410,6 +497,7 @@ struct OracleExecutionResolver {
                 throw OracleExecutionResolutionError.invalidRoster("Oracle rosters require 1...5 models; received 0.")
             }
             roster = try OracleRoster(primaryModelID: primary, additionalModelIDs: Array(modelStrings.dropFirst()))
+                .selectingAdditional(additionalOracles)
         } catch let error as OracleExecutionResolutionError {
             throw error
         } catch {
@@ -432,12 +520,20 @@ struct OracleExecutionResolver {
             }
             return model
         }
+        let capturedReferences = try zip(roster.orderedModels, models).map { reference, model in
+            try OracleModelReference(
+                providerID: AppOracleGroupRouting.providerID(for: model),
+                modelID: reference.modelID
+            )
+        }
+        let capturedRoster = try OracleRoster(primary: capturedReferences[0], additional: Array(capturedReferences.dropFirst()))
         return try ResolvedOracleExecution(
             mode: mode,
-            roster: roster,
+            roster: capturedRoster,
             models: models,
             promptConfiguration: capturePromptConfiguration(chatPreset, mode),
-            selection: selection
+            selection: selection,
+            reconciliationGuidance: profile.oracleReconciliationGuidance
         )
     }
 

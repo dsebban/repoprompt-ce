@@ -55,11 +55,13 @@ enum MCPAppToolGroup: CaseIterable, Hashable {
                 MCPWindowToolName.agentExplore,
                 MCPWindowToolName.agentRun,
                 MCPWindowToolName.agentManage,
-                MCPWindowToolName.agentSessionLink
+                MCPWindowToolName.agentSessionLink,
+                MCPWindowToolName.sessionAdmin
             ]
         case .agentSessionControl:
             [
                 MCPWindowToolName.agentSelf,
+                MCPWindowToolName.selfNoop,
                 MCPWindowToolName.shareThoughts,
                 MCPWindowToolName.setStatus,
                 MCPWindowToolName.waitForNextInstruction

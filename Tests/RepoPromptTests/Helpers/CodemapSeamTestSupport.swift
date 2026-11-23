@@ -1,6 +1,8 @@
 import Darwin
 import Foundation
 @testable import RepoPromptApp
+import RepoPromptPersistence
+@testable import RepoPromptWorkspaceContext
 
 final class CodemapRuntimeTracker: @unchecked Sendable {
     private let lock = NSLock()
@@ -26,6 +28,10 @@ final class CodemapLockedValues<Value: Sendable>: @unchecked Sendable {
 
     func append(_ value: Value) {
         lock.withLock { storage.append(value) }
+    }
+
+    func takeFirst() -> Value? {
+        lock.withLock { storage.isEmpty ? nil : storage.removeFirst() }
     }
 }
 
@@ -54,12 +60,19 @@ final class CodemapStoreFixture: @unchecked Sendable {
     private let runtimeTracker: CodemapRuntimeTracker
     private let runtimeProvider: CodeMapArtifactRuntimeProvider
     private let codeMapGitService: GitService
+    private let pauseDefaultsSuite: String
+    private let pausePolicy: WorkspaceCodemapRootPausePolicy
 
     init(
         name: String,
         capabilityHooks: WorkspaceCodemapRootCapabilityServiceHooks = .none,
         enginePolicy: WorkspaceCodemapBindingEnginePolicy = .default,
+        engineHooks: WorkspaceCodemapBindingEngineHooks = .none,
+        catalogTransform: @escaping @Sendable (WorkspaceCodemapBindingCatalogClient) -> WorkspaceCodemapBindingCatalogClient = { $0 },
+        manifestStoreHooks: CodeMapRootManifestStoreHooks = .none,
+        globalCodeMapsDisabled: @escaping @Sendable () async -> Bool = { false },
         graphPullPause: WorkspaceCodemapGraphPullPause = .production,
+        overlay: WorkspaceCodemapLiveOverlay = WorkspaceCodemapLiveOverlay(),
         forbidCodeMapGitProcesses: Bool = false,
         beforeArtifactBuild: @escaping @Sendable (String) async -> Void = { _ in }
     ) throws {
@@ -106,6 +119,8 @@ final class CodemapStoreFixture: @unchecked Sendable {
         let runtimeProvider = CodeMapArtifactRuntimeProvider {
             try runtimeTracker.record(CodeMapArtifactRuntime(
                 rootURL: resolvedArtifactRoot,
+                manifestStoreHooks: manifestStoreHooks,
+                globalCodeMapsDisabled: globalCodeMapsDisabled,
                 builder: CodeMapArtifactBuilderClient(execute: { input, ownerID, priority in
                     var decodedText: String?
                     if case let .decoded(source) = input.source.decodeResult {
@@ -136,9 +151,12 @@ final class CodemapStoreFixture: @unchecked Sendable {
                             gitService: codeMapGitService
                         ),
                         sourceReader: registry.makeValidatedSourceReaderClient(),
-                        catalogClient: registry.makeBindingCatalogClient(),
+                        catalogClient: catalogTransform(registry.makeBindingCatalogClient()),
+                        overlay: overlay,
                         policy: enginePolicy,
-                        graphPullPause: graphPullPause
+                        hooks: engineHooks,
+                        graphPullPause: graphPullPause,
+                        globalCodeMapsDisabled: globalCodeMapsDisabled
                     )
                 }
             ))
@@ -151,32 +169,42 @@ final class CodemapStoreFixture: @unchecked Sendable {
         self.runtimeTracker = runtimeTracker
         self.runtimeProvider = runtimeProvider
         self.codeMapGitService = codeMapGitService
+        let pauseDefaultsSuite = "CodemapStoreFixture-\(UUID().uuidString)"
+        self.pauseDefaultsSuite = pauseDefaultsSuite
+        pausePolicy = WorkspaceCodemapRootPausePolicy(defaults: UserDefaults(suiteName: pauseDefaultsSuite)!)
     }
 
     deinit {
+        UserDefaults(suiteName: pauseDefaultsSuite)?.removePersistentDomain(forName: pauseDefaultsSuite)
         try? FileManager.default.removeItem(at: sandbox)
     }
 
     /// Store that forces Code Map eligibility. Retained for the existing Git scenarios, whose
     /// contracts are about serving and not about admission.
-    func makeStore() -> WorkspaceFileContextStore {
+    func makeStore(codeMapsGloballyDisabled: Bool = false) -> WorkspaceFileContextStore {
         let runtimeProvider = runtimeProvider
         return WorkspaceFileContextStore(
             codemapRuntimeProvider: { try runtimeProvider.runtime() },
             codemapLocalGitClassificationProbe: .init { _ in .requiresGitPreflight },
-            codemapGitEligibilityProbe: .init { _ in .eligible }
+            codemapGitEligibilityProbe: .init { _ in .eligible },
+            codeMapsGloballyDisabled: codeMapsGloballyDisabled,
+            codemapRootPausePolicy: pausePolicy
         )
     }
 
     /// Store that admits roots through the production local proof and Git preflight, sharing the
     /// fixture's instrumented Git service with the engine's Code Map collaborators.
-    func makeProductionStore(nonGitCodeMapsEnabled: Bool = true) -> WorkspaceFileContextStore {
+    func makeProductionStore(
+        nonGitCodeMapsEnabled: Bool = true,
+        pausePolicy: WorkspaceCodemapRootPausePolicy? = nil
+    ) -> WorkspaceFileContextStore {
         let runtimeProvider = runtimeProvider
         return WorkspaceFileContextStore(
             codemapRuntimeProvider: { try runtimeProvider.runtime() },
             codemapLocalGitClassificationProbe: .production,
             codemapGitEligibilityProbe: .production(gitService: codeMapGitService),
-            nonGitCodeMapsEnabled: nonGitCodeMapsEnabled
+            nonGitCodeMapsEnabled: nonGitCodeMapsEnabled,
+            codemapRootPausePolicy: pausePolicy ?? self.pausePolicy
         )
     }
 

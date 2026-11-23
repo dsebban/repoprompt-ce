@@ -1,4 +1,6 @@
 import Foundation
+import RepoPromptACPProviders
+import RepoPromptAIContracts
 
 enum ACPAgentProviderFactory {
     /// Injectable so tests can supply keys without touching the keychain. Defaults to the
@@ -43,7 +45,8 @@ enum ACPAgentProviderFactory {
                     // effective profile (including .mcpSafeDefaults overrides), so this
                     // config must not OR the global preference back in.
                     alwaysApproveTools: false,
-                    apiKey: grokAPIKeyProvider()
+                    apiKey: grokAPIKeyProvider(),
+                    backgroundFeatureEnvironment: GrokBuildAgentConfig.managedBackgroundFeatureEnvironment
                 )
             )
         case .antigravity:

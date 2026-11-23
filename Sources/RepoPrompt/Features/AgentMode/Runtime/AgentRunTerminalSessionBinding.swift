@@ -12,6 +12,9 @@ import RepoPromptDomainRuntime
 @MainActor
 struct AgentRunTerminalSessionBinding {
     struct Hooks {
+        var flushQuietToolObservations: (@MainActor () async -> Bool)?
+        var quietToolObservationsAreComplete: @MainActor () -> Bool = { true }
+        var sealQuietCheckIn: @MainActor (AgentRunOwnership, AgentSessionRunState, Bool, Bool) -> Void = { _, _, _, _ in }
         let flushPendingAssistantDelta: @MainActor () -> Void
         let finalizeStreamingItems: @MainActor () -> Void
         let finalizePendingToolCalls: @MainActor (AgentSessionRunState) -> Void
@@ -35,6 +38,9 @@ struct AgentRunTerminalSessionBinding {
             AgentRunTerminalCommitRevision,
             AgentRunEpochTransitionKind?
         ) async -> AgentRunTerminalPublicationResult
+        /// Domain publication can finish after a local rebind. Its committed result is not
+        /// permission to consume or dispatch work on that different incarnation.
+        var permitsTerminalSuccessor: @MainActor (AgentRunTerminalCommitRevision, AgentRunTerminalPublicationResult) -> Bool = { _, _ in true }
         let startFollowUpRun: @MainActor (AgentRunPendingInstruction) -> Void
         /// Post-publication, post-successor terminal observation; provider work must be deferred.
         var onSelfCompactTerminalSettled: @MainActor (
@@ -46,7 +52,7 @@ struct AgentRunTerminalSessionBinding {
 
     let tabID: UUID
     let lifecycle: AgentRunAttemptLifecycle
-    let hooks: Hooks
+    var hooks: Hooks
 
     private let ownershipValidator: @MainActor (AgentRunOwnership, UUID?) -> Bool
     private let providerDrainGenerationProvider: @MainActor () -> UInt64

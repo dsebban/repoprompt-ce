@@ -1,5 +1,8 @@
 import Foundation
+import RepoPromptACPProviders
 @testable import RepoPromptApp
+import RepoPromptDomainRuntime
+import RepoPromptProcess
 import XCTest
 
 final class DevinDiscoveryImportIsolationTests: XCTestCase {
@@ -98,7 +101,9 @@ final class DevinDiscoveryImportIsolationTests: XCTestCase {
             taskLabelKind: nil,
             launchPermissionMode: "auto"
         )
-        guard case .supported = try await provider.support(for: request) else {
+        guard case .supported = try await ProviderProcessLaunchPolicy.$allowsLaunchForTesting.withValue(true, operation: {
+            try await provider.support(for: request)
+        }) else {
             return XCTFail("Scripted Devin launch should be supported")
         }
         let launch = try provider.makeLaunchConfiguration(for: request)

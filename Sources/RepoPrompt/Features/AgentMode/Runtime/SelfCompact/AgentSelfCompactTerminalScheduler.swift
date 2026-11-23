@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptDomainRuntime
 
 /// Owns only the origin turn's terminal boundary and native-command start. Completion and note
 /// delivery are deliberately separate stages. A restored attempt never constructs this worker.
@@ -7,7 +8,8 @@ final class AgentSelfCompactTerminalScheduler {
     typealias Dispatch = @MainActor (
         _ requestID: UUID,
         _ support: AgentSessionLinkCompactSupport,
-        _ stillAdmissible: @escaping @MainActor () -> Bool
+        _ stillAdmissible: @escaping @MainActor () -> Bool,
+        _ physicalStartIsSafe: @escaping @MainActor () -> Bool
     ) async -> Bool
 
     private let load: @MainActor () -> AgentSelfCompactState
@@ -18,6 +20,7 @@ final class AgentSelfCompactTerminalScheduler {
     private let dispatch: Dispatch
     private let sleep: @MainActor (Duration) async -> Void
     private let maximumDrainPolls: Int
+    private let now: @MainActor () -> ContinuousClock.Instant
 
     init(
         load: @escaping @MainActor () -> AgentSelfCompactState,
@@ -27,6 +30,7 @@ final class AgentSelfCompactTerminalScheduler {
         support: @escaping @MainActor () async -> AgentSessionLinkCompactSupport,
         dispatch: @escaping Dispatch,
         maximumDrainPolls: Int = 600,
+        now: @escaping @MainActor () -> ContinuousClock.Instant = { .now },
         sleep: @escaping @MainActor (Duration) async -> Void = { duration in
             try? await Task.sleep(for: duration)
         }
@@ -38,58 +42,61 @@ final class AgentSelfCompactTerminalScheduler {
         self.support = support
         self.dispatch = dispatch
         self.maximumDrainPolls = maximumDrainPolls
+        self.now = now
         self.sleep = sleep
     }
 
     /// Called only after publication and successor arbitration. It never contacts a provider inline.
+    /// Returns the worker launched by this notification, not the compact turn's completion.
+    @discardableResult
     func terminalSettled(
         runID: UUID?,
         runAttemptID: UUID,
         terminalState: AgentSessionRunState,
         publication: AgentRunTerminalPublicationResult,
         successorClaimed: Bool,
+        verifiedOverflowOrigin: Bool = false,
         teardownSettled: @escaping @MainActor () -> Bool
-    ) {
+    ) -> Task<Void, Never>? {
         var state = load()
         guard let attempt = state.active,
               attempt.phase == .scheduled,
               let owner = attempt.owner,
               owner.runID == runID,
               owner.runAttemptID == runAttemptID
-        else { return }
+        else { return nil }
 
         switch publication {
         case .rejected:
             // A duplicate commit may retry this exact revision, but an unretired rejection must
             // not block readiness forever if no retry comes.
-            Task { @MainActor [self] in
+            return Task { @MainActor [self] in
                 await settleRejectedIfUnresolved(requestID: attempt.id, owner: owner)
             }
-            return
         case .stale:
             state.settle(.cancelled, noteDelivery: .notSent, completionVerified: false)
             store(state)
-            return
+            return nil
         case .accepted(successorEpoch: nil):
             break
         case .accepted:
             state.settle(.cancelled, noteDelivery: .notSent, completionVerified: false)
             store(state)
-            return
+            return nil
         }
-        // Item 2 deliberately narrowed the plan's failed-origin allowance. A generic .failed
-        // terminal does not prove context exhaustion or even a live provider conversation, so native
-        // self-compaction remains fail-closed until a typed context-limit failure is available.
-        guard !successorClaimed, terminalState == .completed, isCurrentOwner(owner) else {
+        // Only the host's typed, exact-conversation overflow request may use a failed origin.
+        let admissibleTerminal = terminalState == .completed
+            || (terminalState == .failed && verifiedOverflowOrigin && attempt.claudeOverflowHoldID != nil)
+        guard !successorClaimed, admissibleTerminal, isCurrentOwner(owner) else {
             state.settle(.cancelled, noteDelivery: .notSent, completionVerified: false)
             store(state)
-            return
+            return nil
         }
         state.active?.phase = .compactDispatchPending
         store(state)
         // The barrier has finished publication but may still be inside its own stack. A new task is
         // the earliest place provider preparation may begin, and this task owns the bounded drain.
-        Task { @MainActor [self] in
+        return Task { @MainActor [self] in
             await run(requestID: attempt.id, owner: owner, teardownSettled: teardownSettled)
         }
     }
@@ -109,26 +116,39 @@ final class AgentSelfCompactTerminalScheduler {
         owner: AgentSelfCompactOwner,
         teardownSettled: @escaping @MainActor () -> Bool
     ) async {
-        for poll in 0 ... maximumDrainPolls {
-            guard isPending(requestID, owner: owner) else { return }
-            guard isCurrentOwner(owner) else {
-                settleCancellation(requestID)
-                return
+        let deadline = now().advanced(by: .milliseconds(100 * maximumDrainPolls))
+        var polls = 0
+        func drain() async -> Bool {
+            while true {
+                guard isPending(requestID, owner: owner) else { return false }
+                guard isCurrentOwner(owner) else {
+                    settleCancellation(requestID)
+                    return false
+                }
+                guard now() < deadline else {
+                    settleFailure(requestID)
+                    return false
+                }
+                if teardownSettled(), !hasActiveTools(owner.runID) { return true }
+                guard polls < maximumDrainPolls else {
+                    settleFailure(requestID)
+                    return false
+                }
+                polls += 1
+                await sleep(.milliseconds(100))
+                await Task.yield()
             }
-            if teardownSettled(), !hasActiveTools(owner.runID) { break }
-            guard poll < maximumDrainPolls else {
-                settleFailure(requestID)
-                return
-            }
-            await sleep(.milliseconds(100))
-            await Task.yield()
         }
+        guard await drain() else { return }
         guard isPending(requestID, owner: owner) else { return }
         guard isCurrentOwner(owner) else {
             settleCancellation(requestID)
             return
         }
         let admittedSupport = await support()
+        // A new tool can arrive while support suspends. Continue the same bounded drain,
+        // rather than granting a second budget or dispatching over it.
+        guard await drain() else { return }
         guard isPending(requestID, owner: owner) else { return }
         guard isCurrentOwner(owner) else {
             settleCancellation(requestID)
@@ -145,11 +165,19 @@ final class AgentSelfCompactTerminalScheduler {
         state.active?.phase = .dispatchingCompact
         state.active?.compactDispatchStarted = true
         store(state)
-        let didStart = await dispatch(requestID, admittedSupport) { [self] in
+        // This separate closure survives the asynchronous runner start without capturing the
+        // scheduler (and thus the session) through the session's own provider fence.
+        let toolsAreActive = hasActiveTools
+        let clockNow = now
+        let physicalStartIsSafe: @MainActor () -> Bool = {
+            clockNow() < deadline && teardownSettled() && !toolsAreActive(owner.runID)
+        }
+        let didStart = await dispatch(requestID, admittedSupport, { [self] in
             isDispatching(requestID, owner: owner)
                 && isCurrentOwner(owner)
                 && load().active?.admittedSupport == admittedSupport
-        }
+                && physicalStartIsSafe()
+        }, physicalStartIsSafe)
         guard isDispatching(requestID, owner: owner) else { return }
         guard isCurrentOwner(owner) else {
             if didStart {

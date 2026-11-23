@@ -1,4 +1,6 @@
 import Foundation
+import RepoPromptAIContracts
+import RepoPromptSettingsCore
 
 // Import AIModel for type-safe model references
 
@@ -185,8 +187,23 @@ final class AutoRecommendationEngine {
             )
         }
 
+        let antigravityOption: ChatBackendOption? = if status.antigravityCLI == .ready,
+                                                       let raw = AgentModelCatalogRuntime.shared.acpRegistry
+                                                       .resolvedSnapshot(for: .antigravity)?.preferredModelRaw
+        {
+            ChatBackendOption(
+                kind: .antigravity,
+                displayName: "Google Antigravity",
+                modelString: AIModel.antigravityCustom(name: raw).rawValue,
+                description: AIModel.antigravityCustom(name: raw).displayName,
+                tradeoffs: ["Uses the Google account signed in to agy."]
+            )
+        } else {
+            nil
+        }
+
         // Determine default backend and upgrade hint
-        // Priority for CHAT: Codex CLI > OpenAI API > Claude Code
+        // Priority for CHAT: Codex CLI > OpenAI API > Claude Code > Google Antigravity
         let defaultBackend: ChatBackendKind
         var priorityPath: [String] = []
         var upgradeHint: String? = nil
@@ -202,6 +219,9 @@ final class AutoRecommendationEngine {
             defaultBackend = .claudeCode
             priorityPath = ["Claude Code"]
             upgradeHint = "For best chat experience, connect Codex CLI (requires OpenAI Plus/Pro) for \(codexPlanningLabel) – balances quality with usage limits."
+        } else if antigravityOption != nil {
+            defaultBackend = .antigravity
+            priorityPath = ["Google Antigravity"]
         } else {
             return nil
         }
@@ -212,7 +232,8 @@ final class AutoRecommendationEngine {
             openAIOption: openAIOption,
             claudeCodeOption: claudeCodeOption,
             priorityPath: priorityPath,
-            upgradeHint: upgradeHint
+            upgradeHint: upgradeHint,
+            antigravityOption: antigravityOption
         )
     }
 
@@ -350,8 +371,8 @@ final class AutoRecommendationEngine {
         return nil
     }
 
-    /// Restores a saved Context Builder selection only when both provider and model are currently usable.
-    /// Invalid or unavailable persisted values fall back through the same recommendation ranking as the wizard.
+    /// Restores a usable saved Context Builder agent, using its catalog default when the saved model is absent or blank.
+    /// Invalid nonempty models or unavailable agents fall back through the same recommendation ranking as the wizard.
     static func resolveContextBuilderSelection(
         persistedAgentRaw: String?,
         persistedModelRaw: String?,
@@ -359,16 +380,12 @@ final class AutoRecommendationEngine {
         enabledRecommendationProviders: Set<RecommendationProviderKind> = Set(RecommendationProviderKind.allCases)
     ) -> AgentModelCatalog.NormalizedAgentSelection? {
         if let agentRaw = persistedAgentRaw?.trimmingCharacters(in: .whitespacesAndNewlines),
-           let modelRaw = persistedModelRaw?.trimmingCharacters(in: .whitespacesAndNewlines),
            let agent = AgentProviderKind(rawValue: agentRaw),
-           !modelRaw.isEmpty,
-           AgentModelCatalog.AgentSelectionSurface.headless.allows(agent),
-           AgentModelCatalog.isAgentAvailable(agent, availability: availability),
-           isValidPersistedContextBuilderModel(modelRaw, for: agent, availability: availability)
+           contextBuilderSavedSelectionIssue(agentRaw: agentRaw, modelRaw: persistedModelRaw, availability: availability) == nil
         {
             return AgentModelCatalog.normalizeSelection(
                 agentRaw: agent.rawValue,
-                modelRaw: modelRaw,
+                modelRaw: persistedModelRaw?.trimmingCharacters(in: .whitespacesAndNewlines),
                 availability: availability,
                 surface: .headless
             )
@@ -418,6 +435,25 @@ final class AutoRecommendationEngine {
         )
     }
 
+    static func contextBuilderSavedSelectionIssue(
+        agentRaw: String?,
+        modelRaw: String?,
+        availability: AgentModelCatalog.AvailabilityContext
+    ) -> String? {
+        guard let raw = agentRaw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+        guard let agent = AgentProviderKind(rawValue: raw) else { return "Unknown provider: \(raw)." }
+        switch AgentModelCatalog.AgentSelectionSurface.headless.eligibility(for: agent, availability: availability) {
+        case .unsupportedOperation:
+            return "\(agent.displayName) does not support Context Builder discovery."
+        case .unavailableModel:
+            return "\(agent.displayName) is not connected."
+        case .eligible:
+            let model = modelRaw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return model.isEmpty || isValidPersistedContextBuilderModel(model, for: agent, availability: availability)
+                ? nil : "The saved \(agent.displayName) model (\(model)) is unavailable."
+        }
+    }
+
     private static func isValidPersistedContextBuilderModel(
         _ rawModel: String,
         for agent: AgentProviderKind,
@@ -461,14 +497,20 @@ final class AutoRecommendationEngine {
 
     // MARK: - MCP Agent Defaults Recommendation
 
-    /// Build a connection-aware availability context from provider status.
-    private func mcpAgentAvailabilityContext(from status: ProviderStatusSnapshot) -> AgentModelCatalog.AvailabilityContext {
+    /// Keep CLI readiness/filtering separate from providers whose availability is runtime-owned.
+    func mcpAgentAvailabilityContext(
+        from status: ProviderStatusSnapshot,
+        runtimeAvailability: AgentModelCatalog.AvailabilityContext
+    ) -> AgentModelCatalog.AvailabilityContext {
         let backendStore = ClaudeCodeCompatibleBackendStore.shared
         return AgentModelCatalog.AvailabilityContext(
             claudeCodeAvailable: status.claudeCodeCLI == .ready,
             codexAvailable: status.codexCLI == .ready,
             openCodeAvailable: false,
             cursorAvailable: status.cursorCLI == .ready,
+            grokBuildAvailable: status.grokBuildCLI == .ready,
+            antigravityAvailable: runtimeAvailability.antigravityAvailable,
+            devinAvailable: runtimeAvailability.devinAvailable,
             zaiConfigured: backendStore.isConfigured(.glmZAI) && backendStore.config(for: .glmZAI).isEnabled && backendStore.config(for: .glmZAI).isValid,
             kimiConfigured: backendStore.isConfigured(.kimi) && backendStore.config(for: .kimi).isEnabled && backendStore.config(for: .kimi).isValid,
             customClaudeCompatibleConfigured: backendStore.isConfigured(.custom) && backendStore.config(for: .custom).isEnabled && backendStore.config(for: .custom).isValid
@@ -480,8 +522,9 @@ final class AutoRecommendationEngine {
         actualStatus: ProviderStatusSnapshot,
         recommendedStatus: ProviderStatusSnapshot
     ) -> MCPAgentDefaultsRecommendation? {
-        let availability = mcpAgentAvailabilityContext(from: actualStatus)
-        let recommendedAvailability = mcpAgentAvailabilityContext(from: recommendedStatus)
+        let runtimeAvailability = apiSettingsViewModel?.agentModeAvailabilityContext ?? .none
+        let availability = mcpAgentAvailabilityContext(from: actualStatus, runtimeAvailability: runtimeAvailability)
+        let recommendedAvailability = mcpAgentAvailabilityContext(from: recommendedStatus, runtimeAvailability: runtimeAvailability)
         let profileStore = AgentModelsProfileRoleDefaultsStore(
             overrides: profile(for: scope).mcpAgentRoleOverrides
         )
@@ -637,6 +680,9 @@ final class AutoRecommendationEngine {
         case .openAI:
             rec.openAIOption?.modelString
                 ?? AIModel.gpt61SolHigh.rawValue
+        case .antigravity:
+            rec.antigravityOption?.modelString
+                ?? ""
         }
         let trimmedModel = modelString.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmedModel.isEmpty ? nil : trimmedModel

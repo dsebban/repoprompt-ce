@@ -1,5 +1,7 @@
 import Foundation
 import MCP
+import RepoPromptAIContracts
+import RepoPromptSettingsCore
 
 extension AgentModeViewModel {
     struct MCPModelParameterSelectionStagingRollback {
@@ -113,7 +115,7 @@ extension AgentModeViewModel {
         guard didRestore else { return }
         currentSession.acpModelParameterSelections = ACPModelParameterSelection.normalized(restoredSelections)
         currentSession.isDirty = true
-        scheduleSave(for: currentSession)
+        persistenceRuntime.scheduleSave(for: currentSession)
         if currentSession.tabID == currentTabID {
             syncComposerUIState()
             syncRunInteractionUIState()
@@ -122,12 +124,14 @@ extension AgentModeViewModel {
 
     func mcpApplyModelParameterSelections(
         tabID: UUID,
-        selections: [ACPModelParameterSelection]
+        selections: [ACPModelParameterSelection],
+        creationHandle: AgentSessionCreationHandle? = nil
     ) throws {
         guard !selections.isEmpty else { return }
         guard let session = session(for: tabID, createIfNeeded: false) else {
             throw MCPError.internalError("Failed to resolve the Agent session for model parameter configuration.")
         }
+        try requireSessionConfigurationAdmission(session, creationHandle: creationHandle)
         try mcpStoreModelParameterSelections(
             tabID: tabID,
             selectedAgent: session.selectedAgent,
@@ -194,7 +198,7 @@ extension AgentModeViewModel {
         session.acpModelParameterSelections = updatedSelections
         session.isDirty = true
         if schedulePersistence {
-            scheduleSave(for: tabID)
+            persistenceRuntime.scheduleSave(for: tabID)
         }
         if tabID == currentTabID {
             syncComposerUIState()

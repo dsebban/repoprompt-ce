@@ -22,15 +22,25 @@ private let appDelegateLog = Logger(label: "com.repoprompt.app.delegate")
 class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
     typealias GlobalMCPRegistrationOperation = @MainActor @Sendable () async throws -> Void
     typealias DomainRuntimeShutdownOperation = @Sendable () async -> Void
-    /// Prevents re-entrant termination (Cmd+Q twice, menu + dock quit, etc.)
-    private var terminationInProgress = false
+    private lazy var terminationCoordinator = AppTerminationCoordinator(
+        freeze: { [unowned self] in freezeForTermination() },
+        cleanup: { [unowned self] in await prepareForTermination() },
+        requestTermination: {
+            RunLoop.main.perform(inModes: [.common, .modalPanel]) { NSApp.terminate(nil) }
+        }
+    )
+    private var remoteGatewayController: RemoteGatewayController?
     private let dockMenuController = DockMenuController()
     /// The app delegate retains signal routing so its Dispatch sources remain active for the
     /// entire application lifetime.
     private lazy var terminationSignalRouter = AppTerminationSignalRouter(
         observer: DispatchTerminationSignalObserver()
     ) {
-        NSApp.terminate(nil)
+        // terminate: with .terminateLater spins a nested run loop. Run from a main-queue
+        // callout it would hold the main queue, so the @MainActor work that replies never runs.
+        RunLoop.main.perform(inModes: [.common]) {
+            NSApp.terminate(nil)
+        }
     }
 
     /// App startup owns one explicit registration attempt; readiness only observes it.
@@ -48,6 +58,10 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
     // MARK: - Global references
 
     let sparkleManager: SparkleUpdaterManager
+    let tipHistoryStore: TipHistoryStore
+    private let tipHistoryStagingRegistry: TipHistoryStagingRegistry
+    private var tipHistoryNoticeController: TipHistoryDownloadNoticeController?
+    private var tipHistoryCleanupTask: Task<Void, Never>?
     private let sparkleFeedDelegate: SparkleUpdateFeedDelegate
     private let sparkleVersionDisplay: SparkleVersionDisplay
 
@@ -80,9 +94,16 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
         )
         sparkleManager = SparkleUpdaterManager(updaterController: updaterController)
         SparkleUpdaterManager.shared = sparkleManager
+        let registry = TipHistoryStagingRegistry()
+        tipHistoryStagingRegistry = registry
+        tipHistoryStore = TipHistoryStore(manager: sparkleManager, registry: registry)
+        sparkleManager.tipHistoryStore = tipHistoryStore
 
         // super.init
         super.init()
+        feedDelegate.postponeInstallation = { [weak self] resume in
+            self?.terminationCoordinator.postponeInstallation(resume: resume) ?? false
+        }
     }
 
     // MARK: - Global MCP startup
@@ -129,6 +150,25 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
 
     // MARK: - NSApplicationDelegate
 
+    func application(_ application: NSApplication, open urls: [URL]) {
+        Task { @MainActor in
+            let manager = WindowStatesManager.shared
+            await Self.forwardOpenURLs(urls) { url in
+                await AppDeepLinkRouter.shared.route(url: url)
+            }
+            AppWindowOpener.shared.requestWindowForQueuedURLs(
+                hasLiveWindows: manager.allWindows.contains { !$0.isClosing },
+                hasPendingURLs: !manager.pendingURLs.isEmpty
+            )
+        }
+    }
+
+    static func forwardOpenURLs(_ urls: [URL], route: (URL) async -> Void) async {
+        for url in urls {
+            await route(url)
+        }
+    }
+
     func applicationWillFinishLaunching(_ notification: Notification) {
         // The notification delegate must be installed before launch finishes so a click that launched
         // the app is delivered. This does not prompt for authorization (that stays in didFinishLaunching).
@@ -151,11 +191,22 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
         signal(SIGPIPE, SIG_IGN)
 
         AppearanceController.shared.applyFromGlobalSettings()
+        if !launchConfiguration.suppressesNonessentialLaunchSideEffects {
+            tipHistoryNoticeController = TipHistoryDownloadNoticeController(store: tipHistoryStore)
+            // Registry-only deferred cleanup. Never enumerate user destinations
+            // or fetch history merely because the application launched.
+            tipHistoryCleanupTask = Task.detached(priority: .utility) { [registry = tipHistoryStagingRegistry] in
+                await registry.removeStaleStaging()
+            }
+        }
 
         // ───────────────────────────────────────────────────
         // Start the runtime and publish both application-scoped MCP services before
         // any connection can report a complete catalog. Readiness is observation-only.
         startGlobalMCPServiceRegistration()
+        let remoteGateway = WindowStatesManager.shared.remoteGatewayController
+        remoteGateway.configure(windowStatesManager: WindowStatesManager.shared)
+        remoteGatewayController = remoteGateway
         if !launchConfiguration.suppressesNonessentialLaunchSideEffects {
             // Request notification authorization
             Task {
@@ -209,10 +260,12 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        // Prevent re-entrancy (Cmd+Q twice, menu + dock quit, etc.)
-        guard !terminationInProgress else { return .terminateLater }
-        terminationInProgress = true
+        terminationCoordinator.shouldTerminate {
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+    }
 
+    private func freezeForTermination() {
         // 1) Signal termination FIRST to prevent observation crashes.
         // This stops SwiftUI from trying to update views with deallocated objects
         // during the shutdown sequence (fixes EXC_BAD_ACCESS in ObservationRegistrar).
@@ -223,30 +276,41 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
         // window, and an unfrozen bridge would treat that cascade as ordinary lifecycle and delete
         // exactly the saved oversight the next launch is supposed to restore.
         AgentSessionLinkRuntimeBridge.shared.freezeForTermination()
+        remoteGatewayController?.stop()
+    }
 
-        // 2) Persist the final restorable window session before async shutdown begins.
-        // Using .terminateLater lets us do async work without deadlocking.
-        Task { @MainActor in
-            if !AppLaunchConfiguration.current.suppressesWindowPersistence {
-                await WindowStatesManager.shared.persistWindowSessionImmediately(reason: "appShouldTerminate")
-            }
-
-            // 2b) Bounded settlement of durable oversight transactions the user already started.
-            // Total deadline, losing branch never awaited: a stuck filesystem must not hold up quit,
-            // and the write-through store means every *reported* Add or Stop is already durable.
-            await AgentSessionLinkRuntimeBridge.shared.settleIntentTransactions()
-
-            // 3) Shut down agent processes and MCP tools on the main actor WITHOUT blocking.
-            // Kill Claude CLI and Codex app-server processes BEFORE stopping MCP servers,
-            // so child processes are terminated and reaped rather than orphaned on quit.
-            await WindowStatesManager.shared.shutdownAllAgentSessions()
-            await WindowStatesManager.shared.stopAllServers()
-            await shutdownDomainRuntimeForTermination()
-            await NotificationService.shared.prepareForTermination()
-            sender.reply(toApplicationShouldTerminate: true)
+    private func prepareForTermination() async {
+        if !AppLaunchConfiguration.current.suppressesWindowPersistence {
+            await WindowStatesManager.shared.persistWindowSessionImmediately(reason: "appShouldTerminate")
         }
 
-        return .terminateLater
+        // 2b) Bounded settlement of durable oversight transactions the user already started.
+        // Bound settlement of admitted link decisions and their continuity outbox. Live Add/Stop
+        // results are independent of saving; unacknowledged writes are not promised to survive quit.
+        guard !Task.isCancelled else { return }
+        await AgentSessionLinkRuntimeBridge.shared.settleIntentTransactions()
+        // Scope authority was frozen synchronously above. Await its pending row saves, not a
+        // final snapshot or clean-shutdown seal. Only acknowledged commits restore continuity.
+        guard !Task.isCancelled else { return }
+        let scopes = AgentSessionLinkRuntimeBridge.shared.delegationScopes
+        if await !(scopes.settleForTermination(timeout: 2)) {
+            print("Overseer continuity unsettled at the two-second quit deadline: \(scopes.persistenceStatusMessage ?? "unacknowledged transactions remain")")
+        }
+
+        // 3) Shut down agent processes and MCP tools on the main actor WITHOUT blocking.
+        // Kill Claude CLI and Codex app-server processes BEFORE stopping MCP servers,
+        // so child processes are terminated and reaped rather than orphaned on quit.
+        guard !Task.isCancelled else { return }
+        await tipHistoryStore.shutdown()
+        tipHistoryCleanupTask?.cancel()
+        await tipHistoryCleanupTask?.value
+        guard !Task.isCancelled else { return }
+        await WindowStatesManager.shared.shutdownAllAgentSessions()
+        guard !Task.isCancelled else { return }
+        await WindowStatesManager.shared.stopAllServers()
+        await shutdownDomainRuntimeForTermination()
+        guard !Task.isCancelled else { return }
+        await NotificationService.shared.prepareForTermination()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -260,6 +324,7 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
         // Idempotent and synchronous only. Correctness comes from the write-through store and the
         // bounded `.terminateLater` settlement above, never from work attempted here.
         AgentSessionLinkRuntimeBridge.shared.freezeForTermination()
+        remoteGatewayController?.stop()
         if !AppLaunchConfiguration.current.suppressesWindowPersistence {
             WindowStatesManager.shared.persistWindowSession(reason: "appWillTerminate")
         }

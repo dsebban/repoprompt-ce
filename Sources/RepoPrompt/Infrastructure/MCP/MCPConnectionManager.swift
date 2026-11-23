@@ -1,5 +1,9 @@
+import RepoPromptMCPServer
+import RepoPromptSettingsCore
+
 // MARK: - Connection Management Components
 
+import Combine
 import CryptoKit
 import Darwin
 import Dispatch
@@ -8,6 +12,7 @@ import Logging
 import MCP
 import Ontology
 import OSLog
+import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptFoundation
 import RepoPromptInstrumentation
@@ -74,28 +79,9 @@ private extension Bundle {
 
 // MARK: - MCP Run Purpose
 
-/// Purpose of an MCP connection's run, used to route UI (e.g., ask_user) to the correct surface.
-public enum MCPRunPurpose: String, Sendable, Codable {
-    case discoverRun // Context Builder agent exploring codebase
-    case agentModeRun // Agent mode interactive session
-    case unknown // No policy or unspecified
-}
+public typealias MCPRunPurpose = RepoPromptShared.MCPRunPurpose
 
-/// Dispatcher-validated provenance for a one-shot hidden `_windowID` tool argument.
-/// This value is request-scoped only and must never be synthesized from sticky,
-/// persisted, or automatically selected window affinity.
-struct MCPExplicitWindowRoutingHint: @unchecked Sendable, Equatable {
-    enum Provenance: Equatable {
-        case hiddenWindowArgument
-    }
-
-    let connectionID: UUID
-    let toolName: String
-    let windowID: Int
-    let windowStateIdentity: ObjectIdentifier
-    let serverViewModelIdentity: ObjectIdentifier
-    let provenance: Provenance
-}
+typealias MCPExplicitWindowRoutingHint = RepoPromptShared.MCPExplicitWindowRoutingHint
 
 struct MCPRoutingWindowSnapshot: Equatable {
     let workspaceID: UUID?
@@ -121,27 +107,6 @@ private let log: Logging.Logger = {
     #endif
     return logger
 }()
-
-enum ConnectionStateSnapshot: Equatable {
-    case connecting
-    case ready
-    case failed(Swift.Error?)
-    case cancelled
-
-    static func == (lhs: Self, rhs: Self) -> Bool {
-        switch (lhs, rhs) {
-        case (.connecting, .connecting),
-             (.ready, .ready),
-             (.cancelled, .cancelled):
-            true
-        case (.failed, .failed):
-            // Treat all failures as equivalent for pruning/retention decisions
-            true
-        default:
-            false
-        }
-    }
-}
 
 private enum MCPConnectionStopRaceOutcome {
     case stopped
@@ -169,109 +134,6 @@ private actor MCPConnectionStopRace {
         return await withCheckedContinuation { continuation in
             waiters.append(continuation)
         }
-    }
-}
-
-typealias MCPResponseDeliverySnapshot = RepoPromptDomainRuntime.MCPDomainResponseDeliverySnapshot
-
-typealias MCPProgressDeliveryResult = RepoPromptDomainRuntime.MCPProgressDeliveryResult
-typealias MCPRequestProgressState = RepoPromptDomainRuntime.MCPRequestProgressState
-
-enum MCPRequestProgressContext {
-    case domain(MCPDomainRequestProgressHandle)
-    case direct(MCPRequestProgressState)
-}
-
-/// The server-error payload delivered to each outstanding JSON-RPC request before an
-/// accepted connection is closed for an unresponsive tool execution.
-///
-/// This is deliberately transport-level context. The handler which exceeded its
-/// deadline cannot be trusted to return a result, while other accepted requests on
-/// the same connection may not yet have reached a handler at all.
-struct MCPExecutionWatchdogTerminalContext {
-    let reason: String
-    let toolName: String
-    let handlerPhase: String
-    let invocationID: UUID
-
-    static let jsonRPCServerErrorCode = -32000
-    static let message = "MCP connection closed after unresponsive tool execution"
-}
-
-protocol MCPServerConnection: MCPDomainProgressTransport {
-    func start(approvalHandler: @escaping (MCP.Client.Info) async -> Bool) async throws
-    func stop() async
-    /// Sends terminal JSON-RPC errors for outstanding requests, then severs delivery for
-    /// a tool execution that ignored cancellation. This must not await handler/server shutdown.
-    func abortForExecutionWatchdog(context: MCPExecutionWatchdogTerminalContext) async
-    func notifyToolListChanged() async
-    func connectionState() -> ConnectionStateSnapshot
-    func isViableForRetention() -> Bool
-    func secondsSinceLastActivity() async -> TimeInterval
-    func transportIngressSnapshot() async -> MCPTransportIngressSnapshot?
-    func responseDeliverySnapshot() async -> MCPResponseDeliverySnapshot?
-    func waitUntilResponseDeliveryDrained() async -> Bool
-    /// Whether this is a legacy filesystem-backed connection (deprecated)
-    nonisolated var isFilesystemBacked: Bool { get }
-    /// Legacy: connection folder URL for filesystem connections
-    nonisolated var connectionFolderURL: URL? { get }
-    /// Optional capability token / session key for routing persistence.
-    /// Used to correlate CLI sessions across reconnections.
-    nonisolated var capabilityToken: String? { get }
-    /// Terminates this connection with a reason.
-    /// Writes a kill signal file (filesystem side-channel) so CLI exits without retry, then stops.
-    /// - Parameter reason: Why the connection is being terminated
-    /// - Parameter message: Optional human-readable message
-    func terminate(reason: TerminationReason, message: String?) async
-
-    /// Sends a progress notification to the CLI during long-running operations.
-    /// - Parameters:
-    ///   - tool: Tool name (e.g., "context_builder", "oracle_send")
-    ///   - kind: Progress kind (.stage for transitions, .heartbeat for keep-alive)
-    ///   - stage: Current stage name
-    ///   - message: Human-readable message
-    func sendProgress(tool: String, kind: RepoPromptProgressKind, stage: String, message: String) async
-
-    /// Sends a standard MCP `notifications/progress` message associated with the
-    /// caller-provided request token.
-    func sendMCPProgress(
-        token: ProgressToken,
-        progress: Double,
-        message: String?
-    ) async
-
-    /// Reports whether advisory delivery reached a terminal connection state.
-    /// Request progress uses this to discard its bounded pending update instead
-    /// of attempting more writes after the connection has closed.
-    func deliverMCPProgress(
-        token: ProgressToken,
-        progress: Double,
-        message: String?
-    ) async -> MCPProgressDeliveryResult
-}
-
-extension MCPServerConnection {
-    func responseDeliverySnapshot() async -> MCPResponseDeliverySnapshot? {
-        nil
-    }
-
-    func waitUntilResponseDeliveryDrained() async -> Bool {
-        true
-    }
-
-    func sendMCPProgress(
-        token _: ProgressToken,
-        progress _: Double,
-        message _: String?
-    ) async {}
-
-    func deliverMCPProgress(
-        token: ProgressToken,
-        progress: Double,
-        message: String?
-    ) async -> MCPProgressDeliveryResult {
-        await sendMCPProgress(token: token, progress: progress, message: message)
-        return isViableForRetention() ? .delivered : .connectionTerminal
     }
 }
 
@@ -452,6 +314,33 @@ typealias MCPConnectionCallLimiterWatchdogDiagnostics = MCPDomainConnectionCallL
 #endif
 typealias AsyncLimiter = MCPDomainAsyncLimiter
 
+/// Inputs that can change a returned advertisement, independently of route renewal.
+/// Stored only with the existing observation; never a reconstructed or expected catalog.
+struct MCPRunCatalogOfferInputs: Equatable {
+    let advertisementRevision: UInt64
+    let registryID: UUID
+    let registryRevision: UInt64
+    let outboundRevision: UInt64
+    let inboundRevision: UInt64
+    let policyRevision: UUID?
+    let connectionPolicyRevision: UInt64
+    let connectionIdentity: ObjectIdentifier?
+    let clientIdentifier: String?
+}
+
+private final class MCPCatalogAdvertisementClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var revision: UInt64 = 0
+
+    func read() -> UInt64 {
+        lock.withLock { revision }
+    }
+
+    func advance() {
+        lock.withLock { revision &+= 1 }
+    }
+}
+
 enum MCPRunRouteAuthorityDecision: Equatable {
     case committed
     case revocationFenced
@@ -477,9 +366,170 @@ struct MCPBootstrapLifecycleTiming {
     )
 }
 
+/// A single bootstrap invocation's revocable commit fence, never a grant or provisional activation.
+/// The network owner qualifies/arms it and revokes it before authority writes. Only the final,
+/// synchronous MainActor incarnation CAS may run under its per-request lock; no async settlement.
+final class MCPBecomeOverseerActivationProof: @unchecked Sendable {
+    let routeToken: AgentSessionLinkRunCatalogRouteToken
+    private let invocationID: UUID
+    private let connectionIdentity: ObjectIdentifier
+    private let windowIdentity: MCPWindowToolDispatchIdentity
+    private let lock = NSLock()
+    private var valid = true
+    private var armed = false
+    /// Installed synchronously on MainActor before network qualification starts. Sinks only revoke.
+    private var familyObservers: [AnyCancellable] = []
+
+    private init(
+        invocationID: UUID,
+        routeToken: AgentSessionLinkRunCatalogRouteToken,
+        authorization: MCPToolDispatchAuthorization,
+        windowIdentity: MCPWindowToolDispatchIdentity
+    ) {
+        self.invocationID = invocationID
+        self.routeToken = routeToken
+        connectionIdentity = authorization.connectionIdentity
+        self.windowIdentity = windowIdentity
+    }
+
+    /// Captures immutable ingress identity and starts family revocation without any actor hop.
+    /// This is not qualification or admission: the network issuer must independently verify it.
+    @MainActor
+    static func prepareObservingFamily(
+        invocation: ToolInvocationContext,
+        endpoint: DomainAgentSessionLinkEndpointIdentity
+    ) -> MCPBecomeOverseerActivationProof? {
+        guard !Task.isCancelled,
+              case .network = invocation.origin,
+              invocation.toolName == MCPWindowToolName.becomeOverseer,
+              invocation.metadata.invocationID == invocation.invocationID,
+              let authorization = invocation.dispatchAuthorization,
+              invocation.connectionID == authorization.connectionID,
+              let windowIdentity = authorization.windowIdentity,
+              windowIdentity.windowID == endpoint.windowID,
+              invocation.metadata.windowID == endpoint.windowID,
+              let token = windowIdentity.modelRouteToken,
+              token.observerEndpoint == endpoint,
+              token.connectionID == authorization.connectionID,
+              token.connectionLifecycleGeneration == authorization.lifecycleGeneration
+        else { return nil }
+        let proof = MCPBecomeOverseerActivationProof(
+            invocationID: invocation.invocationID, routeToken: token,
+            authorization: authorization, windowIdentity: windowIdentity
+        )
+        proof.observeFamilyAvailability()
+        return proof
+    }
+
+    /// Called only after the issuer's independent current invocation/route checks, before registry
+    /// insertion in the same unsuspended network actor segment. An observed proof is never reusable.
+    fileprivate func matchesUnarmed(
+        invocationID: UUID,
+        routeToken: AgentSessionLinkRunCatalogRouteToken,
+        authorization: MCPToolDispatchAuthorization,
+        windowIdentity: MCPWindowToolDispatchIdentity
+    ) -> Bool {
+        lock.withLock {
+            valid && !armed
+                && self.invocationID == invocationID
+                && self.routeToken == routeToken
+                && connectionIdentity == authorization.connectionIdentity
+                && authorization.connectionID == routeToken.connectionID
+                && authorization.lifecycleGeneration == routeToken.connectionLifecycleGeneration
+                && self.windowIdentity.windowID == windowIdentity.windowID
+                && self.windowIdentity.modelRouteToken == windowIdentity.modelRouteToken
+                && self.windowIdentity.windowStateIdentity == windowIdentity.windowStateIdentity
+                && self.windowIdentity.serverViewModelIdentity == windowIdentity.serverViewModelIdentity
+                && self.windowIdentity.catalogRegistrationHandle == windowIdentity.catalogRegistrationHandle
+        }
+    }
+
+    /// Also used by request cancellation/cleanup. Revocation and commit have one linearization point.
+    func invalidate() {
+        lock.withLock { valid = false }
+    }
+
+    fileprivate func arm() -> Bool {
+        lock.withLock {
+            guard valid, !armed else { return false }
+            armed = true
+            return true
+        }
+    }
+
+    @MainActor
+    fileprivate func observeFamilyAvailability() {
+        let store = ToolAvailabilityStore.shared
+        let revokeIfDisabled: (Set<String>) -> Void = { [weak self] names in
+            if names.contains(MCPWindowToolName.agentSessionLink) || names.contains(MCPWindowToolName.becomeOverseer) {
+                self?.invalidate()
+            }
+        }
+        // @Published emits the proposed value synchronously, before assignment. A disable/enable
+        // ABA during network qualification or the no-link await therefore revokes before any broadcast.
+        familyObservers = [
+            store.$disabledTools.sink(receiveValue: revokeIfDisabled),
+            store.$globallySuppressedTools.sink(receiveValue: revokeIfDisabled)
+        ]
+    }
+
+    /// Single use. `commit` must only recheck session-local incarnation/eligibility and perform its
+    /// synchronous activation CAS. It must not call back into network authority or mutate policy.
+    @MainActor
+    func commitIfCurrent(
+        invocation: ToolInvocationContext,
+        endpoint: DomainAgentSessionLinkEndpointIdentity,
+        _ commit: () -> Bool
+    ) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard valid, armed, !Task.isCancelled,
+              case .network = invocation.origin,
+              invocation.toolName == MCPWindowToolName.becomeOverseer,
+              invocation.invocationID == invocationID,
+              invocation.metadata.invocationID == invocationID,
+              invocation.connectionID == routeToken.connectionID,
+              endpoint == routeToken.observerEndpoint,
+              invocation.metadata.windowID == endpoint.windowID,
+              let authorization = invocation.dispatchAuthorization,
+              authorization.connectionID == routeToken.connectionID,
+              authorization.connectionIdentity == connectionIdentity,
+              authorization.lifecycleGeneration == routeToken.connectionLifecycleGeneration,
+              authorization.windowIdentity?.windowID == endpoint.windowID,
+              authorization.windowIdentity?.modelRouteToken == routeToken,
+              authorization.windowIdentity?.windowStateIdentity == windowIdentity.windowStateIdentity,
+              authorization.windowIdentity?.serverViewModelIdentity == windowIdentity.serverViewModelIdentity,
+              authorization.windowIdentity?.catalogRegistrationHandle == windowIdentity.catalogRegistrationHandle,
+              ToolAvailabilityStore.shared.isEnabled(MCPWindowToolName.agentSessionLink),
+              ToolAvailabilityStore.shared.isEnabled(MCPWindowToolName.becomeOverseer),
+              let window = WindowStatesManager.shared.modelRoutingWindow(withID: endpoint.windowID),
+              ObjectIdentifier(window) == windowIdentity.windowStateIdentity,
+              ObjectIdentifier(window.mcpServer) == windowIdentity.serverViewModelIdentity,
+              window.mcpServer.runRouteBindings.hasCurrentMapping(
+                  runID: routeToken.runID, connectionID: routeToken.connectionID, expectedTabID: endpoint.tabID
+              ),
+              window.agentModeViewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: endpoint.tabID) == endpoint
+        else {
+            valid = false
+            return false
+        }
+        valid = false
+        return commit()
+    }
+}
+
 /// Manages all MCP connections using the bootstrap UNIX-domain socket.
 /// TCP/Bonjour transport has been removed.
-actor ServerNetworkManager {
+actor ServerNetworkManager: MCPServerConnectionHost {
+    nonisolated var connectionConfiguration: MCPServerConnectionConfiguration {
+        MCPServerConnectionConfiguration(name: Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String ?? "Unknown", version: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.0") {
+            (
+                UserDefaults.standard.integer(forKey: "mcp.idleConnectionSeconds"),
+                UserDefaults.standard.integer(forKey: "mcp.keepaliveSeconds")
+            )
+        }
+    }
+
     /// 🚀 Single, app-wide instance that owns the MCP listener and all
     /// active client connections.  Use this when you need to reference the
     /// MCP listener from anywhere in the app.
@@ -535,31 +585,9 @@ actor ServerNetworkManager {
     }
 
     private static let repoCLIPrefix = "RepoPrompt CLI"
-    private static let toolNameAliases: [String: String] = [
-        "discover_manage_selection": "manage_selection",
-        "discover_prompt": "prompt",
-        "discover_workspace_context": "workspace_context"
-    ]
     nonisolated static func canonicalToolName(for name: String) -> String {
-        toolNameAliases[name] ?? name
+        MCPToolNameCanonicalizer.canonicalToolName(for: name)
     }
-
-    nonisolated static func admissionClass(forCanonicalToolName toolName: String) -> MCPToolAdmissionClass? {
-        MCPToolAdmissionPolicy.classification(forCanonicalToolName: toolName)
-    }
-
-    nonisolated static func callLane(forCanonicalToolName toolName: String) -> MCPConnectionCallLane? {
-        admissionClass(forCanonicalToolName: toolName)?.connectionLane
-    }
-
-    nonisolated static let smallReadCallLaneLimit = MCPToolAdmissionPolicy.smallReadConnectionLimit
-    nonisolated static let fileReadCallLaneLimit = MCPToolAdmissionPolicy.fileReadConnectionLimit
-    nonisolated static let controlCallLaneLimit = MCPToolAdmissionPolicy.controlConnectionLimit
-    nonisolated static let gitReadCallLaneLimit = MCPToolAdmissionPolicy.gitReadConnectionLimit
-
-    /// Bounded concurrent `file_search` permits per connection. This remains aligned with
-    /// PR #155's per-workspace broad-search active capacity.
-    nonisolated static let fileSearchCallLaneLimit = MCPToolAdmissionPolicy.fileSearchConnectionLimit
 
     private static func validatedLiveRunID(
         candidateRunID: UUID,
@@ -603,7 +631,7 @@ actor ServerNetworkManager {
             return policyWindowID
         }
         let resolvedWindowID = await MainActor.run {
-            WindowStatesManager.shared.allWindows.first { $0.mcpServer.hasLiveRunID(runID) }?.windowID
+            WindowStatesManager.shared.allWindows.first { $0.mcpServer.runRouteBindings.connectionID(forRunID: runID) != nil }?.windowID
         }
         if let resolvedWindowID {
             presentationWindowByRun[runID] = resolvedWindowID
@@ -753,14 +781,101 @@ actor ServerNetworkManager {
     private let defaultDomainHost: MCPDomainHost
     private var domainHost: MCPDomainHost {
         #if DEBUG
-            if let runtime = AppDomainRuntimeComposition.shared.runtimeForTesting { return runtime.domainHost }
+            if let runtime = AppDomainRuntimeComposition.shared.runtimeForTesting {
+                return runtime.domainHost
+            }
         #endif
         return defaultDomainHost
     }
 
-    private var isRunningState: Bool = false
-    private var lifecycleGeneration: UInt64 = 0
-    private var isEnabledState: Bool = true
+    /// The actor remains the sole writer. A synchronous reader at provider composition must see
+    /// removal/Stop immediately, before their async cleanup can retract MainActor route mappings.
+    private final class ConnectionLifecycleState: @unchecked Sendable {
+        private let lock = NSLock()
+        private var running = false
+        private var generation: UInt64 = 0
+        private var generationsByID: [UUID: UInt64] = [:]
+        private var removingIDs: Set<UUID> = []
+        private var watchdogTerminalIDs: Set<UUID> = []
+        private var transportTerminalIDs: Set<UUID> = []
+
+        var isRunning: Bool {
+            get { lock.withLock { running } }
+            set { lock.withLock { running = newValue } }
+        }
+
+        var lifecycleGeneration: UInt64 {
+            get { lock.withLock { generation } }
+            set { lock.withLock { generation = newValue } }
+        }
+
+        var connectionGenerations: [UUID: UInt64] {
+            get { lock.withLock { generationsByID } }
+            _modify {
+                lock.lock()
+                defer { lock.unlock() }
+                yield &generationsByID
+            }
+        }
+
+        var removingConnections: Set<UUID> {
+            get { lock.withLock { removingIDs } }
+            _modify {
+                lock.lock()
+                defer { lock.unlock() }
+                yield &removingIDs
+            }
+        }
+
+        var watchdogTerminalConnections: Set<UUID> {
+            get { lock.withLock { watchdogTerminalIDs } }
+            _modify {
+                lock.lock()
+                defer { lock.unlock() }
+                yield &watchdogTerminalIDs
+            }
+        }
+
+        var transportTerminalConnections: Set<UUID> {
+            get { lock.withLock { transportTerminalIDs } }
+            _modify {
+                lock.lock()
+                defer { lock.unlock() }
+                yield &transportTerminalIDs
+            }
+        }
+
+        func isLive(connectionID: UUID, generation expectedGeneration: UInt64) -> Bool {
+            lock.withLock {
+                running && generation == expectedGeneration
+                    && generationsByID[connectionID] == expectedGeneration
+                    && !removingIDs.contains(connectionID)
+                    && !watchdogTerminalIDs.contains(connectionID)
+                    && !transportTerminalIDs.contains(connectionID)
+            }
+        }
+    }
+
+    private nonisolated let connectionLifecycleState = ConnectionLifecycleState()
+    private var isRunningState: Bool {
+        get { connectionLifecycleState.isRunning }
+        set {
+            revokeBecomeOverseerActivationProofs()
+            connectionLifecycleState.isRunning = newValue
+        }
+    }
+
+    private var lifecycleGeneration: UInt64 {
+        get { connectionLifecycleState.lifecycleGeneration }
+        set {
+            revokeBecomeOverseerActivationProofs()
+            connectionLifecycleState.lifecycleGeneration = newValue
+        }
+    }
+
+    private var isEnabledState: Bool = true {
+        willSet { revokeBecomeOverseerActivationProofs() }
+    }
 
     init(
         bootstrapLifecycleTiming: MCPBootstrapLifecycleTiming = .production,
@@ -1041,14 +1156,110 @@ actor ServerNetworkManager {
         private var debugTerminalRecordDirectoryURLForTesting: URL?
     #endif
 
-    private var connections: [UUID: any MCPServerConnection] = [:]
-    private var connectionsBeingRemoved: Set<UUID> = []
-    private var executionWatchdogTerminalConnections: Set<UUID> = []
-    private var transportTerminalConnections: Set<UUID> = []
+    private var connections: [UUID: any MCPServerConnection] = [:] {
+        willSet {
+            revokeBecomeOverseerActivationProofs { route in
+                let id = route.connectionID
+                return connections[id].map { ObjectIdentifier($0 as AnyObject) }
+                    != newValue[id].map { ObjectIdentifier($0 as AnyObject) }
+            }
+        }
+    }
+
+    private var connectionsBeingRemoved: Set<UUID> {
+        get { connectionLifecycleState.removingConnections }
+        _modify {
+            guard !becomeOverseerActivationProofs.isEmpty else {
+                yield &connectionLifecycleState.removingConnections
+                return
+            }
+            let oldValue = connectionLifecycleState.removingConnections
+            var newValue = oldValue
+            defer {
+                revokeBecomeOverseerActivationProofs {
+                    oldValue.contains($0.connectionID) != newValue.contains($0.connectionID)
+                }
+                connectionLifecycleState.removingConnections = newValue
+            }
+            yield &newValue
+        }
+    }
+
+    private var executionWatchdogTerminalConnections: Set<UUID> {
+        get { connectionLifecycleState.watchdogTerminalConnections }
+        _modify {
+            guard !becomeOverseerActivationProofs.isEmpty else {
+                yield &connectionLifecycleState.watchdogTerminalConnections
+                return
+            }
+            let oldValue = connectionLifecycleState.watchdogTerminalConnections
+            var newValue = oldValue
+            defer {
+                revokeBecomeOverseerActivationProofs {
+                    oldValue.contains($0.connectionID) != newValue.contains($0.connectionID)
+                }
+                connectionLifecycleState.watchdogTerminalConnections = newValue
+            }
+            yield &newValue
+        }
+    }
+
+    private var transportTerminalConnections: Set<UUID> {
+        get { connectionLifecycleState.transportTerminalConnections }
+        _modify {
+            guard !becomeOverseerActivationProofs.isEmpty else {
+                yield &connectionLifecycleState.transportTerminalConnections
+                return
+            }
+            let oldValue = connectionLifecycleState.transportTerminalConnections
+            var newValue = oldValue
+            defer {
+                revokeBecomeOverseerActivationProofs {
+                    oldValue.contains($0.connectionID) != newValue.contains($0.connectionID)
+                }
+                connectionLifecycleState.transportTerminalConnections = newValue
+            }
+            yield &newValue
+        }
+    }
+
     private var toolExecutionWatchdogEnvironment = MCPToolExecutionWatchdogEnvironment.continuous()
-    private var connectionLifecycleGenerationByID: [UUID: UInt64] = [:]
+    private var connectionLifecycleGenerationByID: [UUID: UInt64] {
+        get { connectionLifecycleState.connectionGenerations }
+        _modify {
+            guard !becomeOverseerActivationProofs.isEmpty else {
+                yield &connectionLifecycleState.connectionGenerations
+                return
+            }
+            let oldValue = connectionLifecycleState.connectionGenerations
+            var newValue = oldValue
+            defer {
+                revokeBecomeOverseerActivationProofs {
+                    oldValue[$0.connectionID] != newValue[$0.connectionID]
+                }
+                connectionLifecycleState.connectionGenerations = newValue
+            }
+            yield &newValue
+        }
+    }
+
     private var bootstrapClaimedPIDByConnectionID: [UUID: Int] = [:]
     private var bootstrapObservedPeerPIDByConnectionID: [UUID: Int] = [:]
+
+    private struct AutomaticAgentAdmission {
+        enum Source {
+            case pendingPolicy(key: String, id: UUID)
+            case liveToken(String)
+        }
+
+        let runID: UUID
+        let authorityGeneration: UInt64
+        let observedHelperPID: Int
+        let source: Source
+    }
+
+    /// One initialize handoff only; never a standing connection/name grant.
+    private var automaticAgentAdmissions: [UUID: AutomaticAgentAdmission] = [:]
     private let terminalRecordClaimsByConnectionID = MCPDomainTerminalClaimRegistry<MCPTerminalRecord>()
     private var connectionTasks: [UUID: Task<Void, Never>] = [:]
     private var pendingConnections: [UUID: String] = [:]
@@ -1075,227 +1286,6 @@ actor ServerNetworkManager {
         ])
         return CallTool.Result(content: [.text(text: ToolOutputFormatter.rawJSONString(value), annotations: nil, _meta: nil)], isError: true)
     }
-
-    private struct PromptExportExecutionEnvelope {
-        let admissionDeadline: MCPDomainAdmissionDeadline
-        let cleanupNotAfter: Duration
-        let responseDeliveryDeadline: MCPExportResponseDeliveryDeadlineRegistry.Deadline
-        let cancellationOrigin: MCPToolExecutionCancellationOrigin
-    }
-
-    /// Transfers the host's synchronous provider-entry instant to the async watchdog owner.
-    /// The watchdog's initial clock read and deadline sleep are rebased to that instant so
-    /// admission consumes none of the provider's declared execution budget.
-    private final class PromptExportProviderEntryBridge: @unchecked Sendable {
-        struct ProviderEntry {
-            let watchdogEnvironment: MCPToolExecutionWatchdogEnvironment
-            let cleanupNotAfter: Duration?
-        }
-
-        enum InitialEvent {
-            case providerEntered(ProviderEntry)
-            case providerEntryRejected
-            case hostCompleted
-            case cancelled
-        }
-
-        private final class RebasedWatchdogTiming: @unchecked Sendable {
-            private let lock = NSLock()
-            private var providerEntryForInitialRead: Duration?
-            private var deadlineNotAfterForInitialSleep: Duration?
-            private let baseNow: @Sendable () -> Duration
-            private let baseSleep: @Sendable (Duration) async throws -> Void
-
-            init(
-                providerEntry: Duration,
-                executionDeadline: Duration,
-                now: @escaping @Sendable () -> Duration,
-                sleep: @escaping @Sendable (Duration) async throws -> Void
-            ) {
-                providerEntryForInitialRead = providerEntry
-                deadlineNotAfterForInitialSleep = providerEntry + executionDeadline
-                baseNow = now
-                baseSleep = sleep
-            }
-
-            func read() -> Duration {
-                lock.lock()
-                if let providerEntry = providerEntryForInitialRead {
-                    providerEntryForInitialRead = nil
-                    lock.unlock()
-                    return providerEntry
-                }
-                lock.unlock()
-                return baseNow()
-            }
-
-            func sleep(_ duration: Duration) async throws {
-                lock.lock()
-                let deadlineNotAfter = deadlineNotAfterForInitialSleep
-                deadlineNotAfterForInitialSleep = nil
-                lock.unlock()
-
-                guard let deadlineNotAfter else {
-                    try await baseSleep(duration)
-                    return
-                }
-                // Duration-based sleep must subtract watchdog installation time to preserve
-                // the provider-entry instant as the absolute execution deadline origin.
-                let remaining = deadlineNotAfter - baseNow()
-                try await baseSleep(remaining > .zero ? remaining : .zero)
-            }
-        }
-
-        private let lock = NSLock()
-        private let environment: MCPToolExecutionWatchdogEnvironment
-        private let executionDeadline: Duration
-        private let cancellationGrace: Duration
-        private let outerCleanupNotAfter: Duration?
-        private var initialEvent: InitialEvent?
-        private var hostCompletionInstant: Duration?
-        private var waiter: CheckedContinuation<InitialEvent, Never>?
-
-        init(
-            environment: MCPToolExecutionWatchdogEnvironment,
-            executionDeadline: Duration,
-            cancellationGrace: Duration,
-            outerCleanupNotAfter: Duration?
-        ) {
-            self.environment = environment
-            self.executionDeadline = executionDeadline
-            self.cancellationGrace = cancellationGrace
-            self.outerCleanupNotAfter = outerCleanupNotAfter
-        }
-
-        func providerWillEnter() throws {
-            let providerEntry = environment.now()
-            let requestedCleanupNotAfter = providerEntry + executionDeadline + cancellationGrace
-            if let outerCleanupNotAfter, requestedCleanupNotAfter > outerCleanupNotAfter {
-                guard resolve(.providerEntryRejected) else { throw CancellationError() }
-                throw MCPToolExecutionWatchdogError.admissionEnvelopeExpired
-            }
-            let cleanupNotAfter = outerCleanupNotAfter.map { _ in requestedCleanupNotAfter }
-
-            let rebasedTiming = RebasedWatchdogTiming(
-                providerEntry: providerEntry,
-                executionDeadline: executionDeadline,
-                now: environment.now,
-                sleep: environment.sleep
-            )
-            let watchdogEnvironment = MCPToolExecutionWatchdogEnvironment(
-                now: { rebasedTiming.read() },
-                sleep: { try await rebasedTiming.sleep($0) },
-                eventDidProduce: environment.eventDidProduce,
-                beforeEventConsumption: environment.beforeEventConsumption,
-                beforeCleanupGraceTaskRegistration: environment.beforeCleanupGraceTaskRegistration,
-                beforeDetachActivation: environment.beforeDetachActivation
-            )
-            guard resolve(.providerEntered(ProviderEntry(
-                watchdogEnvironment: watchdogEnvironment,
-                cleanupNotAfter: cleanupNotAfter
-            ))) else {
-                throw CancellationError()
-            }
-        }
-
-        func hostDidComplete(at instant: Duration) {
-            lock.lock()
-            precondition(hostCompletionInstant == nil, "Prompt export host completed more than once")
-            hostCompletionInstant = instant
-            lock.unlock()
-            _ = resolve(.hostCompleted)
-        }
-
-        func recordedHostCompletionInstant() -> Duration? {
-            lock.lock()
-            defer { lock.unlock() }
-            return hostCompletionInstant
-        }
-
-        func cancel() {
-            _ = resolve(.cancelled)
-        }
-
-        func waitForInitialEvent() async -> InitialEvent {
-            await withCheckedContinuation { continuation in
-                lock.lock()
-                if let initialEvent {
-                    lock.unlock()
-                    continuation.resume(returning: initialEvent)
-                    return
-                }
-                precondition(waiter == nil, "Prompt export provider-entry bridge has multiple waiters")
-                waiter = continuation
-                lock.unlock()
-            }
-        }
-
-        @discardableResult
-        private func resolve(_ event: InitialEvent) -> Bool {
-            lock.lock()
-            guard initialEvent == nil else {
-                lock.unlock()
-                return false
-            }
-            initialEvent = event
-            let waiter = waiter
-            self.waiter = nil
-            lock.unlock()
-            waiter?.resume(returning: event)
-            return true
-        }
-    }
-
-    private final class PromptExportMutationSettlementObservation: @unchecked Sendable {
-        private let lock = NSLock()
-        private var settlement: DomainProtectedMutationSettlement?
-
-        func record(_ settlement: DomainProtectedMutationSettlement) {
-            lock.lock()
-            if self.settlement == nil || self.settlement?.state == .unknown {
-                self.settlement = settlement
-            }
-            lock.unlock()
-        }
-
-        func snapshot() -> DomainProtectedMutationSettlement? {
-            lock.lock()
-            defer { lock.unlock() }
-            return settlement
-        }
-
-        func errorMetadata(toolName: String) -> [String: Value] {
-            let settlement = snapshot()
-            var metadata: [String: Value] = [
-                "mutation_state": .string(settlement?.state.rawValue ?? "unknown"),
-                "retryable": .bool(settlement?.state == .notApplied),
-                "tool": .string(toolName)
-            ]
-            if let settlement {
-                metadata["operation_id"] = .string(settlement.operationID)
-            }
-            return metadata
-        }
-    }
-
-    private final class PromptExportPublicationAuthorityObservation: @unchecked Sendable {
-        private let lock = NSLock()
-        private var authorization: ToolDispatchAuthorization?
-
-        func bind(_ authorization: ToolDispatchAuthorization) {
-            lock.lock()
-            self.authorization = authorization
-            lock.unlock()
-        }
-
-        func snapshot() -> ToolDispatchAuthorization? {
-            lock.lock()
-            defer { lock.unlock() }
-            return authorization
-        }
-    }
-
-    private struct PromptExportPublicationAuthorityLost: Error {}
 
     static func executionContractToolErrorResult(
         rawJSON: Bool,
@@ -1374,16 +1364,32 @@ actor ServerNetworkManager {
     private var toolObserverUnregistrationsByRunID: [UUID: ToolObserverUnregistrationState] = [:]
     #if DEBUG
         private var debugBeforeToolEventObserverDeliveryForTesting: (@Sendable () async -> Void)?
+        private var debugAfterLegacyCleanupWaiterCapture: (@Sendable (UUID) async -> Void)?
         private var debugAnyActiveSessionLinkEndpointsForTesting: Set<DomainAgentSessionLinkEndpointIdentity>?
         private var debugOutboundSessionLinkEndpointsForTesting: Set<DomainAgentSessionLinkEndpointIdentity>?
     #endif
 
-    // Per-connection restriction + routing state
-    private var restrictedToolsByConnection: [UUID: Set<String>] = [:]
-    private var additionalToolsByConnection: [UUID: Set<String>] = [:]
-    private var runPurposeByConnection: [UUID: MCPRunPurpose] = [:]
+    /// Invalidates queued internal-management admission only for this connection.
+    /// Installed run renewals also carry their existing run-routing generation.
+    private var policyGenerationByConnectionID: [UUID: UInt64] = [:]
+
+    /// Per-connection restriction + routing state
+    private var restrictedToolsByConnection: [UUID: Set<String>] = [:] {
+        willSet { revokeBecomeOverseerActivationProofs { restrictedToolsByConnection[$0.connectionID] != newValue[$0.connectionID] } }
+    }
+
+    private var additionalToolsByConnection: [UUID: Set<String>] = [:] {
+        willSet { revokeBecomeOverseerActivationProofs { additionalToolsByConnection[$0.connectionID] != newValue[$0.connectionID] } }
+    }
+
+    private var runPurposeByConnection: [UUID: MCPRunPurpose] = [:] {
+        willSet { revokeBecomeOverseerActivationProofs { runPurposeByConnection[$0.connectionID] != newValue[$0.connectionID] } }
+    }
+
     private var resolvedPresentationWindowByConnection: [UUID: Int] = [:]
-    private var preassignedConnections: Set<UUID> = []
+    private var preassignedConnections: Set<UUID> = [] {
+        willSet { revokeBecomeOverseerActivationProofs { preassignedConnections.contains($0.connectionID) != newValue.contains($0.connectionID) } }
+    }
 
     /// Tracks the window count at the time each connection was established.
     /// Connections established during single-window mode are auto-bound to that window
@@ -1423,11 +1429,12 @@ actor ServerNetworkManager {
         var requiresExpectedAgentPID: Bool
         /// One-shot policies stay queued but unavailable while route installation awaits.
         var reservationConnectionID: UUID?
+        var cleanupReceipt: MCPRunRoutingCleanupReceipt?
     }
 
     /// Run-scoped policy state captured when the first connection for a run is admitted.
     /// Used to rehydrate later handover/reconnect connections from server-maintained run mapping.
-    private struct RunConnectionPolicyState {
+    private struct RunConnectionPolicyState: Equatable {
         let windowID: Int
         let workspaceID: UUID?
         let tabID: UUID?
@@ -1437,6 +1444,23 @@ actor ServerNetworkManager {
         let taskLabelKind: AgentModelCatalog.TaskLabelKind?
         let allowsAgentExternalControlTools: Bool
         let updatedAt: Date
+        /// Rehydration timestamps are not policy changes. This identity changes only
+        /// when semantic policy changes, including rollback or removal/reseeding.
+        var admissionRevision = UUID()
+        var cleanupReceipt: MCPRunRoutingCleanupReceipt?
+        /// Independent-route PIDs belong to this exact registration, not a run-wide side table.
+        var expectedAgentPIDsByClient: [String: Set<pid_t>] = [:]
+        /// Cleanup provenance only: a live process keeps its captured registrar across refresh.
+        /// Old registrars may clear only their transferred PID, never register another one.
+        var expectedAgentPIDOriginsByClient: [String: [pid_t: UUID]] = [:]
+
+        func hasSameAdmissionPolicy(as other: Self) -> Bool {
+            windowID == other.windowID && workspaceID == other.workspaceID && tabID == other.tabID
+                && restrictedTools == other.restrictedTools
+                && (additionalTools ?? []) == (other.additionalTools ?? [])
+                && purpose == other.purpose && taskLabelKind == other.taskLabelKind
+                && allowsAgentExternalControlTools == other.allowsAgentExternalControlTools
+        }
     }
 
     /// Same-process live reconnect affinity keyed by MCP client name + capability token.
@@ -1469,6 +1493,7 @@ actor ServerNetworkManager {
         let windowID: Int?
         let windowAssignment: Int?
         let runID: UUID?
+        let runCleanupOwnership: MCPRunRoutingCleanupReceipt.MappingOwnership?
         let wasPreassigned: Bool
         let wasRunAdmitted: Bool
         let runPolicyState: RunConnectionPolicyState?
@@ -1499,13 +1524,33 @@ actor ServerNetworkManager {
     #endif
     private var expectedAgentPIDsByClient: [String: Set<pid_t>] = [:]
     private var expectedAgentPIDsByRunID: [UUID: Set<pid_t>] = [:]
-    private var runPolicyStateByRunID: [UUID: RunConnectionPolicyState] = [:]
-    private var admittedPolicyRunIDs: Set<UUID> = []
-    private var presentationWindowByRun: [UUID: Int] = [:]
-    private var pendingPolicyApplicationIDByConnectionID: [UUID: UUID] = [:]
-    private var pendingPolicyApplicationIDByRunID: [UUID: UUID] = [:]
-    private var runRoutingAuthorityGenerationByRunID: [UUID: UInt64] = [:]
-    private var revocationFenceGenerationByRunID: [UUID: UInt64] = [:]
+    private var runPolicyStateByRunID: [UUID: RunConnectionPolicyState] = [:] {
+        willSet { revokeBecomeOverseerActivationProofs { runPolicyStateByRunID[$0.runID] != newValue[$0.runID] } }
+    }
+
+    private var admittedPolicyRunIDs: Set<UUID> = [] {
+        willSet { revokeBecomeOverseerActivationProofs { admittedPolicyRunIDs.contains($0.runID) != newValue.contains($0.runID) } }
+    }
+
+    private var presentationWindowByRun: [UUID: Int] = [:] {
+        willSet { revokeBecomeOverseerActivationProofs { presentationWindowByRun[$0.runID] != newValue[$0.runID] } }
+    }
+
+    private var pendingPolicyApplicationIDByConnectionID: [UUID: UUID] = [:] {
+        willSet { revokeBecomeOverseerActivationProofs { pendingPolicyApplicationIDByConnectionID[$0.connectionID] != newValue[$0.connectionID] } }
+    }
+
+    private var pendingPolicyApplicationIDByRunID: [UUID: UUID] = [:] {
+        willSet { revokeBecomeOverseerActivationProofs { pendingPolicyApplicationIDByRunID[$0.runID] != newValue[$0.runID] } }
+    }
+
+    private var runRoutingAuthorityGenerationByRunID: [UUID: UInt64] = [:] {
+        willSet { revokeBecomeOverseerActivationProofs { runRoutingAuthorityGenerationByRunID[$0.runID] != newValue[$0.runID] } }
+    }
+
+    private var revocationFenceGenerationByRunID: [UUID: UInt64] = [:] {
+        willSet { revokeBecomeOverseerActivationProofs { revocationFenceGenerationByRunID[$0.runID] != newValue[$0.runID] } }
+    }
 
     private struct RunCatalogObservation: Equatable {
         let runID: UUID
@@ -1516,6 +1561,11 @@ actor ServerNetworkManager {
         let hasAgentSessionLink: Bool?
         let hasAnyActiveLink: Bool?
         let hasActiveOutboundLink: Bool?
+        let expectedSurface: Data?
+        let returnedSurface: Data?
+        let returnedCatalog: [String: [MCP.Tool]]?
+        let offerInputs: MCPRunCatalogOfferInputs?
+        let offerExpiresAt: Date?
         let projectionRevision: UInt64
 
         var routeToken: AgentSessionLinkRunCatalogRouteToken? {
@@ -1540,9 +1590,26 @@ actor ServerNetworkManager {
                 projectionRevision: projectionRevision,
                 hasAgentSessionLink: hasAgentSessionLink,
                 hasAnyActiveLink: hasAnyActiveLink,
-                hasActiveOutboundLink: hasActiveOutboundLink
+                hasActiveOutboundLink: hasActiveOutboundLink,
+                expectedSurface: expectedSurface,
+                returnedSurface: returnedSurface,
+                returnedCatalog: returnedCatalog,
+                offerInputs: offerInputs,
+                offerExpiresAt: offerExpiresAt
             )
         }
+    }
+
+    private nonisolated static let catalogAdvertisementClock = MCPCatalogAdvertisementClock()
+
+    /// Synchronous producer hook: invalidate before a changed input can cross an actor boundary.
+    /// One increment, no scans, notifications, registry, or settings mutation.
+    nonisolated static func catalogAdvertisementDidChange() {
+        catalogAdvertisementClock.advance()
+    }
+
+    nonisolated static var catalogAdvertisementRevision: UInt64 {
+        catalogAdvertisementClock.read()
     }
 
     private struct RunCatalogWaiter {
@@ -1556,10 +1623,25 @@ actor ServerNetworkManager {
     private var runCatalogProjectionRevision: UInt64 = 0
     private var runCatalogWaitersByRunID: [UUID: [UUID: RunCatalogWaiter]] = [:]
 
-    // 🆕 Per-connection → windowID routing map
-    private var presentationWindowByConnection: [UUID: Int] = [:]
+    /// Per-run "route may have changed" pulses for `awaitAuthoritativeRunCatalogRouteToken`.
+    ///
+    /// A pulse is only a hint to re-run the strict token query; it never carries or implies
+    /// authority. The generation closes the gap between a waiter's last query and its parking: a
+    /// pulse fired while the query was suspended advances it, so the waiter re-queries at once.
+    private var runRouteChangeGenerationByRunID: [UUID: UInt64] = [:]
+    private var runRouteChangeWaitersByRunID: [UUID: [UUID: CheckedContinuation<Void, Never>]] = [:]
+
+    /// 🆕 Per-connection → windowID routing map
+    private var presentationWindowByConnection: [UUID: Int] = [:] {
+        willSet { revokeBecomeOverseerActivationProofs { presentationWindowByConnection[$0.connectionID] != newValue[$0.connectionID] } }
+    }
+
     private var windowBindingTransactions: [UUID: (mutex: AsyncMutex, users: Int)] = [:]
-    private var runIDByConnectionID: [UUID: UUID] = [:]
+    private var runIDByConnectionID: [UUID: UUID] = [:] {
+        willSet { revokeBecomeOverseerActivationProofs { runIDByConnectionID[$0.connectionID] != newValue[$0.connectionID] } }
+    }
+
+    private var runCleanupOwnershipByConnectionID: [UUID: MCPRunRoutingCleanupReceipt.MappingOwnership] = [:]
 
     // Connection-lane ownership lives in RepoPromptDomainRuntime.
 
@@ -1570,6 +1652,11 @@ actor ServerNetworkManager {
 
     private nonisolated let codeStructureSettlementRegistry = MCPCodeStructureSettlementRegistry()
     private nonisolated let toolCardOwnershipLedger = MCPToolCardOwnershipLedger()
+
+    /// The outer observer path owns this indexed key until its callbacks have been enqueued.
+    nonisolated func hasPendingToolCardObservations(windowID: Int, runID: UUID) -> Bool {
+        toolCardOwnershipLedger.hasOwners(windowID: windowID, runID: runID)
+    }
 
     /// The registry remains the lease owner. This actor keeps only the identity
     /// of a warning projected into each window, so healthy calls do not hop to
@@ -1802,24 +1889,10 @@ actor ServerNetworkManager {
         let scopeID: UUID
     }
 
-    struct WindowToolDispatchIdentity: @unchecked Sendable {
-        let windowID: Int
-        let windowStateIdentity: ObjectIdentifier
-        let serverViewModelIdentity: ObjectIdentifier
-        let catalogRegistrationHandle: MCPDomainToolRegistrationHandle
-    }
+    typealias WindowToolDispatchIdentity = MCPWindowToolDispatchIdentity
+    typealias ToolDispatchAuthorization = MCPToolDispatchAuthorization
 
-    struct ToolDispatchAuthorization: @unchecked Sendable {
-        let connectionID: UUID
-        let connectionIdentity: ObjectIdentifier
-        let lifecycleGeneration: UInt64
-        let windowIdentity: WindowToolDispatchIdentity?
-    }
-
-    enum ToolDispatchAdmissionError: Error {
-        case connectionTerminal
-        case windowTerminal
-    }
+    typealias ToolDispatchAdmissionError = MCPToolDispatchAdmissionError
 
     private var activeToolScopesByWindow: [Int: [UUID: ActiveToolScopeRecord]] = [:]
     private var activeToolScopeSequence: UInt64 = 0
@@ -1847,6 +1920,7 @@ actor ServerNetworkManager {
     private struct ToolSchemaCacheKey: Hashable {
         let name: String
         let purpose: MCPRunPurpose
+        let agentSessionLinkSurface: AgentSessionLinkToolSurface
     }
 
     private var toolSchemaCache: [ToolSchemaCacheKey: Value] = [:]
@@ -2199,7 +2273,7 @@ actor ServerNetworkManager {
                 return debugMaxGlobalConnectionsForTesting
             }
         #endif
-        return defaultsInt("mcp.maxGlobalConnections", 128)
+        return defaultsInt("mcp.maxGlobalConnections", HostResourceCapacity.baseline.connections)
     }
 
     private var maxConnectionsPerClient: Int {
@@ -2236,17 +2310,32 @@ actor ServerNetworkManager {
         return (UserDefaults.standard.object(forKey: "mcp.preserveOnePerClient") as? Bool) ?? true
     }
 
-    /// 🆕 Task-local keys to expose current routing hints inside tool calls
-    @TaskLocal
-    static var currentConnectionID: UUID?
-    @TaskLocal
-    static var currentProgressState: MCPRequestProgressContext?
-    @TaskLocal
-    static var currentTabContextHint: MCPServerViewModel.TabContextHint?
-    @TaskLocal
-    static var currentToolDispatchAuthorization: ToolDispatchAuthorization?
-    @TaskLocal
-    static var currentExplicitWindowRoutingHint: MCPExplicitWindowRoutingHint?
+    /// 🆕 Task-local keys to expose current routing hints inside tool calls.
+    /// Boxed so macOS 14 never runs the miscompiled back-deployed `withValue` fallback (#1039).
+    static let currentConnectionIDTaskLocal = BoxedTaskLocal<UUID?>(nil)
+    static var currentConnectionID: UUID? {
+        currentConnectionIDTaskLocal.get()
+    }
+
+    static let currentProgressStateTaskLocal = BoxedTaskLocal<MCPDomainRequestProgressHandle?>(nil)
+    static var currentProgressState: MCPDomainRequestProgressHandle? {
+        currentProgressStateTaskLocal.get()
+    }
+
+    static let currentTabContextHintTaskLocal = BoxedTaskLocal<MCPServerViewModel.TabContextHint?>(nil)
+    static var currentTabContextHint: MCPServerViewModel.TabContextHint? {
+        currentTabContextHintTaskLocal.get()
+    }
+
+    static let currentToolDispatchAuthorizationTaskLocal = MCPToolDispatchContextValues.authorization
+    static var currentToolDispatchAuthorization: ToolDispatchAuthorization? {
+        currentToolDispatchAuthorizationTaskLocal.get()
+    }
+
+    static let currentExplicitWindowRoutingHintTaskLocal = MCPToolDispatchContextValues.explicitWindowHint
+    static var currentExplicitWindowRoutingHint: MCPExplicitWindowRoutingHint? {
+        currentExplicitWindowRoutingHintTaskLocal.get()
+    }
 
     nonisolated static func explicitWindowRoutingHint(
         connectionID: UUID,
@@ -2444,32 +2533,61 @@ actor ServerNetworkManager {
         return cancelledCount
     }
 
-    private func captureWindowToolDispatchIdentity(
+    func captureWindowToolDispatchIdentity(
         windowID: Int,
-        catalogRegistrationHandle: MCPDomainToolRegistrationHandle
+        catalogRegistrationHandle: MCPDomainToolRegistrationHandle,
+        modelRouteToken: AgentSessionLinkRunCatalogRouteToken? = nil
     ) async -> WindowToolDispatchIdentity? {
         guard await AppDomainRuntimeComposition.shared.isActive(catalogRegistrationHandle) else { return nil }
-        return await MainActor.run {
-            guard let window = WindowStatesManager.shared.window(withID: windowID),
-                  !window.isClosing
-            else { return nil }
+        return await { @MainActor () -> WindowToolDispatchIdentity? in
+            switch await AppDomainRuntimeComposition.shared.independentRouteResources(routeID: windowID) {
+            case .unavailable: return nil
+            case .unregistered: break
+            case let .available(owner):
+                guard !owner.isClosing, owner.catalogHandle == catalogRegistrationHandle else { return nil }
+                return WindowToolDispatchIdentity(
+                    windowID: windowID, windowStateIdentity: ObjectIdentifier(owner),
+                    serverViewModelIdentity: ObjectIdentifier(owner),
+                    catalogRegistrationHandle: catalogRegistrationHandle, modelRouteToken: modelRouteToken
+                )
+            }
+            let window = modelRouteToken != nil ? WindowStatesManager.shared.modelRoutingWindow(withID: windowID)
+                : WindowStatesManager.shared.window(withID: windowID)
+            guard let window, !window.isClosing else { return nil }
             return WindowToolDispatchIdentity(
                 windowID: windowID,
                 windowStateIdentity: ObjectIdentifier(window),
                 serverViewModelIdentity: ObjectIdentifier(window.mcpServer),
-                catalogRegistrationHandle: catalogRegistrationHandle
+                catalogRegistrationHandle: catalogRegistrationHandle,
+                modelRouteToken: modelRouteToken
             )
-        }
+        }()
     }
 
-    private func isCurrentWindowToolDispatchIdentity(
+    func isCurrentWindowToolDispatchIdentity(
         _ identity: WindowToolDispatchIdentity,
         expectedServerViewModelIdentity: ObjectIdentifier? = nil
     ) async -> Bool {
         guard await AppDomainRuntimeComposition.shared.isActive(identity.catalogRegistrationHandle) else { return false }
-        return await MainActor.run {
+        if let token = identity.modelRouteToken,
+           await cachedModelCatalogRouteToken(connectionID: token.connectionID) != token
+        {
+            return false
+        }
+        return await { @MainActor () -> Bool in
+            switch await AppDomainRuntimeComposition.shared.independentRouteResources(routeID: identity.windowID) {
+            case .unavailable: return false
+            case .unregistered: break
+            case let .available(owner):
+                return !owner.isClosing && owner.catalogHandle == identity.catalogRegistrationHandle
+                    && ObjectIdentifier(owner) == identity.windowStateIdentity
+                    && ObjectIdentifier(owner) == identity.serverViewModelIdentity
+                    && (expectedServerViewModelIdentity == nil || expectedServerViewModelIdentity == ObjectIdentifier(owner))
+            }
+            let window = identity.modelRouteToken != nil ? WindowStatesManager.shared.modelRoutingWindow(withID: identity.windowID)
+                : WindowStatesManager.shared.window(withID: identity.windowID)
             guard identity.windowID > 0,
-                  let window = WindowStatesManager.shared.window(withID: identity.windowID),
+                  let window,
                   !window.isClosing,
                   ObjectIdentifier(window) == identity.windowStateIdentity,
                   ObjectIdentifier(window.mcpServer) == identity.serverViewModelIdentity
@@ -2478,7 +2596,7 @@ actor ServerNetworkManager {
                 return ObjectIdentifier(window.mcpServer) == expectedServerViewModelIdentity
             }
             return true
-        }
+        }()
     }
 
     func validateToolDispatchAuthorization(
@@ -2497,6 +2615,33 @@ actor ServerNetworkManager {
         )
     }
 
+    func validateToolInvocationContext(
+        _ context: ToolInvocationContext,
+        expectedWindowID: Int,
+        expectedServerViewModelIdentity: ObjectIdentifier
+    ) async -> Bool {
+        switch context.origin {
+        case .trustedLocal:
+            return context.dispatchAuthorization == nil
+                && (context.metadata.windowID == nil || context.metadata.windowID == expectedWindowID)
+        case .network:
+            guard let authorization = context.dispatchAuthorization,
+                  context.connectionID == authorization.connectionID,
+                  context.metadata.invocationID == context.invocationID,
+                  isCurrentToolDispatchAuthorization(authorization),
+                  let windowIdentity = authorization.windowIdentity,
+                  windowIdentity.windowID == expectedWindowID,
+                  context.metadata.windowID == expectedWindowID
+            else { return false }
+            let windowIsCurrent = await isCurrentWindowToolDispatchIdentity(
+                windowIdentity,
+                expectedServerViewModelIdentity: expectedServerViewModelIdentity
+            )
+            // The MainActor/catalog check suspends; a disconnect may retire the connection meanwhile.
+            return windowIsCurrent && isCurrentToolDispatchAuthorization(authorization)
+        }
+    }
+
     private func isCurrentToolDispatchAuthorization(
         _ authorization: ToolDispatchAuthorization
     ) -> Bool {
@@ -2506,7 +2651,16 @@ actor ServerNetworkManager {
               connectionLifecycleGenerationByID[authorization.connectionID] == authorization.lifecycleGeneration,
               let connection = connections[authorization.connectionID]
         else { return false }
+        if let receipt = ownedRunRoutingRegistration(for: authorization.connectionID) {
+            guard ownsRunRegistration(receipt),
+                  authorization.runRoutingRegistrationID == receipt.policyID,
+                  runCleanupOwnershipByConnectionID[authorization.connectionID]?.policyID == receipt.policyID
+            else { return false }
+        } else if authorization.runRoutingRegistrationID != nil {
+            return false
+        }
         return ObjectIdentifier(connection as AnyObject) == authorization.connectionIdentity
+            && isCurrentToolPolicyAdmission(authorization.policyAdmissionToken)
     }
 
     /// Run `op` while recording this exact active-tool scope for `windowID`.
@@ -2701,7 +2855,106 @@ actor ServerNetworkManager {
         saveRoutingState()
     }
 
-    private func effectivePolicyState(for connectionID: UUID) -> (restricted: Set<String>, additional: Set<String>, preassigned: Bool, purpose: MCPRunPurpose, taskLabelKind: AgentModelCatalog.TaskLabelKind?, allowsAgentExternalControlTools: Bool) {
+    private func setConnectionRestrictedTools(_ tools: Set<String>?, for connectionID: UUID) {
+        if (restrictedToolsByConnection[connectionID] ?? []) != (tools ?? []) {
+            policyGenerationByConnectionID[connectionID, default: 0] &+= 1
+        }
+        restrictedToolsByConnection[connectionID] = tools
+    }
+
+    private func setConnectionAdditionalTools(_ tools: Set<String>?, for connectionID: UUID) {
+        if (additionalToolsByConnection[connectionID] ?? []) != (tools ?? []) {
+            policyGenerationByConnectionID[connectionID, default: 0] &+= 1
+        }
+        additionalToolsByConnection[connectionID] = tools
+    }
+
+    private func setConnectionRunPurpose(_ purpose: MCPRunPurpose?, for connectionID: UUID) {
+        if (runPurposeByConnection[connectionID] ?? .unknown) != (purpose ?? .unknown) {
+            policyGenerationByConnectionID[connectionID, default: 0] &+= 1
+        }
+        runPurposeByConnection[connectionID] = purpose
+    }
+
+    private func setConnectionRunID(_ runID: UUID?, for connectionID: UUID) {
+        if runIDByConnectionID[connectionID] != runID {
+            policyGenerationByConnectionID[connectionID, default: 0] &+= 1
+            runCleanupOwnershipByConnectionID.removeValue(forKey: connectionID)
+        }
+        runIDByConnectionID[connectionID] = runID
+        if runID == nil { runCleanupOwnershipByConnectionID.removeValue(forKey: connectionID) }
+    }
+
+    private func setConnectionPreassigned(_ preassigned: Bool, for connectionID: UUID) {
+        if preassignedConnections.contains(connectionID) != preassigned {
+            policyGenerationByConnectionID[connectionID, default: 0] &+= 1
+        }
+        if preassigned { preassignedConnections.insert(connectionID) }
+        else { preassignedConnections.remove(connectionID) }
+    }
+
+    private typealias EffectiveConnectionPolicy = (
+        restricted: Set<String>, additional: Set<String>, preassigned: Bool,
+        purpose: MCPRunPurpose, taskLabelKind: AgentModelCatalog.TaskLabelKind?,
+        allowsAgentExternalControlTools: Bool
+    )
+
+    private struct ToolPolicyAdmissionSnapshot {
+        let policy: EffectiveConnectionPolicy
+        let token: MCPToolPolicyAdmissionToken?
+    }
+
+    /// Capture policy and its fence in one actor turn, before either live-grant lookup.
+    /// This fence covers internal management; ordinary file/export calls keep their own
+    /// publication contracts. It never grants Domain scope or session-link authority.
+    private func toolPolicyAdmissionSnapshot(
+        connectionID: UUID,
+        toolName: String
+    ) -> ToolPolicyAdmissionSnapshot? {
+        let policy = effectivePolicyState(for: connectionID)
+        let requiresPolicyFence = switch MCPDomainToolCatalog.entry(named: toolName)?.capability {
+        case .agentSessionAdmin, .agentExternalControl, .agentExploreControl,
+             .agentSessionLinkControl, .worktreeManage:
+            true
+        default:
+            false
+        }
+        guard requiresPolicyFence else { return ToolPolicyAdmissionSnapshot(policy: policy, token: nil) }
+        guard let resolution = connectionCallLimiterResolution(for: connectionID),
+              isCurrentConnectionCallLimiterResolution(resolution, connectionID: connectionID)
+        else { return nil }
+        let runID = runIDByConnectionID[connectionID]
+        return ToolPolicyAdmissionSnapshot(
+            policy: policy,
+            token: MCPToolPolicyAdmissionToken(
+                connectionID: connectionID,
+                connectionIdentity: resolution.connectionIdentity,
+                lifecycleGeneration: resolution.lifecycleGeneration,
+                policyGeneration: policyGenerationByConnectionID[connectionID, default: 0],
+                runID: runID,
+                runRoutingAuthorityGeneration: runID.flatMap { runRoutingAuthorityGenerationByRunID[$0] },
+                runPolicyRevision: runID.flatMap { runPolicyStateByRunID[$0]?.admissionRevision }
+            )
+        )
+    }
+
+    private func isCurrentToolPolicyAdmission(_ token: MCPToolPolicyAdmissionToken?) -> Bool {
+        guard let token else { return true }
+        guard !connectionsBeingRemoved.contains(token.connectionID),
+              !executionWatchdogTerminalConnections.contains(token.connectionID),
+              isCurrentLifecycle(token.lifecycleGeneration),
+              connectionLifecycleGenerationByID[token.connectionID] == token.lifecycleGeneration,
+              let connection = connections[token.connectionID],
+              ObjectIdentifier(connection as AnyObject) == token.connectionIdentity,
+              policyGenerationByConnectionID[token.connectionID, default: 0] == token.policyGeneration,
+              runIDByConnectionID[token.connectionID] == token.runID
+        else { return false }
+        return token.runID.flatMap { runRoutingAuthorityGenerationByRunID[$0] }
+            == token.runRoutingAuthorityGeneration
+            && token.runID.flatMap { runPolicyStateByRunID[$0]?.admissionRevision } == token.runPolicyRevision
+    }
+
+    private func effectivePolicyState(for connectionID: UUID) -> EffectiveConnectionPolicy {
         let restricted = restrictedToolsByConnection[connectionID] ?? []
         let additional = additionalToolsByConnection[connectionID] ?? []
         let preassigned = preassignedConnections.contains(connectionID)
@@ -2739,80 +2992,323 @@ actor ServerNetworkManager {
         let hasAnyActiveLink: Bool
         /// Kept separate for observer prompt/catalog readiness and outbound operations.
         let hasActiveOutboundLink: Bool
+        /// Catalog reachability only; every scope operation re-authorizes at execution.
+        var isSessionAdminEligible = false
+        /// Activation admission: the session is eligible to activate right now.
+        let canBecomeOverseer: Bool
+        /// Catalog listing and early call admission. Wider than `canBecomeOverseer`: a session
+        /// that is only transiently ineligible keeps the tool so a call returns an actionable
+        /// reason instead of the agent silently lacking the tool. Never admits activation.
+        var canListBecomeOverseer = false
+        let hasActivatedOverseer: Bool
 
         var additionalGrants: Set<String> {
-            hasAnyActiveLink ? [MCPWindowToolName.agentSessionLink] : []
+            var grants: Set<String> = []
+            if hasAnyActiveLink || hasActivatedOverseer { grants.insert(MCPWindowToolName.agentSessionLink) }
+            if hasActiveOutboundLink { grants.insert(MCPWindowToolName.selfNoop) }
+            if canListBecomeOverseer { grants.insert(MCPWindowToolName.becomeOverseer) }
+            if isSessionAdminEligible { grants.insert(MCPWindowToolName.sessionAdmin) }
+            return grants
+        }
+
+        var toolSurface: AgentSessionLinkToolSurface {
+            hasActivatedOverseer ? .full : AgentSessionLinkToolSurface(
+                hasAnyActiveLink: hasAnyActiveLink,
+                hasActiveOutboundLink: hasActiveOutboundLink
+            )
         }
     }
 
-    private func liveSessionLinkGrantSnapshot(connectionID: UUID) async -> LiveSessionLinkGrantSnapshot? {
+    private func liveSessionLinkGrantSnapshot(connectionID: UUID, modelOnly: Bool = false) async -> LiveSessionLinkGrantSnapshot? {
+        #if DEBUG
+            return await AgentSessionLinkCatalogReadScope.isRoleLookupTaskLocal.withValue(true) {
+                await readLiveSessionLinkGrantSnapshot(connectionID: connectionID, modelOnly: modelOnly)
+            }
+        #else
+            return await readLiveSessionLinkGrantSnapshot(connectionID: connectionID, modelOnly: modelOnly)
+        #endif
+    }
+
+    private func readLiveSessionLinkGrantSnapshot(connectionID: UUID, modelOnly: Bool) async -> LiveSessionLinkGrantSnapshot? {
         guard let runID = runIDByConnectionID[connectionID],
               let runState = runPolicyStateByRunID[runID],
               runState.purpose == .agentModeRun,
               let tabID = runState.tabID,
-              let routeToken = await authoritativeRunCatalogRouteToken(
-                  runID: runID,
-                  windowID: runState.windowID,
-                  tabID: tabID
+              let routeToken = await (
+                  modelOnly
+                      ? cachedModelCatalogRouteToken(connectionID: connectionID)
+                      : authoritativeRunCatalogRouteToken(runID: runID, windowID: runState.windowID, tabID: tabID)
               ),
               routeToken.connectionID == connectionID
         else {
             return nil
         }
+        // The bridge's two predicates only forward to this exact canonical authority.
+        // Read it directly: no presentation/MainActor state participates in membership.
+        let linkAuthority = AgentSessionLinkRuntimeBridge.sharedLinkAuthority
         let hasAnyActiveLink: Bool
         let hasActiveOutboundLink: Bool
         #if DEBUG
             if let debugAnyActiveSessionLinkEndpointsForTesting {
                 hasAnyActiveLink = debugAnyActiveSessionLinkEndpointsForTesting.contains(routeToken.observerEndpoint)
             } else {
-                hasAnyActiveLink = await AgentSessionLinkRuntimeBridge.shared.hasActiveLink(
+                hasAnyActiveLink = await linkAuthority.hasActiveLink(
                     endpoint: routeToken.observerEndpoint
                 )
             }
             if let debugOutboundSessionLinkEndpointsForTesting {
                 hasActiveOutboundLink = debugOutboundSessionLinkEndpointsForTesting.contains(routeToken.observerEndpoint)
             } else {
-                hasActiveOutboundLink = await AgentSessionLinkRuntimeBridge.shared.hasActiveOutboundLink(
+                hasActiveOutboundLink = await linkAuthority.hasActiveOutboundLink(
                     observerEndpoint: routeToken.observerEndpoint
                 )
             }
         #else
-            hasAnyActiveLink = await AgentSessionLinkRuntimeBridge.shared.hasActiveLink(
+            hasAnyActiveLink = await linkAuthority.hasActiveLink(
                 endpoint: routeToken.observerEndpoint
             )
-            hasActiveOutboundLink = await AgentSessionLinkRuntimeBridge.shared.hasActiveOutboundLink(
+            hasActiveOutboundLink = await linkAuthority.hasActiveOutboundLink(
                 observerEndpoint: routeToken.observerEndpoint
             )
         #endif
-        guard let revalidatedRouteToken = await authoritativeRunCatalogRouteToken(
-            runID: routeToken.runID,
-            windowID: runState.windowID,
-            tabID: tabID
-        ), revalidatedRouteToken == routeToken else {
+        // One immutable, request-local sample from the owning actor; never a capability cache.
+        // Scope discovery is read-only. Collecting it alongside the other role facts removes
+        // an intermediate route fence, not the final fence after all owner reads below.
+        let (bootstrapState, oversightEnabled, globalOverseer, holdsLiveScope) = await MainActor.run {
+            let bridge = AgentSessionLinkRuntimeBridge.shared
+            return (
+                bridge.overseerBootstrapState(for: routeToken.observerEndpoint),
+                ToolAvailabilityStore.shared.isEnabled(MCPWindowToolName.agentSessionLink),
+                OverseerAuthorizationEngine.current.listsFullOversightSurface,
+                bridge.delegationScopes.hasLiveScopeForCatalog(grantedTo: routeToken.observerEndpoint.sessionID)
+            )
+        }
+        // Still qualify the complete sample against the exact current run/endpoint and bootstrap
+        // incarnation after suspension. A tab rebind or activation change must fail closed.
+        guard let revalidatedRouteToken = await (
+            modelOnly
+                ? cachedModelCatalogRouteToken(connectionID: connectionID)
+                : authoritativeRunCatalogRouteToken(runID: routeToken.runID, windowID: runState.windowID, tabID: tabID)
+        ), revalidatedRouteToken == routeToken,
+        await AgentSessionLinkRuntimeBridge.shared.overseerBootstrapState(for: routeToken.observerEndpoint) == bootstrapState else {
             return nil
         }
-        return LiveSessionLinkGrantSnapshot(
+        // Global Overseer full access (read above) lists the full oversight surface for every eligible
+        // session from its first turn, as if activated; each operation still authorizes when it runs.
+        let eligible = runState.taskLabelKind != .explore && bootstrapState != nil
+        let transientlyIneligible: Bool = if runState.taskLabelKind != .explore, bootstrapState == nil {
+            await AgentSessionLinkRuntimeBridge.shared
+                .overseerBootstrapRefusal(for: routeToken.observerEndpoint)?.isPermanent == false
+        } else {
+            false
+        }
+        let activated = eligible && (bootstrapState?.activation != nil || (globalOverseer && oversightEnabled))
+        var snapshot = LiveSessionLinkGrantSnapshot(
             routeToken: routeToken,
             hasAnyActiveLink: hasAnyActiveLink,
-            hasActiveOutboundLink: hasActiveOutboundLink
+            hasActiveOutboundLink: hasActiveOutboundLink,
+            // The targeted bootstrap remains reachable for another exact-target request. It
+            // requests consent; activation and existing links never grant scope authority.
+            canBecomeOverseer: isEnabledState && oversightEnabled && eligible,
+            hasActivatedOverseer: activated
         )
+        // Explicit incarnation-local overseer opt-in can request a scope, but grants no scope
+        // authority. Keep durable scope eligibility independent of activation retirement.
+        snapshot.canListBecomeOverseer = isEnabledState && oversightEnabled && (eligible || transientlyIneligible)
+        // Every session that can become an overseer also sees session_admin from its first turn,
+        // so it can request a scope without waiting for a catalog refresh some providers (Codex)
+        // never perform mid-thread. Listing grants nothing: each op re-authorizes at execution.
+        snapshot.isSessionAdminEligible = snapshot.canListBecomeOverseer
+            || holdsLiveScope
+            || runState.allowsAgentExternalControlTools
+            || hasActiveOutboundLink
+            || (activated && oversightEnabled)
+        return snapshot
+    }
+
+    func isBecomeOverseerAvailable(connectionID: UUID, endpoint: DomainAgentSessionLinkEndpointIdentity) async -> Bool {
+        guard let snapshot = await liveSessionLinkGrantSnapshot(connectionID: connectionID, modelOnly: true) else { return false }
+        return snapshot.routeToken.observerEndpoint == endpoint && snapshot.canBecomeOverseer
+    }
+
+    private struct WeakBecomeOverseerActivationProof {
+        weak var value: MCPBecomeOverseerActivationProof?
+    }
+
+    /// Request lifetimes only, not a route/role index. Weak references never retain an invocation.
+    private var becomeOverseerActivationProofs: [UUID: WeakBecomeOverseerActivationProof] = [:]
+
+    /// Revoke before publishing an affected connection/run write. Lifecycle _modify stages its
+    /// proposed value until this fence runs; comparing after a backing-state write would be too late.
+    /// Revocation is sticky across ABA. Only global lifecycle/enablement writers use the default.
+    /// No ordinary catalog path walks this request-only registry; an empty registry is a no-op.
+    private func revokeBecomeOverseerActivationProofs(
+        where isAffected: (AgentSessionLinkRunCatalogRouteToken) -> Bool = { _ in true }
+    ) {
+        guard !becomeOverseerActivationProofs.isEmpty else { return }
+        let proofs = becomeOverseerActivationProofs
+        for (invocationID, entry) in proofs {
+            guard let proof = entry.value else {
+                becomeOverseerActivationProofs.removeValue(forKey: invocationID)
+                continue
+            }
+            if isAffected(proof.routeToken) {
+                proof.invalidate()
+                becomeOverseerActivationProofs.removeValue(forKey: invocationID)
+            }
+        }
+    }
+
+    /// The same unarmed proof must already observe family withdrawal before this first network check.
+    /// Verify its complete ingress identity independently and register without suspension, then sample
+    /// current authority before arming. No activation is published here or during async qualification.
+    func issueBecomeOverseerActivationProof(
+        invocation: ToolInvocationContext,
+        endpoint: DomainAgentSessionLinkEndpointIdentity,
+        observedProof proof: MCPBecomeOverseerActivationProof
+    ) async -> MCPBecomeOverseerActivationProof? {
+        var issued = false
+        defer {
+            if !issued {
+                proof.invalidate()
+                if becomeOverseerActivationProofs[invocation.invocationID]?.value === proof {
+                    becomeOverseerActivationProofs.removeValue(forKey: invocation.invocationID)
+                }
+            }
+        }
+        guard !Task.isCancelled, isEnabledState,
+              case .network = invocation.origin,
+              invocation.toolName == MCPWindowToolName.becomeOverseer,
+              invocation.metadata.invocationID == invocation.invocationID,
+              let authorization = invocation.dispatchAuthorization,
+              invocation.connectionID == authorization.connectionID,
+              isCurrentToolDispatchAuthorization(authorization),
+              let windowIdentity = authorization.windowIdentity,
+              windowIdentity.windowID == endpoint.windowID,
+              invocation.metadata.windowID == endpoint.windowID,
+              let route = cachedModelRunRoute(connectionID: authorization.connectionID),
+              route.windowID == endpoint.windowID, route.tabID == endpoint.tabID,
+              route.connectionLifecycleGeneration == authorization.lifecycleGeneration
+        else { return nil }
+        becomeOverseerActivationProofs = becomeOverseerActivationProofs.filter { $0.value.value != nil }
+        guard becomeOverseerActivationProofs[invocation.invocationID]?.value == nil else { return nil }
+        let token = AgentSessionLinkRunCatalogRouteToken(
+            runID: route.runID, observerEndpoint: endpoint, connectionID: authorization.connectionID,
+            routingAuthorityGeneration: route.routingAuthorityGeneration,
+            connectionLifecycleGeneration: route.connectionLifecycleGeneration
+        )
+        guard windowIdentity.modelRouteToken == token,
+              proof.matchesUnarmed(
+                  invocationID: invocation.invocationID, routeToken: token,
+                  authorization: authorization, windowIdentity: windowIdentity
+              )
+        else { return nil }
+        becomeOverseerActivationProofs[invocation.invocationID] = .init(value: proof)
+        #if DEBUG
+            await debugAfterBecomeOverseerProofRegistrationForTesting?(invocation.invocationID, endpoint)
+        #endif
+        let snapshot = await MCPInvocationContextBridge.withInvocation(invocation) {
+            await liveSessionLinkGrantSnapshot(connectionID: authorization.connectionID, modelOnly: true)
+        }
+        guard !Task.isCancelled, isEnabledState,
+              snapshot?.routeToken == token, snapshot?.canBecomeOverseer == true,
+              isCurrentToolDispatchAuthorization(authorization),
+              isCurrentCatalogRouteToken(token),
+              effectivePolicyState(for: authorization.connectionID).taskLabelKind != .explore,
+              proof.arm()
+        else { return nil }
+        issued = true
+        return proof
+    }
+
+    /// Uses the same immutable domain advertisement and client shaping as tools/list. No route
+    /// discovery, persistence, provider lookup, or session census is performed here.
+    private func expectedSessionLinkCatalogSurface(
+        connectionID: UUID,
+        snapshot: LiveSessionLinkGrantSnapshot?
+    ) async -> Data? {
+        guard let snapshot else { return nil }
+        let policy = effectivePolicyState(for: connectionID)
+        let disabled = await MainActor.run { ToolAvailabilityStore.shared.effectiveDisabledTools }
+        let domainPolicy = MCPToolAdmissionPolicy.clientPolicySnapshot(
+            restricted: policy.restricted,
+            additional: policy.additional.union(snapshot.additionalGrants),
+            taskLabelKind: policy.taskLabelKind,
+            allowsAgentExternalControlTools: policy.allowsAgentExternalControlTools,
+            hasExactAgentSessionLinkGrant: snapshot.hasAnyActiveLink,
+            canBecomeOverseer: snapshot.canListBecomeOverseer,
+            hasActivatedOverseer: snapshot.hasActivatedOverseer
+        )
+        let catalog = await domainHost.advertisedCatalog(.init(
+            isGloballyEnabled: isEnabledState,
+            disabledToolNames: disabled,
+            policy: domainPolicy,
+            agentSessionLinkSurface: snapshot.toolSurface
+        ))
+        var tools: [MCP.Tool] = []
+        for definition in catalog.definitions where AgentSessionLinkCatalogSurface.toolNames.contains(definition.name) {
+            guard let schema = try? await cachedSchema(
+                for: definition.name, schema: definition.inputSchema,
+                purpose: policy.purpose, agentSessionLinkSurface: snapshot.toolSurface
+            ) else { return nil }
+            tools.append(.init(
+                name: definition.name,
+                description: advertisedToolDescription(for: definition.name, baseDescription: definition.description, purpose: policy.purpose),
+                inputSchema: schema,
+                annotations: CodexMCPToolAnnotationProjection.project(definition.annotations.mcpAnnotations, clientIdentifier: clientIdentifier(forConnection: connectionID))
+            ))
+        }
+        return try? AgentSessionLinkCatalogSurface.fingerprint(tools)
     }
 
     private func completeRunCatalogObservation(
         connectionID: UUID,
         initialRouteToken: AgentSessionLinkRunCatalogRouteToken?,
-        returnedSessionLinkPresence: Bool
+        returnedSessionLinkPresence: Bool,
+        returnedSurface: Data? = nil,
+        returnedCatalog: [String: [MCP.Tool]]? = nil,
+        offerInputs: MCPRunCatalogOfferInputs? = nil,
+        offerExpiresAt: Date? = nil,
+        catalogStartRevision: UInt64? = nil
     ) async {
         let runID = initialRouteToken?.runID ?? runIDByConnectionID[connectionID]
         guard let runID else { return }
 
+        let initialRevision = runCatalogObservationByRunID[runID]?.projectionRevision ?? 0
+        // Advertisement crossed other owners above. This fresh read is intentional: reusing its
+        // initial role sample could qualify a catalog after revocation, rebind or activation change.
         let finalSnapshot = await liveSessionLinkGrantSnapshot(connectionID: connectionID)
+        let currentOfferInputs: MCPRunCatalogOfferInputs? = if let route = finalSnapshot?.routeToken {
+            await runCatalogOfferInputs(route: route)
+        } else {
+            nil
+        }
+        let computedSurface = await expectedSessionLinkCatalogSurface(connectionID: connectionID, snapshot: finalSnapshot)
+        #if DEBUG
+            await debugAfterExpectedCatalogSurfaceForTesting?()
+        #endif
+        let currentObservation = runCatalogObservationByRunID[runID]
+        let hasNewerObservation = (currentObservation?.projectionRevision ?? 0) > initialRevision
         let routeTokensAgree = finalSnapshot?.routeToken == initialRouteToken
-        let routeIsCurrent = routeTokensAgree && finalSnapshot != nil
-        let liveCatalogPresence = finalSnapshot?.hasAnyActiveLink ?? false
-        let liveOutboundPresence = finalSnapshot?.hasActiveOutboundLink ?? false
-        let membershipAgrees = liveCatalogPresence == returnedSessionLinkPresence
-        let currentRouteToken = runCatalogObservationByRunID[runID]?.routeToken
+        // Expected-definition computation crosses actors. Preserve a newer same-route expectation
+        // and its membership facts while merging this list's actual returned evidence. Shaping can
+        // change without a role snapshot change (for example, disabling MCP or the tool family).
+        // A newer unknown/successor route must not be overwritten by this old completion either.
+        let routeIsCurrent = routeTokensAgree && isCurrentCatalogRouteToken(finalSnapshot?.routeToken)
+            && (!hasNewerObservation || currentObservation?.routeToken == finalSnapshot?.routeToken)
+        let expectedSurface = hasNewerObservation ? currentObservation?.expectedSurface : computedSurface
+        let liveAnyLinkPresence = hasNewerObservation ? currentObservation?.hasAnyActiveLink : finalSnapshot?.hasAnyActiveLink
+        let liveOutboundPresence = hasNewerObservation ? currentObservation?.hasActiveOutboundLink : finalSnapshot?.hasActiveOutboundLink
+        let liveCatalogPresence = liveAnyLinkPresence == true || finalSnapshot?.hasActivatedOverseer == true
+        let membershipAgrees = returnedSurface.map { $0 == expectedSurface }
+            ?? (liveCatalogPresence == returnedSessionLinkPresence)
+        // A list that began before a newer publication cannot supply positive tool evidence.
+        // Use the existing revision clock, not another list counter or capability record. The
+        // ordinary family merge/repair semantics above deliberately remain unchanged.
+        let catalogIsCurrent = catalogStartRevision.map {
+            (currentObservation?.projectionRevision ?? runCatalogProjectionRevision) <= $0
+        } ?? false
+        let currentRouteToken = currentObservation?.routeToken
         // The currently authoritative successor may replace a preserved unready predecessor.
         // A late predecessor completion still fails `routeIsCurrent` and cannot overwrite a
         // successor observation it does not own.
@@ -2822,18 +3318,88 @@ actor ServerNetworkManager {
                 runID: runID,
                 routeToken: routeIsCurrent ? finalSnapshot?.routeToken : nil,
                 hasAgentSessionLink: routeIsCurrent ? returnedSessionLinkPresence : nil,
-                hasAnyActiveLink: routeIsCurrent ? liveCatalogPresence : nil,
+                hasAnyActiveLink: routeIsCurrent ? liveAnyLinkPresence : nil,
                 hasActiveOutboundLink: routeIsCurrent ? liveOutboundPresence : nil,
+                expectedSurface: routeIsCurrent ? expectedSurface : nil,
+                returnedSurface: routeIsCurrent ? returnedSurface : nil,
+                returnedCatalog: routeIsCurrent && catalogIsCurrent && offerInputs != nil && offerInputs == currentOfferInputs
+                    && offerInputs?.advertisementRevision == Self.catalogAdvertisementRevision ? returnedCatalog : nil,
+                offerInputs: offerInputs,
+                offerExpiresAt: offerExpiresAt,
                 supersedesWaiters: false
             )
         }
 
-        guard !routeTokensAgree || !membershipAgrees else { return }
-        if routeTokensAgree, let authoritativeConnectionID = finalSnapshot?.routeToken.connectionID {
+        guard !routeIsCurrent || !membershipAgrees else { return }
+        if routeIsCurrent, let authoritativeConnectionID = finalSnapshot?.routeToken.connectionID {
             await notifyToolListChanged(connectionID: authoritativeConnectionID)
         } else if let authoritativeRouteToken = await authoritativeRunCatalogRouteToken(for: runID) {
             await notifyToolListChanged(connectionID: authoritativeRouteToken.connectionID)
         }
+    }
+
+    /// Reads only the existing run observation; never waits for catalog convergence or requests a
+    /// relist. Callers still own routine-role, exact attempt and final binding qualification.
+    func hasCurrentReturnedTool(
+        _ definition: MCP.Tool,
+        routeToken: AgentSessionLinkRunCatalogRouteToken,
+        projectionRevision: UInt64
+    ) async -> Bool {
+        guard let currentRoute = await authoritativeRunCatalogRouteToken(for: routeToken.runID),
+              currentRoute.hasSameClientIncarnation(as: routeToken) else { return false }
+        let enabled = await MainActor.run { ToolAvailabilityStore.shared.isEnabled(definition.name) }
+        let inputs = await runCatalogOfferInputs(route: currentRoute)
+        guard enabled, isEnabledState, isCurrentCatalogRouteToken(currentRoute),
+              let projection = runCatalogObservationByRunID[routeToken.runID]?.projection,
+              projection.projectionRevision == projectionRevision,
+              projection.routeToken == routeToken,
+              let inputs, projection.offerInputs == inputs,
+              inputs.advertisementRevision == Self.catalogAdvertisementRevision,
+              projection.hasUnchangedOffer
+        else { return false }
+        return projection.containsReturnedTool(definition)
+    }
+
+    /// Two bounded revision collections establish a coherent sample across the input owners.
+    /// No retry, convergence wait, catalog scan, or inventory scan on send. A mutation after the
+    /// shared sample point linearizes after this proof, not as an atomic cross-actor send.
+    private func runCatalogOfferInputs(route: AgentSessionLinkRunCatalogRouteToken) async -> MCPRunCatalogOfferInputs? {
+        guard let first = await collectRunCatalogOfferInputs(route: route),
+              let second = await collectRunCatalogOfferInputs(route: route), first == second else { return nil }
+        return second
+    }
+
+    private func collectRunCatalogOfferInputs(route: AgentSessionLinkRunCatalogRouteToken) async -> MCPRunCatalogOfferInputs? {
+        let revision = Self.catalogAdvertisementRevision
+        let registry = domainHost.registry
+        let registryRevision = await registry.scopePresence(requiredToolNames: [], scope: .window(id: route.observerEndpoint.windowID)).revision
+        let authority = AppDomainRuntimeComposition.shared.runtime.agentSessionLinkAuthority
+        let outbound = await authority.observerLinkSetRevision(route.observerEndpoint.sessionID)
+        let inbound = await authority.targetLinkSetRevision(route.observerEndpoint.sessionID)
+        guard revision == Self.catalogAdvertisementRevision, isCurrentCatalogRouteToken(route) else { return nil }
+        return MCPRunCatalogOfferInputs(
+            advertisementRevision: revision, registryID: registry.registryID, registryRevision: registryRevision,
+            outboundRevision: outbound, inboundRevision: inbound,
+            policyRevision: runPolicyStateByRunID[route.runID]?.admissionRevision,
+            connectionPolicyRevision: policyGenerationByConnectionID[route.connectionID] ?? 0,
+            connectionIdentity: connections[route.connectionID].map { ObjectIdentifier($0) },
+            clientIdentifier: clientIdentifier(forConnection: route.connectionID)
+        )
+    }
+
+    /// Final actor-local generation fence after expected-definition actor hops.
+    private func isCurrentCatalogRouteToken(_ token: AgentSessionLinkRunCatalogRouteToken?) -> Bool {
+        guard let token,
+              let route = authoritativeRunRouteActorSnapshot(
+                  runID: token.runID,
+                  connectionID: token.connectionID,
+                  windowID: token.observerEndpoint.windowID,
+                  tabID: token.observerEndpoint.tabID
+              ),
+              route.connectionLifecycleGeneration == token.connectionLifecycleGeneration,
+              runRoutingAuthorityGenerationByRunID[token.runID] == token.routingAuthorityGeneration
+        else { return false }
+        return true
     }
 
     private func authoritativeRunCatalogRouteToken(
@@ -2856,6 +3422,11 @@ actor ServerNetworkManager {
         hasAgentSessionLink: Bool?,
         hasAnyActiveLink: Bool?,
         hasActiveOutboundLink: Bool?,
+        expectedSurface: Data? = nil,
+        returnedSurface: Data? = nil,
+        returnedCatalog: [String: [MCP.Tool]]? = nil,
+        offerInputs: MCPRunCatalogOfferInputs? = nil,
+        offerExpiresAt: Date? = nil,
         supersedesWaiters: Bool
     ) async -> AgentSessionLinkRunCatalogProjection {
         runCatalogProjectionRevision &+= 1
@@ -2868,6 +3439,11 @@ actor ServerNetworkManager {
             hasAgentSessionLink: hasAgentSessionLink,
             hasAnyActiveLink: hasAnyActiveLink,
             hasActiveOutboundLink: hasActiveOutboundLink,
+            expectedSurface: expectedSurface,
+            returnedSurface: returnedSurface,
+            returnedCatalog: returnedCatalog,
+            offerInputs: offerInputs,
+            offerExpiresAt: offerExpiresAt,
             projectionRevision: runCatalogProjectionRevision
         )
         runCatalogObservationByRunID[runID] = observation
@@ -3097,7 +3673,10 @@ actor ServerNetworkManager {
     /// at session UUID scope because one UUID can own several live runs, but every candidate connection
     /// recomputes against its full routed endpoint before a notification is emitted. A duplicate
     /// incarnation therefore receives no catalog grant from the incarnation the user linked.
-    func notifyToolListChangedForAgentSession(_ sessionID: UUID) async {
+    ///
+    /// - Parameter forceRelist: relist even when every link fact is unchanged. Delegation-scope
+    ///   changes alter `session_admin` eligibility without touching any link fact.
+    func notifyToolListChangedForAgentSession(_ sessionID: UUID, forceRelist: Bool = false) async {
         let candidateRunIDs = runPolicyStateByRunID.compactMap { runID, state -> (UUID, Int, UUID)? in
             guard state.purpose == .agentModeRun, let tabID = state.tabID else { return nil }
             return (runID, state.windowID, tabID)
@@ -3117,13 +3696,26 @@ actor ServerNetworkManager {
         for (connectionID, runID) in runIDByConnectionID
             where matchingRunIDs.contains(runID) && !connectionsBeingRemoved.contains(connectionID)
         {
+            let initialRevision = runCatalogObservationByRunID[runID]?.projectionRevision ?? 0
             let snapshot = await liveSessionLinkGrantSnapshot(connectionID: connectionID)
-            let observation = runCatalogObservationByRunID[runID]
             let routeToken = snapshot?.routeToken
+            let computedSurface = await expectedSessionLinkCatalogSurface(connectionID: connectionID, snapshot: snapshot)
+            if routeToken != nil, !isCurrentCatalogRouteToken(routeToken) { continue }
+            let observation = runCatalogObservationByRunID[runID]
+            if (observation?.projectionRevision ?? 0) > initialRevision {
+                // A newer owner already published during shaping. Its expected fingerprint covers
+                // configuration/client shaping as well as membership; role equality cannot make
+                // this older computation authoritative again.
+                await notifyToolListChanged(connectionID: connectionID)
+                continue
+            }
+            let expectedSurface = computedSurface
             let hasAnyActiveLink = snapshot?.hasAnyActiveLink
             let hasActiveOutboundLink = snapshot?.hasActiveOutboundLink
-            if observation?.routeToken == routeToken,
-               observation?.hasAgentSessionLink == hasAnyActiveLink,
+            if !forceRelist,
+               observation?.routeToken == routeToken,
+               observation?.expectedSurface == expectedSurface,
+               observation?.returnedSurface == expectedSurface,
                observation?.hasAnyActiveLink == hasAnyActiveLink,
                observation?.hasActiveOutboundLink == hasActiveOutboundLink
             {
@@ -3146,34 +3738,12 @@ actor ServerNetworkManager {
                 hasAgentSessionLink: returnedPresence,
                 hasAnyActiveLink: hasAnyActiveLink,
                 hasActiveOutboundLink: hasActiveOutboundLink,
+                expectedSurface: expectedSurface,
+                returnedSurface: observation?.routeToken == routeToken ? observation?.returnedSurface : nil,
                 supersedesWaiters: false
             )
             await notifyToolListChanged(connectionID: connectionID)
         }
-    }
-
-    private static func domainPolicySnapshot(
-        restricted: Set<String>,
-        additional: Set<String>,
-        taskLabelKind: AgentModelCatalog.TaskLabelKind?,
-        allowsAgentExternalControlTools: Bool,
-        hasExactAgentSessionLinkGrant: Bool = false
-    ) -> MCPDomainClientPolicySnapshot {
-        let role: MCPClientTaskRole = switch taskLabelKind {
-        case .explore:
-            .explore
-        case .engineer, .pair, .design:
-            .engineer
-        case nil:
-            .direct
-        }
-        return MCPDomainClientPolicySnapshot(
-            restrictedToolNames: restricted,
-            additionalToolNames: additional,
-            role: role,
-            allowsAgentExternalControlTools: allowsAgentExternalControlTools,
-            hasExactAgentSessionLinkGrant: hasExactAgentSessionLinkGrant
-        )
     }
 
     private func agentSessionLinkCatalogDiagnosticContext(
@@ -3225,7 +3795,7 @@ actor ServerNetworkManager {
         for cid in toClear {
             presentationWindowByConnection[cid] = nil
             resolvedPresentationWindowByConnection[cid] = nil // Keep both maps consistent
-            runIDByConnectionID[cid] = nil
+            setConnectionRunID(nil, for: cid)
         }
 
         // Window close authoritatively removes this bucket; deferred exact-ID completions are no-ops.
@@ -3245,7 +3815,7 @@ actor ServerNetworkManager {
                 staleRunIDSet.contains(runID) ? connectionID : nil
             }
             for connectionID in staleConnections {
-                runIDByConnectionID.removeValue(forKey: connectionID)
+                setConnectionRunID(nil, for: connectionID)
             }
         }
         dashboardDidChangeHook?()
@@ -3409,53 +3979,25 @@ actor ServerNetworkManager {
     nonisolated static func withConnectionID<T>(
         _ connectionID: UUID?,
         lifecycleCorrelation: EditFlowPerf.LifecycleCorrelation? = nil,
-        progressState: MCPRequestProgressState? = nil,
-        operation: () async throws -> T
-    ) async rethrows -> T {
-        try await withConnectionID(
-            connectionID,
-            lifecycleCorrelation: lifecycleCorrelation,
-            progressContext: progressState.map(MCPRequestProgressContext.direct),
-            operation: operation
-        )
-    }
-
-    nonisolated static func withConnectionID<T>(
-        _ connectionID: UUID?,
-        lifecycleCorrelation: EditFlowPerf.LifecycleCorrelation? = nil,
-        progressHandle: MCPDomainRequestProgressHandle?,
-        operation: () async throws -> T
-    ) async rethrows -> T {
-        try await withConnectionID(
-            connectionID,
-            lifecycleCorrelation: lifecycleCorrelation,
-            progressContext: progressHandle.map(MCPRequestProgressContext.domain),
-            operation: operation
-        )
-    }
-
-    private nonisolated static func withConnectionID<T>(
-        _ connectionID: UUID?,
-        lifecycleCorrelation: EditFlowPerf.LifecycleCorrelation?,
-        progressContext: MCPRequestProgressContext?,
+        progressHandle: MCPDomainRequestProgressHandle? = nil,
         operation: () async throws -> T
     ) async rethrows -> T {
         // Nested window-tool dispatches re-establish the connection TaskLocal.
         // Preserve an already-authorized request progress state unless the caller
         // supplies a new one for a new top-level request.
-        let effectiveProgressState = progressContext
+        let effectiveProgressState = progressHandle
             ?? (connectionID == currentConnectionID ? currentProgressState : nil)
-        return try await $currentProgressState.withValue(effectiveProgressState) {
+        return try await currentProgressStateTaskLocal.withValue(effectiveProgressState) {
             #if DEBUG || EDIT_FLOW_PERF
                 let effectiveLifecycleCorrelation = lifecycleCorrelation ?? EditFlowPerf.currentLifecycleCorrelation
                 guard let effectiveLifecycleCorrelation else {
-                    return try await $currentConnectionID.withValue(connectionID, operation: operation)
+                    return try await currentConnectionIDTaskLocal.withValue(connectionID, operation: operation)
                 }
-                return try await EditFlowPerf.$currentLifecycleCorrelation.withValue(effectiveLifecycleCorrelation) {
-                    try await $currentConnectionID.withValue(connectionID, operation: operation)
+                return try await EditFlowPerf.currentLifecycleCorrelationTaskLocal.withValue(effectiveLifecycleCorrelation) {
+                    try await currentConnectionIDTaskLocal.withValue(connectionID, operation: operation)
                 }
             #else
-                return try await $currentConnectionID.withValue(connectionID, operation: operation)
+                return try await currentConnectionIDTaskLocal.withValue(connectionID, operation: operation)
             #endif
         }
     }
@@ -3476,7 +4018,7 @@ actor ServerNetworkManager {
     }
 
     func setRunPurpose(_ purpose: MCPRunPurpose, for connectionID: UUID) {
-        runPurposeByConnection[connectionID] = purpose
+        setConnectionRunPurpose(purpose, for: connectionID)
     }
 
     func hasCachedRunPolicyState(for runID: UUID) -> Bool {
@@ -3556,12 +4098,12 @@ actor ServerNetworkManager {
 
         let resolved = await MainActor.run { () -> (runID: UUID, windowID: Int)? in
             for window in WindowStatesManager.shared.allWindows {
-                guard let candidateRunID = window.mcpServer.connectionIDToRunID[connectionID],
+                guard let candidateRunID = window.mcpServer.runRouteBindings.connectionIDToRunID[connectionID],
                       let runID = Self.validatedLiveRunID(
                           candidateRunID: candidateRunID,
                           connectionID: connectionID,
-                          connectionIDByRunID: window.mcpServer.connectionIDByRunID,
-                          connectionIDToRunID: window.mcpServer.connectionIDToRunID
+                          connectionIDByRunID: window.mcpServer.runRouteBindings.connectionIDByRunID,
+                          connectionIDToRunID: window.mcpServer.runRouteBindings.connectionIDToRunID
                       )
                 else {
                     continue
@@ -3575,7 +4117,7 @@ actor ServerNetworkManager {
             return nil
         }
 
-        runIDByConnectionID[connectionID] = resolved.runID
+        setConnectionRunID(resolved.runID, for: connectionID)
         presentationWindowByRun[resolved.runID] = resolved.windowID
         return resolved.runID
     }
@@ -3588,20 +4130,21 @@ actor ServerNetworkManager {
     func isRunRouteAuthoritativelyCommitted(
         runID: UUID,
         windowID: Int,
-        tabID: UUID?
+        tabID: UUID?,
+        expectedAgentPID: pid_t? = nil,
+        registration: MCPRunRoutingCleanupReceipt? = nil
     ) async -> Bool {
+        guard registration.map({ ownsRunRegistration($0) && $0.runID == runID && $0.routeID == windowID }) ?? true else { return false }
         let connectionID = await MainActor.run { () -> UUID? in
-            guard let window = WindowStatesManager.shared.window(withID: windowID),
-                  let connectionID = window.mcpServer.connectionIDByRunID[runID],
-                  window.mcpServer.hasCurrentRunRouteMapping(
-                      runID: runID,
-                      connectionID: connectionID,
-                      expectedTabID: tabID
-                  )
+            let bindings: MCPRunRouteBindings? = if let registration { registration.routeOwner?.runRouteBindings }
+            else { WindowStatesManager.shared.window(withID: windowID)?.mcpServer.runRouteBindings }
+            guard let bindings, let connectionID = bindings.connectionIDByRunID[runID],
+                  bindings.hasCurrentMapping(runID: runID, connectionID: connectionID, expectedTabID: tabID)
             else { return nil }
             return connectionID
         }
-        guard let connectionID,
+        guard registration.map(ownsRunRegistration) ?? true,
+              let connectionID,
               let actorSnapshot = authoritativeRunRouteActorSnapshot(
                   runID: runID,
                   connectionID: connectionID,
@@ -3609,18 +4152,18 @@ actor ServerNetworkManager {
                   tabID: tabID
               )
         else { return false }
+        if let expectedAgentPID {
+            guard let observedPeerPID = actorSnapshot.observedPeerPID,
+                  isAncestor(expectedPIDs: [expectedAgentPID], ofPid: pid_t(observedPeerPID))
+            else { return false }
+        }
 
         let mappingIsStillCurrent = await MainActor.run {
-            guard let window = WindowStatesManager.shared.window(withID: windowID) else {
-                return false
-            }
-            return window.mcpServer.hasCurrentRunRouteMapping(
-                runID: runID,
-                connectionID: connectionID,
-                expectedTabID: tabID
-            )
+            let bindings: MCPRunRouteBindings? = if let registration { registration.routeOwner?.runRouteBindings }
+            else { WindowStatesManager.shared.window(withID: windowID)?.mcpServer.runRouteBindings }
+            return bindings?.hasCurrentMapping(runID: runID, connectionID: connectionID, expectedTabID: tabID) == true
         }
-        guard mappingIsStillCurrent,
+        guard registration.map(ownsRunRegistration) ?? true, mappingIsStillCurrent,
               let revalidatedActorSnapshot = authoritativeRunRouteActorSnapshot(
                   runID: runID,
                   connectionID: connectionID,
@@ -3632,64 +4175,178 @@ actor ServerNetworkManager {
         return true
     }
 
-    /// Returns the exact route/policy/connection token used to qualify a server-observed catalog.
+    /// Final synchronous lifecycle fence for a previously actor-qualified provider route.
+    /// Reads the same removal/generation state as the actor, not a delayed catalog projection.
+    nonisolated func hasLiveProviderInputConnection(_ token: AgentSessionLinkRunCatalogRouteToken) -> Bool {
+        connectionLifecycleState.isLive(
+            connectionID: token.connectionID,
+            generation: token.connectionLifecycleGeneration
+        )
+    }
+
+    private struct RunCatalogEndpointProjection: Equatable {
+        let connectionID: UUID
+        let endpoint: DomainAgentSessionLinkEndpointIdentity
+    }
+
+    private func runCatalogEndpointProjection(
+        runID: UUID, windowID: Int, tabID: UUID, workspaceID: UUID?,
+        registration: MCPRunRoutingCleanupReceipt?
+    ) async -> RunCatalogEndpointProjection? {
+        await MainActor.run {
+            if let registration, let owner = registration.routeOwner {
+                guard let workspaceID, let connectionID = owner.runRouteBindings.connectionID(forRunID: runID),
+                      let endpoint = owner.registeredModelObserverEndpoint(
+                          registration: registration, connectionID: connectionID, workspaceID: workspaceID, tabID: tabID
+                      )
+                else { return nil }
+                return .init(connectionID: connectionID, endpoint: endpoint)
+            }
+            guard let window = WindowStatesManager.shared.window(withID: windowID),
+                  let connectionID = window.mcpServer.runRouteBindings.connectionID(forRunID: runID),
+                  window.mcpServer.runRouteBindings.hasCurrentMapping(
+                      runID: runID, connectionID: connectionID, expectedTabID: tabID
+                  ),
+                  let endpoint = window.agentModeViewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: tabID)
+            else { return nil }
+            return .init(connectionID: connectionID, endpoint: endpoint)
+        }
+    }
+
+    /// Returns exact actor-owned route/policy/connection proof, independently of catalog discovery.
     func authoritativeRunCatalogRouteToken(
         runID: UUID,
         windowID: Int,
         tabID: UUID
     ) async -> AgentSessionLinkRunCatalogRouteToken? {
-        let candidate = await MainActor.run { () -> (UUID, DomainAgentSessionLinkEndpointIdentity)? in
-            guard let window = WindowStatesManager.shared.window(withID: windowID),
-                  let connectionID = window.mcpServer.connectionIDByRunID[runID],
-                  window.mcpServer.hasCurrentRunRouteMapping(
-                      runID: runID,
-                      connectionID: connectionID,
-                      expectedTabID: tabID
-                  ),
-                  let endpoint = window.agentModeViewModel.agentSessionLinkObserverEndpoint(tabID: tabID)
-            else { return nil }
-            return (connectionID, endpoint)
+        let state = runPolicyStateByRunID[runID]
+        let workspaceID = state?.workspaceID
+        let registration = state?.cleanupReceipt
+        func originalPolicyIsCurrent() -> Bool {
+            guard let registration, registration.routeOwner != nil else {
+                return runPolicyStateByRunID[runID]?.cleanupReceipt?.routeOwner == nil
+            }
+            return registration.runID == runID && registration.routeID == windowID && ownsRunRegistration(registration)
         }
-        guard let (connectionID, endpoint) = candidate,
-              let actorSnapshot = authoritativeRunRouteActorSnapshot(
-                  runID: runID,
-                  connectionID: connectionID,
-                  windowID: windowID,
-                  tabID: tabID
-              ),
-              let routingAuthorityGeneration = runRoutingAuthorityGenerationByRunID[runID],
-              let connectionLifecycleGeneration = actorSnapshot.connectionLifecycleGeneration
+        guard originalPolicyIsCurrent(), let candidate = await runCatalogEndpointProjection(
+            runID: runID, windowID: windowID, tabID: tabID, workspaceID: workspaceID, registration: registration
+        ), originalPolicyIsCurrent() else { return nil }
+        let connectionID = candidate.connectionID
+        guard let actorSnapshot = authoritativeRunRouteActorSnapshot(
+            runID: runID, connectionID: connectionID, windowID: windowID, tabID: tabID
+        ), let routingAuthorityGeneration = runRoutingAuthorityGenerationByRunID[runID],
+        let connectionLifecycleGeneration = actorSnapshot.connectionLifecycleGeneration
         else { return nil }
 
-        let mappingIsStillCurrent = await MainActor.run {
-            guard let window = WindowStatesManager.shared.window(withID: windowID),
-                  window.mcpServer.hasCurrentRunRouteMapping(
-                      runID: runID,
-                      connectionID: connectionID,
-                      expectedTabID: tabID
-                  )
-            else { return false }
-            return window.agentModeViewModel.agentSessionLinkObserverEndpoint(tabID: tabID) == endpoint
-        }
-        guard mappingIsStillCurrent,
+        let revalidated = await runCatalogEndpointProjection(
+            runID: runID, windowID: windowID, tabID: tabID, workspaceID: workspaceID, registration: registration
+        )
+        guard revalidated == candidate, originalPolicyIsCurrent(),
               let revalidatedActorSnapshot = authoritativeRunRouteActorSnapshot(
-                  runID: runID,
-                  connectionID: connectionID,
-                  windowID: windowID,
-                  tabID: tabID
-              ),
-              revalidatedActorSnapshot == actorSnapshot,
+                  runID: runID, connectionID: connectionID, windowID: windowID, tabID: tabID
+              ), revalidatedActorSnapshot == actorSnapshot,
               runRoutingAuthorityGenerationByRunID[runID] == routingAuthorityGeneration,
               revalidatedActorSnapshot.connectionLifecycleGeneration == connectionLifecycleGeneration
         else { return nil }
 
         return AgentSessionLinkRunCatalogRouteToken(
-            runID: runID,
-            observerEndpoint: endpoint,
-            connectionID: connectionID,
+            runID: runID, observerEndpoint: candidate.endpoint, connectionID: connectionID,
             routingAuthorityGeneration: routingAuthorityGeneration,
             connectionLifecycleGeneration: connectionLifecycleGeneration
         )
+    }
+
+    /// Bounded wait for the exact server-owned route of one run.
+    ///
+    /// Re-runs the strict `authoritativeRunCatalogRouteToken` query until it yields a token, the
+    /// timeout elapses, or the calling task is cancelled; it never builds a token any other way.
+    /// Used only for a provider process the caller has just launched, whose RepoPrompt MCP child may
+    /// not yet have connected, passed the PID gate and admission, and committed its run mapping.
+    ///
+    /// This deliberately waits on route authority, never on tool-catalog freshness or the weaker
+    /// `MCPRoutingWaiter` routed flag: a stale catalog is a discovery fact and must not delay or
+    /// refuse a send (see `docs/architecture/agent-session-oversight-auto-wake.md`).
+    ///
+    /// Wakes on the per-run route-change pulse (route commit, run mapping, cleanup/revoke) and polls
+    /// every `runRouteChangePollInterval` as a backstop for mapping changes that do not pulse.
+    func awaitAuthoritativeRunCatalogRouteToken(
+        runID: UUID,
+        windowID: Int,
+        tabID: UUID,
+        timeout: TimeInterval
+    ) async -> AgentSessionLinkRunCatalogRouteToken? {
+        let deadline = ContinuousClock.now.advanced(by: .milliseconds(Int64(max(0, timeout) * 1000)))
+        while !Task.isCancelled {
+            // Sampled before the query so a pulse fired while it is suspended is never lost.
+            let generation = runRouteChangeGenerationByRunID[runID, default: 0]
+            if let token = await authoritativeRunCatalogRouteToken(
+                runID: runID,
+                windowID: windowID,
+                tabID: tabID
+            ) {
+                return token
+            }
+            let now = ContinuousClock.now
+            guard now < deadline, !Task.isCancelled else { return nil }
+            await awaitRunRouteChange(
+                runID: runID,
+                after: generation,
+                until: min(deadline, now.advanced(by: Self.runRouteChangePollInterval))
+            )
+        }
+        return nil
+    }
+
+    private static let runRouteChangePollInterval: Duration = .milliseconds(50)
+
+    /// Parks until this run's route-change pulse, `wakeAt`, or cancellation, whichever comes first.
+    private func awaitRunRouteChange(
+        runID: UUID,
+        after generation: UInt64,
+        until wakeAt: ContinuousClock.Instant
+    ) async {
+        let waiterID = UUID()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                guard !Task.isCancelled,
+                      runRouteChangeGenerationByRunID[runID, default: 0] == generation
+                else {
+                    continuation.resume()
+                    return
+                }
+                runRouteChangeWaitersByRunID[runID, default: [:]][waiterID] = continuation
+                Task { [weak self] in
+                    try? await Task.sleep(until: wakeAt, clock: .continuous)
+                    await self?.resumeRunRouteChangeWaiter(runID: runID, waiterID: waiterID)
+                }
+            }
+        } onCancel: {
+            Task { [weak self] in
+                await self?.resumeRunRouteChangeWaiter(runID: runID, waiterID: waiterID)
+            }
+        }
+    }
+
+    private func resumeRunRouteChangeWaiter(runID: UUID, waiterID: UUID) {
+        guard let continuation = runRouteChangeWaitersByRunID[runID]?.removeValue(forKey: waiterID) else { return }
+        if runRouteChangeWaitersByRunID[runID]?.isEmpty == true {
+            runRouteChangeWaitersByRunID.removeValue(forKey: runID)
+        }
+        continuation.resume()
+    }
+
+    /// Wakes every route waiter for one run so it re-runs the strict token query. A hint only.
+    func signalRunRouteChanged(runID: UUID) {
+        runRouteChangeGenerationByRunID[runID, default: 0] &+= 1
+        guard let waiters = runRouteChangeWaitersByRunID.removeValue(forKey: runID) else { return }
+        for continuation in waiters.values {
+            continuation.resume()
+        }
+    }
+
+    /// Pulse entry point for MainActor run-mapping writers (`MCPServerViewModel`).
+    nonisolated static func noteRunRouteChanged(runID: UUID) {
+        Task { await ServerNetworkManager.shared.signalRunRouteChanged(runID: runID) }
     }
 
     /// Rechecks committed route authority and, if it is absent, fences this run against
@@ -3699,13 +4356,17 @@ actor ServerNetworkManager {
     func confirmCommittedRunRouteOrFenceRevocation(
         runID: UUID,
         windowID: Int,
-        tabID: UUID?
+        tabID: UUID?,
+        registration: MCPRunRoutingCleanupReceipt? = nil
     ) async -> MCPRunRouteAuthorityDecision {
+        guard registration.map({ ownsRunRegistration($0) && $0.runID == runID && $0.routeID == windowID }) ?? true else { return .revocationFenced }
         if await isRunRouteAuthoritativelyCommitted(
             runID: runID,
             windowID: windowID,
-            tabID: tabID
+            tabID: tabID,
+            registration: registration
         ) {
+            guard registration.map(ownsRunRegistration) ?? true else { return .revocationFenced }
             #if DEBUG
                 debugRecordRunRoutingEvent(
                     runID: runID,
@@ -3721,17 +4382,15 @@ actor ServerNetworkManager {
         #endif
 
         let connectionID = await MainActor.run { () -> UUID? in
-            guard let window = WindowStatesManager.shared.window(withID: windowID),
-                  let connectionID = window.mcpServer.connectionIDByRunID[runID],
-                  window.mcpServer.hasCurrentRunRouteMapping(
-                      runID: runID,
-                      connectionID: connectionID,
-                      expectedTabID: tabID
-                  )
+            let bindings: MCPRunRouteBindings? = if let registration { registration.routeOwner?.runRouteBindings }
+            else { WindowStatesManager.shared.window(withID: windowID)?.mcpServer.runRouteBindings }
+            guard let bindings, let connectionID = bindings.connectionIDByRunID[runID],
+                  bindings.hasCurrentMapping(runID: runID, connectionID: connectionID, expectedTabID: tabID)
             else { return nil }
             return connectionID
         }
 
+        guard registration.map(ownsRunRegistration) ?? true else { return .revocationFenced }
         if let connectionID,
            let actorSnapshot = authoritativeRunRouteActorSnapshot(
                runID: runID,
@@ -3741,15 +4400,11 @@ actor ServerNetworkManager {
            )
         {
             let mappingIsStillCurrent = await MainActor.run {
-                guard let window = WindowStatesManager.shared.window(withID: windowID) else {
-                    return false
-                }
-                return window.mcpServer.hasCurrentRunRouteMapping(
-                    runID: runID,
-                    connectionID: connectionID,
-                    expectedTabID: tabID
-                )
+                let bindings: MCPRunRouteBindings? = if let registration { registration.routeOwner?.runRouteBindings }
+                else { WindowStatesManager.shared.window(withID: windowID)?.mcpServer.runRouteBindings }
+                return bindings?.hasCurrentMapping(runID: runID, connectionID: connectionID, expectedTabID: tabID) == true
             }
+            guard registration.map(ownsRunRegistration) ?? true else { return .revocationFenced }
             if mappingIsStillCurrent,
                let revalidatedActorSnapshot = authoritativeRunRouteActorSnapshot(
                    runID: runID,
@@ -3787,9 +4442,11 @@ actor ServerNetworkManager {
             await isRunRouteAuthoritativelyCommitted(
                 runID: runID,
                 windowID: windowID,
-                tabID: tabID
+                tabID: tabID,
+                registration: registration
             )
         {
+            guard registration.map(ownsRunRegistration) ?? true else { return .revocationFenced }
             #if DEBUG
                 debugRecordRunRoutingEvent(
                     runID: runID,
@@ -3800,6 +4457,7 @@ actor ServerNetworkManager {
             return .committed
         }
 
+        guard registration.map(ownsRunRegistration) ?? true else { return .revocationFenced }
         // This synchronous fence is the ownership boundary for a racing policy commit.
         // A commit that already landed is observed above; one still in flight loses its
         // application ID/generation check before it can publish routing readiness.
@@ -3850,6 +4508,75 @@ actor ServerNetworkManager {
         return nil
     }
 
+    nonisolated static func isMemoryOnlyModelCall(toolName: String, arguments: [String: Value]) -> Bool {
+        toolName == MCPWindowToolName.becomeOverseer || (
+            toolName == MCPWindowToolName.agentSessionLink
+                && AgentMCPToolHelpers.normalizedString(arguments["op"])?.lowercased() == "set_model"
+        )
+    }
+
+    nonisolated static let modelRouteUnavailableMessage =
+        "set_model requires an already-installed current Agent Mode run route. No state was repaired or changed. Retry once; if unavailable, ask the user to restart this Agent Mode run."
+
+    struct CachedModelRunRoute: Equatable {
+        let runID: UUID
+        let windowID: Int
+        let workspaceID: UUID
+        let tabID: UUID
+        let routingAuthorityGeneration: UInt64
+        let connectionLifecycleGeneration: UInt64
+    }
+
+    /// A read-only admission snapshot, not a recovery request. Pending handovers, cold caches,
+    /// revoked generations and terminal connections refuse without binding or persisting anything.
+    func cachedModelRunRoute(connectionID: UUID) -> CachedModelRunRoute? {
+        guard let runID = runIDByConnectionID[connectionID],
+              runPurposeByConnection[connectionID] == .agentModeRun,
+              let policy = runPolicyStateByRunID[runID], policy.purpose == .agentModeRun,
+              let workspaceID = policy.workspaceID, let tabID = policy.tabID,
+              let snapshot = authoritativeRunRouteActorSnapshot(
+                  runID: runID, connectionID: connectionID, windowID: policy.windowID, tabID: tabID
+              ), let lifecycleGeneration = snapshot.connectionLifecycleGeneration,
+              let routingGeneration = runRoutingAuthorityGenerationByRunID[runID]
+        else { return nil }
+        return CachedModelRunRoute(
+            runID: runID, windowID: policy.windowID, workspaceID: workspaceID, tabID: tabID,
+            routingAuthorityGeneration: routingGeneration, connectionLifecycleGeneration: lifecycleGeneration
+        )
+    }
+
+    /// Exact read-only transport route: both owners must agree across the actor hop. No
+    /// context resolver, catalog discovery, persistent affinity or recovery helper is called.
+    private func cachedModelCatalogRouteToken(connectionID: UUID) async -> AgentSessionLinkRunCatalogRouteToken? {
+        guard let route = cachedModelRunRoute(connectionID: connectionID) else { return nil }
+        let admittedModelRouteToken = MCPInvocationContextBridge.current?.dispatchAuthorization?.windowIdentity?.modelRouteToken
+        let registration = runPolicyStateByRunID[route.runID]?.cleanupReceipt
+        let endpoint: DomainAgentSessionLinkEndpointIdentity?
+        if let registration, let owner = registration.routeOwner {
+            guard ownsRunRegistration(registration), registration.routeID == route.windowID else { return nil }
+            endpoint = await owner.registeredModelObserverEndpoint(
+                registration: registration, connectionID: connectionID, workspaceID: route.workspaceID, tabID: route.tabID
+            )
+            guard ownsRunRegistration(registration) else { return nil }
+        } else {
+            endpoint = await MainActor.run {
+                guard let server = WindowStatesManager.shared.modelRoutingWindow(withID: route.windowID)?.mcpServer else { return nil }
+                return server.cachedModelObserverEndpoint(
+                    resources: server.routeResources, connectionID: connectionID,
+                    route: route, modelRouteToken: admittedModelRouteToken
+                )
+            }
+        }
+        guard let endpoint, cachedModelRunRoute(connectionID: connectionID) == route else { return nil }
+        let token = AgentSessionLinkRunCatalogRouteToken(
+            runID: route.runID, observerEndpoint: endpoint, connectionID: connectionID,
+            routingAuthorityGeneration: route.routingAuthorityGeneration,
+            connectionLifecycleGeneration: route.connectionLifecycleGeneration
+        )
+        guard admittedModelRouteToken.map({ $0 == token }) ?? true else { return nil }
+        return token
+    }
+
     private struct AuthoritativeRunRouteActorSnapshot: Equatable {
         let pendingRunApplicationID: UUID?
         let pendingConnectionApplicationID: UUID?
@@ -3861,6 +4588,7 @@ actor ServerNetworkManager {
         let isRunAdmitted: Bool
         let connectionLifecycleGeneration: UInt64?
         let connectionIdentity: ObjectIdentifier?
+        let observedPeerPID: Int?
         let connectionIsBeingRemoved: Bool
         let lifecycleIsCurrent: Bool
         let executionWatchdogIsTerminal: Bool
@@ -3886,6 +4614,7 @@ actor ServerNetworkManager {
             isRunAdmitted: admittedPolicyRunIDs.contains(runID),
             connectionLifecycleGeneration: connectionLifecycleGenerationByID[connectionID],
             connectionIdentity: connection.map { ObjectIdentifier($0 as AnyObject) },
+            observedPeerPID: bootstrapObservedPeerPIDByConnectionID[connectionID],
             connectionIsBeingRemoved: connectionsBeingRemoved.contains(connectionID),
             lifecycleIsCurrent: connectionLifecycleGenerationByID[connectionID].map(isCurrentLifecycle) ?? false,
             executionWatchdogIsTerminal: executionWatchdogTerminalConnections.contains(connectionID),
@@ -3915,11 +4644,17 @@ actor ServerNetworkManager {
 
     func toolTrackingRunIDForCompletion(
         callTimeRunID: UUID?,
+        modelOnly: Bool = false,
         connectionID: UUID,
         toolName: String,
         invocationID: UUID,
         context: String
     ) async -> UUID? {
+        // Completion must retain the original call attribution without invoking the generic
+        // cold-route recovery sweep after a disconnect or handover.
+        if modelOnly {
+            return callTimeRunID
+        }
         if let callTimeRunID {
             if MCPIntegrationHelper.isRepoPromptToolNameAfterNormalization(toolName),
                let completionTimeRunID = await runIDForConnection(connectionID),
@@ -3966,6 +4701,21 @@ actor ServerNetworkManager {
         persistWindowBinding: Bool = true,
         signalRouting: Bool = true
     ) async -> Bool {
+        if let receipt = runPolicyStateByRunID[runID]?.cleanupReceipt, let routeOwner = receipt.routeOwner {
+            guard ownsRunRegistration(receipt), explicitWindowID == nil || explicitWindowID == receipt.routeID,
+                  runCleanupOwnershipByConnectionID[connectionID]?.policyID == receipt.policyID else { return false }
+            let mapped = await MainActor.run {
+                routeOwner.runRouteBindings.hasCurrentMapping(runID: runID, connectionID: connectionID)
+                    && routeOwner.runRouteBindings.cleanupOwnership(for: connectionID)?.policyID == receipt.policyID
+            }
+            guard mapped, ownsRunRegistration(receipt) else { return false }
+            if signalRouting, let generation = receipt.routingWaitGeneration {
+                await MCPRoutingWaiter.notifyRouted(runID: runID, generation: generation)
+            }
+            // An owned reconnect is installed by its policy transaction, never by an unqualified
+            // run-ID repair. The captured registration must still own the final admission.
+            return ownsRunRegistration(receipt)
+        }
         let resolvedWindowID: Int? = if let explicitWindowID {
             explicitWindowID
         } else if let mappedWindowID = presentationWindowByConnection[connectionID] {
@@ -3984,8 +4734,8 @@ actor ServerNetworkManager {
             guard let window = WindowStatesManager.shared.window(withID: windowID) else {
                 return false
             }
-            let mappedRun = window.mcpServer.connectionIDToRunID[connectionID]
-            let mappedConnection = window.mcpServer.connectionID(forRunID: runID)
+            let mappedRun = window.mcpServer.runRouteBindings.connectionIDToRunID[connectionID]
+            let mappedConnection = window.mcpServer.runRouteBindings.connectionID(forRunID: runID)
             return mappedRun == runID && mappedConnection == connectionID
         }
         if alreadyMapped {
@@ -3996,9 +4746,10 @@ actor ServerNetworkManager {
                 setConnectionWindowMapping(connectionID, windowID: windowID)
             }
             if persistWindowBinding {
-                runIDByConnectionID[connectionID] = runID
+                setConnectionRunID(runID, for: connectionID)
             }
             presentationWindowByRun[runID] = windowID
+            signalRunRouteChanged(runID: runID)
             return true
         }
 
@@ -4010,6 +4761,7 @@ actor ServerNetworkManager {
 
             // Update bidirectional mappings in MCPServerViewModel
             let didRegister = window.mcpServer.registerRunIDMapping(
+                route: window.mcpServer.routeResources,
                 connectionID: connectionID,
                 runID: runID,
                 windowID: windowID,
@@ -4034,7 +4786,7 @@ actor ServerNetworkManager {
             setConnectionWindowMapping(connectionID, windowID: windowID)
         }
         if persistWindowBinding {
-            runIDByConnectionID[connectionID] = runID
+            setConnectionRunID(runID, for: connectionID)
         }
         presentationWindowByRun[runID] = windowID
         updateLiveRunAffinity(
@@ -4051,6 +4803,7 @@ actor ServerNetworkManager {
             connectionID: connectionID,
             persistWindowBinding: persistWindowBinding
         )
+        signalRunRouteChanged(runID: runID)
         return true
     }
 
@@ -4066,6 +4819,7 @@ actor ServerNetworkManager {
                 return nil
             }
             return window.mcpServer.registerPendingPolicyRunIDMapping(
+                route: window.mcpServer.routeResources,
                 connectionID: connectionID,
                 runID: runID,
                 windowID: windowID,
@@ -4080,7 +4834,7 @@ actor ServerNetworkManager {
         if presentationWindowByConnection[connectionID] != windowID {
             setConnectionWindowMapping(connectionID, windowID: windowID)
         }
-        runIDByConnectionID[connectionID] = runID
+        setConnectionRunID(runID, for: connectionID)
         presentationWindowByRun[runID] = windowID
         updateLiveRunAffinity(
             clientName: clientIdentifier(forConnection: connectionID) ?? "",
@@ -4097,6 +4851,22 @@ actor ServerNetworkManager {
         return token
     }
 
+    /// Keep the semantic fence with the existing run-policy owner. A restored
+    /// snapshot cannot restore its old admission revision and reopen an ABA window.
+    private func setRunPolicyState(_ state: RunConnectionPolicyState, for runID: UUID) {
+        var next = state
+        if let current = runPolicyStateByRunID[runID], current.cleanupReceipt == state.cleanupReceipt {
+            next.expectedAgentPIDsByClient = current.expectedAgentPIDsByClient
+            next.expectedAgentPIDOriginsByClient = current.expectedAgentPIDOriginsByClient
+        }
+        if let current = runPolicyStateByRunID[runID], current.hasSameAdmissionPolicy(as: state) {
+            next.admissionRevision = current.admissionRevision
+        } else {
+            next.admissionRevision = UUID()
+        }
+        runPolicyStateByRunID[runID] = next
+    }
+
     private func seedRunPolicyState(
         runID: UUID,
         windowID: Int,
@@ -4107,12 +4877,16 @@ actor ServerNetworkManager {
         purpose: MCPRunPurpose,
         taskLabelKind: AgentModelCatalog.TaskLabelKind? = nil,
         allowsAgentExternalControlTools: Bool = false,
-        updatedAt: Date
+        updatedAt: Date,
+        cleanupReceipt: MCPRunRoutingCleanupReceipt? = nil,
+        replacesRegistration: Bool = false
     ) {
-        if let existing = runPolicyStateByRunID[runID], existing.updatedAt >= updatedAt {
+        if let existing = runPolicyStateByRunID[runID], existing.updatedAt >= updatedAt,
+           !replacesRegistration
+        {
             return
         }
-        runPolicyStateByRunID[runID] = RunConnectionPolicyState(
+        setRunPolicyState(RunConnectionPolicyState(
             windowID: windowID,
             workspaceID: workspaceID,
             tabID: tabID,
@@ -4121,8 +4895,9 @@ actor ServerNetworkManager {
             purpose: purpose,
             taskLabelKind: taskLabelKind,
             allowsAgentExternalControlTools: allowsAgentExternalControlTools,
-            updatedAt: updatedAt
-        )
+            updatedAt: updatedAt,
+            cleanupReceipt: cleanupReceipt ?? runPolicyStateByRunID[runID]?.cleanupReceipt
+        ), for: runID)
         presentationWindowByRun[runID] = windowID
     }
 
@@ -4138,7 +4913,8 @@ actor ServerNetworkManager {
             purpose: policy.purpose,
             taskLabelKind: policy.taskLabelKind,
             allowsAgentExternalControlTools: policy.allowsAgentExternalControlTools,
-            updatedAt: policy.createdAt
+            updatedAt: policy.createdAt,
+            cleanupReceipt: policy.cleanupReceipt
         )
     }
 
@@ -4255,8 +5031,9 @@ actor ServerNetworkManager {
         let clientExpectedPIDs = expectedAgentPIDs(for: clientName)
         guard !clientExpectedPIDs.isEmpty else { return nil }
 
-        return expectedAgentPIDsByRunID.compactMap { runID, runExpectedPIDs -> (affinity: LiveRunAffinity, updatedAt: Date)? in
-            let expectedPIDs = runExpectedPIDs.intersection(clientExpectedPIDs)
+        let runIDs = Set(expectedAgentPIDsByRunID.keys).union(runPolicyStateByRunID.keys)
+        return runIDs.compactMap { runID -> (affinity: LiveRunAffinity, updatedAt: Date)? in
+            let expectedPIDs = expectedAgentPIDs(for: clientName, runID: runID).intersection(clientExpectedPIDs)
             guard admittedPolicyRunIDs.contains(runID),
                   !expectedPIDs.isEmpty,
                   isAncestor(expectedPIDs: expectedPIDs, ofPid: pid_t(clientPid)),
@@ -4355,16 +5132,16 @@ actor ServerNetworkManager {
     ) async {
         guard let cached = runPolicyStateByRunID[runID] else { return }
 
-        restrictedToolsByConnection[connectionID] = cached.restrictedTools
+        setConnectionRestrictedTools(cached.restrictedTools, for: connectionID)
         if let additional = cached.additionalTools {
-            additionalToolsByConnection[connectionID] = additional
+            setConnectionAdditionalTools(additional, for: connectionID)
         } else {
-            additionalToolsByConnection.removeValue(forKey: connectionID)
+            setConnectionAdditionalTools(nil, for: connectionID)
         }
-        runPurposeByConnection[connectionID] = cached.purpose
-        preassignedConnections.insert(connectionID)
+        setConnectionRunPurpose(cached.purpose, for: connectionID)
+        setConnectionPreassigned(true, for: connectionID)
         if persistWindowBinding {
-            runIDByConnectionID[connectionID] = runID
+            setConnectionRunID(runID, for: connectionID)
         }
 
         if persistWindowBinding, presentationWindowByConnection[connectionID] != cached.windowID {
@@ -4446,10 +5223,12 @@ actor ServerNetworkManager {
     /// Unregister all enhanced tool event observers for a specific run.
     /// This only removes observers and does not mutate run routing state.
     func unregisterToolObservers(for runID: UUID) async {
-        if let unregistration = toolObserverUnregistrationsByRunID[runID] {
-            await unregistration.task.value
-            return
-        }
+        await prepareToolObserverUnregistration(for: runID).value
+    }
+
+    /// Capture the original observers synchronously before a teardown can suspend or be replaced.
+    private func prepareToolObserverUnregistration(for runID: UUID) -> Task<Void, Never> {
+        if let unregistration = toolObserverUnregistrationsByRunID[runID] { return unregistration.task }
 
         let removedObservers = toolEventObservers.removeValue(forKey: runID).map { Array($0.values) } ?? []
         let unregistrationID = UUID()
@@ -4457,23 +5236,94 @@ actor ServerNetworkManager {
             for observer in removedObservers {
                 await observer.deliveryBarrier.waitUntilIdle()
             }
+            if self.toolObserverUnregistrationsByRunID[runID]?.id == unregistrationID {
+                self.toolObserverUnregistrationsByRunID.removeValue(forKey: runID)
+            }
+            connectionLog("Unregistered tool observers for runID: \(runID)")
         }
         toolObserverUnregistrationsByRunID[runID] = ToolObserverUnregistrationState(
             id: unregistrationID,
             task: task
         )
-        await task.value
-        if toolObserverUnregistrationsByRunID[runID]?.id == unregistrationID {
-            toolObserverUnregistrationsByRunID.removeValue(forKey: runID)
+        return task
+    }
+
+    private func ownsRunRegistration(_ receipt: MCPRunRoutingCleanupReceipt) -> Bool {
+        !receipt.isConsumed && receipt.managerIdentity == ObjectIdentifier(self)
+            && runPolicyStateByRunID[receipt.runID]?.cleanupReceipt == receipt
+    }
+
+    /// Consumes the originating registration's cleanup authority, not fresh command admission.
+    /// A replacement policy may reuse both run and connection IDs; only UUID-tagged entries owned
+    /// by this receipt are removed. The route owner is retained, never looked up after an await.
+    func cleanupRunRoutingState(ownedBy receipt: MCPRunRoutingCleanupReceipt) async {
+        guard receipt.managerIdentity == ObjectIdentifier(self), let routeOwner = receipt.routeOwner else { return }
+        receipt.markConsumed()
+        let runID = receipt.runID
+        for key in Array(pendingPoliciesByClient.keys) {
+            pendingPoliciesByClient[key]?.removeAll { $0.id == receipt.policyID }
+            if pendingPoliciesByClient[key]?.isEmpty == true { pendingPoliciesByClient.removeValue(forKey: key) }
         }
-        connectionLog("Unregistered tool observers for runID: \(runID)")
+        let connections = runCleanupOwnershipByConnectionID.compactMap { $0.value.policyID == receipt.policyID ? $0.key : nil }
+        for connectionID in connections {
+            guard runIDByConnectionID[connectionID] == runID else { continue }
+            setConnectionRunID(nil, for: connectionID)
+        }
+        let ownsRun = runPolicyStateByRunID[runID]?.cleanupReceipt == receipt
+        if ownsRun {
+            // All synchronous network mutations precede publication/route actor hops. A later
+            // installer cannot have its policy or connection state removed by this cleanup.
+            runPolicyStateByRunID.removeValue(forKey: runID)
+            admittedPolicyRunIDs.remove(runID)
+            presentationWindowByRun.removeValue(forKey: runID)
+            pendingPolicyApplicationIDByRunID.removeValue(forKey: runID)
+            runRoutingAuthorityGenerationByRunID.removeValue(forKey: runID)
+            revocationFenceGenerationByRunID.removeValue(forKey: runID)
+            clearLiveRunAffinity(for: runID)
+            signalRunRouteChanged(runID: runID)
+            runRouteChangeGenerationByRunID.removeValue(forKey: runID)
+            await terminateRunCatalogObservation(runID: runID)
+        }
+        await routeOwner.toolExecutionRuntime.cancelActiveTools(ownedBy: receipt, reason: "originating_registration_cleanup")
+        await routeOwner.consumeCleanup(receipt)
+        // Owned bootstrap registrations supply their original waiter generation. Absence is not
+        // permission to resolve today's generation or invoke the legacy run-ID-only cleanup.
+        if ownsRun, let generation = receipt.routingWaitGeneration {
+            await MCPRoutingWaiter.cleanup(runID: runID, generation: generation)
+        }
     }
 
     /// Explicitly clears run-scoped routing/policy state.
     /// Use this at true end-of-scope boundaries (session deletion, tab/window close),
     /// not for normal observer lifecycle teardown.
-    func cleanupRunRoutingState(for runID: UUID, windowID: Int? = nil) async {
+    func cleanupRunRoutingState(for runID: UUID, windowID: Int? = nil, includingObserversAndWaiter: Bool = false) async {
+        // Independent owners must supply their originating receipt. A legacy delayed run-ID
+        // cleanup is not authority over a replacement host registration.
+        let originalRegistration = runPolicyStateByRunID[runID]?.cleanupReceipt
+        let originalAuthorityGeneration = runRoutingAuthorityGenerationByRunID[runID]
+        guard originalRegistration?.routeOwner == nil else { return }
+        let observerCleanup = includingObserversAndWaiter ? prepareToolObserverUnregistration(for: runID) : nil
+        func stillOwnsOriginalRegistration() -> Bool {
+            runPolicyStateByRunID[runID]?.cleanupReceipt == originalRegistration
+                && runRoutingAuthorityGenerationByRunID[runID] == originalAuthorityGeneration
+        }
+        // Retiring a route also retires its unconsumed/reserved bootstrap intent.
+        // Do this before the first actor hop: a late peer must not reinstall a terminal run.
+        pendingPolicyApplicationIDByRunID.removeValue(forKey: runID)
+        for key in Array(pendingPoliciesByClient.keys) {
+            pendingPoliciesByClient[key]?.removeAll { $0.runID == runID }
+            if pendingPoliciesByClient[key]?.isEmpty == true { pendingPoliciesByClient.removeValue(forKey: key) }
+        }
+        // Mapping cleanup signals asynchronously. Bind that signal to the retiring waiter before
+        // any successor can register the same process run; an unqualified late signal could fail it.
+        let routingWaitGeneration = await MCPRoutingWaiter.generation(runID: runID)
+        #if DEBUG
+            await debugAfterLegacyCleanupWaiterCapture?(runID)
+        #endif
+        await observerCleanup?.value
+        guard stillOwnsOriginalRegistration() else { return }
         await terminateRunCatalogObservation(runID: runID)
+        guard stillOwnsOriginalRegistration() else { return }
         runPolicyStateByRunID.removeValue(forKey: runID)
         admittedPolicyRunIDs.remove(runID)
         presentationWindowByRun.removeValue(forKey: runID)
@@ -4485,7 +5335,7 @@ actor ServerNetworkManager {
             mappedRunID == runID ? connectionID : nil
         }
         for connectionID in connectionIDsForRun {
-            runIDByConnectionID.removeValue(forKey: connectionID)
+            setConnectionRunID(nil, for: connectionID)
         }
 
         await MainActor.run {
@@ -4494,11 +5344,29 @@ actor ServerNetworkManager {
                 return window.windowID == windowID
             }
             for window in windows {
-                if let connectionID = window.mcpServer.connectionID(forRunID: runID) {
-                    window.mcpServer.cleanupRunIDMapping(runID: runID, connectionID: connectionID)
+                if let connectionID = window.mcpServer.runRouteBindings.connectionID(forRunID: runID) {
+                    window.mcpServer.cleanupRunIDMapping(
+                        route: window.mcpServer.routeResources,
+                        runID: runID,
+                        connectionID: connectionID,
+                        signalRoutingFailure: routingWaitGeneration != nil,
+                        routingWaitGeneration: routingWaitGeneration
+                    )
                     connectionLog("Cleaned up runID mapping for runID \(runID) in window \(window.windowID)")
                 }
             }
+        }
+        // The MainActor cleanup may have overlapped a replacement registration. Its own mapping
+        // guards preserve owned routes; do not publish an unqualified pulse for the successor.
+        guard runPolicyStateByRunID[runID] == nil,
+              runRoutingAuthorityGenerationByRunID[runID] == nil else { return }
+        // Wake route waiters so they observe the revocation now rather than at their next poll, then
+        // drop the run's pulse generation so the map stays bounded; a waiter parked after this
+        // falls back to its poll interval, which only delays a query that now finds no route.
+        signalRunRouteChanged(runID: runID)
+        runRouteChangeGenerationByRunID.removeValue(forKey: runID)
+        if includingObserversAndWaiter, let routingWaitGeneration {
+            await MCPRoutingWaiter.cleanup(runID: runID, generation: routingWaitGeneration)
         }
     }
 
@@ -6136,14 +7004,7 @@ actor ServerNetworkManager {
         if let observedKernelPID = processIdentity.observedKernelPID {
             bootstrapObservedPeerPIDByConnectionID[connectionID] = observedKernelPID
         }
-        callLimiters[connectionID] = MCPConnectionCallLimiters(
-            limit: limiterLimit(for: connectionID),
-            controlLimit: controlLimiterLimit(for: connectionID),
-            smallReadLimit: smallReadLimiterLimit(for: connectionID),
-            fileReadLimit: fileReadLimiterLimit(for: connectionID),
-            gitReadLimit: gitReadLimiterLimit(for: connectionID),
-            fileSearchLimit: fileSearchLimiterLimit(for: connectionID)
-        )
+        callLimiters[connectionID] = MCPConnectionCallLimiters()
         connectionLifecycleGenerationByID[connectionID] = lifecycleGeneration
         bindSessionToken(sessionToken, to: connectionID)
         if connectionStats[connectionID] == nil {
@@ -6561,6 +7422,7 @@ actor ServerNetworkManager {
             connectionLifecycleGenerationByID.removeValue(forKey: id)
             bootstrapClaimedPIDByConnectionID.removeValue(forKey: id)
             bootstrapObservedPeerPIDByConnectionID.removeValue(forKey: id)
+            automaticAgentAdmissions.removeValue(forKey: id)
             #if DEBUG
                 debugDomainPeerIdentityByConnectionID.removeValue(forKey: id)
             #endif
@@ -6654,12 +7516,14 @@ actor ServerNetworkManager {
     private func resetInMemoryRoutingCachesForRestart() async {
         presentationWindowByConnection.removeAll()
         runIDByConnectionID.removeAll()
+        runCleanupOwnershipByConnectionID.removeAll()
         resolvedPresentationWindowByConnection.removeAll()
         restrictedToolsByConnection.removeAll()
         additionalToolsByConnection.removeAll()
         runPurposeByConnection.removeAll()
         windowCountAtConnectionTime.removeAll()
         preassignedConnections.removeAll()
+        policyGenerationByConnectionID.removeAll()
         pendingPoliciesByClient.removeAll()
         expectedAgentPIDsByClient.removeAll()
         expectedAgentPIDsByRunID.removeAll()
@@ -6863,6 +7727,20 @@ actor ServerNetworkManager {
             log.warning("terminateConnection: connection \(id) not found in connections dictionary")
             return
         }
+        // Registered connections always acquire their lifecycle generation before yielding.
+        // Revoke admission before transport closure becomes observable to a reentrant caller.
+        guard let generation = connectionLifecycleGenerationByID[id] else {
+            log.warning("terminateConnection: connection \(id) has no lifecycle generation")
+            return
+        }
+        guard let committedRemoval = commitConnectionRemoval(
+            connectionID: id,
+            expectedIdentity: ObjectIdentifier(connection as AnyObject),
+            expectedLifecycleGeneration: generation
+        ) else {
+            connectionLog("terminateConnection: \(id) cleanup already in progress; ignoring duplicate call")
+            return
+        }
 
         let sem = semanticsOverride ?? defaultSemantics(for: reason)
         let sessionToken = capabilityTokenByConnection[id] ?? connection.capabilityToken
@@ -6905,8 +7783,10 @@ actor ServerNetworkManager {
         // 3. Terminate the connection (writes "killed" to meta.json for filesystem)
         await connection.terminate(reason: reason, message: message)
 
-        // 4. Clean up connection state
-        await removeConnection(id, context: closeContext)
+        // 4. Finish the same removal owner committed before transport termination.
+        await removeConnection(
+            id, committedRemoval: committedRemoval, connectionAlreadyStopped: false, context: closeContext
+        )
 
         connectionLog("Successfully terminated and removed connection \(id)")
 
@@ -6923,6 +7803,18 @@ actor ServerNetworkManager {
             connectionLog("softDisconnectConnection: connection \(id) not found")
             return
         }
+        guard let generation = connectionLifecycleGenerationByID[id] else {
+            log.warning("softDisconnectConnection: connection \(id) has no lifecycle generation")
+            return
+        }
+        guard let committedRemoval = commitConnectionRemoval(
+            connectionID: id,
+            expectedIdentity: ObjectIdentifier(connection as AnyObject),
+            expectedLifecycleGeneration: generation
+        ) else {
+            connectionLog("softDisconnectConnection: \(id) cleanup already in progress; ignoring duplicate call")
+            return
+        }
         connectionLog("Soft-disconnecting connection \(id) reason=\(reason.rawValue)")
         #if DEBUG
             debugRecordConnectionEvent("soft_disconnected", connectionID: id, reason: reason.rawValue)
@@ -6934,7 +7826,9 @@ actor ServerNetworkManager {
         )
         persistAcceptedSocketTerminalRecord(connectionID: id, context: closeContext)
         await connection.stop()
-        await removeConnection(id, context: closeContext)
+        await removeConnection(
+            id, committedRemoval: committedRemoval, connectionAlreadyStopped: true, context: closeContext
+        )
     }
 
     private func currentBootstrapReplacementConnectionID(forSessionToken token: String) -> UUID? {
@@ -7096,7 +7990,8 @@ actor ServerNetworkManager {
 
     private func schedulePendingPolicyConnectionReplacement(
         _ token: MCPServerViewModel.PendingPolicyRunIDMappingToken,
-        windowID: Int
+        windowID: Int,
+        registration: MCPRunRoutingCleanupReceipt? = nil
     ) {
         guard let displacedConnectionID = token.displacedConnectionID else { return }
         #if DEBUG
@@ -7109,20 +8004,32 @@ actor ServerNetworkManager {
         Task {
             await ServerNetworkManager.shared.handlePendingPolicyConnectionReplacement(
                 token,
-                windowID: windowID
+                windowID: windowID,
+                registration: registration
             )
         }
     }
 
     private func handlePendingPolicyConnectionReplacement(
         _ token: MCPServerViewModel.PendingPolicyRunIDMappingToken,
-        windowID: Int
+        windowID: Int,
+        registration: MCPRunRoutingCleanupReceipt? = nil
     ) async {
         guard let displacedConnectionID = token.displacedConnectionID else { return }
+        if let registration, registration.routeOwner != nil, !ownsRunRegistration(registration) { return }
         let replacementStillOwnsRun = await MainActor.run {
+            if let registration, let routeOwner = registration.routeOwner {
+                return !registration.isConsumed && routeOwner.runRouteBindings.isCurrent(token)
+                    && routeOwner.runRouteBindings.connectionIDToRunID[displacedConnectionID] == nil
+            }
             guard let window = WindowStatesManager.shared.window(withID: windowID) else { return false }
-            return window.mcpServer.isCurrentPendingPolicyRunIDMapping(token)
-                && window.mcpServer.connectionIDToRunID[displacedConnectionID] == nil
+            return window.mcpServer.isCurrentPendingPolicyRunIDMapping(route: window.mcpServer.routeResources, token)
+                && window.mcpServer.runRouteBindings.connectionIDToRunID[displacedConnectionID] == nil
+        }
+        if let registration, registration.routeOwner != nil {
+            guard ownsRunRegistration(registration),
+                  runCleanupOwnershipByConnectionID[displacedConnectionID]?.policyID == token.displacedCleanupOwnership?.policyID
+            else { return }
         }
         guard replacementStillOwnsRun else {
             connectionLog("Skipping stale pending-policy replacement old=\(displacedConnectionID) new=\(token.connectionID) runID=\(token.runID)")
@@ -7322,6 +8229,7 @@ actor ServerNetworkManager {
 
         for state in targets {
             await state.mcpServer.finishReadFileAutoSelectionForConnectionTeardown(
+                route: state.mcpServer.routeResources,
                 connectionID: connectionID
             )
         }
@@ -7329,6 +8237,7 @@ actor ServerNetworkManager {
         if let detachContextBuilderRunID {
             for state in targets {
                 didDetachContextBuilderContext = state.mcpServer.detachContextBuilderTabContextForDiscoveryTeardown(
+                    route: state.mcpServer.routeResources,
                     connectionID: connectionID,
                     runID: detachContextBuilderRunID
                 ) || didDetachContextBuilderContext
@@ -7336,6 +8245,7 @@ actor ServerNetworkManager {
         }
         for state in targets {
             state.mcpServer.removeTabContext(
+                route: state.mcpServer.routeResources,
                 forConnectionID: connectionID,
                 clientName: clientName,
                 windowID: cleanupWindowID,
@@ -7347,6 +8257,7 @@ actor ServerNetworkManager {
                 && closeContext.initiator == .peer
             for state in targets {
                 let wasDetached = state.mcpServer.isDetachedContextBuilderConnection(
+                    route: state.mcpServer.routeResources,
                     connectionID: connectionID,
                     runID: contextBuilderRunID
                 )
@@ -7512,13 +8423,14 @@ actor ServerNetworkManager {
             )
         #endif
 
-        restrictedToolsByConnection.removeValue(forKey: id)
-        additionalToolsByConnection.removeValue(forKey: id)
-        runPurposeByConnection.removeValue(forKey: id)
-        runIDByConnectionID.removeValue(forKey: id)
+        setConnectionRestrictedTools(nil, for: id)
+        setConnectionAdditionalTools(nil, for: id)
+        setConnectionRunPurpose(nil, for: id)
+        setConnectionRunID(nil, for: id)
         pendingPolicyApplicationIDByConnectionID.removeValue(forKey: id)
         resolvedPresentationWindowByConnection.removeValue(forKey: id)
-        preassignedConnections.remove(id)
+        setConnectionPreassigned(false, for: id)
+        policyGenerationByConnectionID.removeValue(forKey: id)
         windowCountAtConnectionTime.removeValue(forKey: id)
         identityContextByConnection.removeValue(forKey: id)
 
@@ -7578,6 +8490,7 @@ actor ServerNetworkManager {
         connectionLifecycleGenerationByID.removeValue(forKey: id)
         bootstrapClaimedPIDByConnectionID.removeValue(forKey: id)
         bootstrapObservedPeerPIDByConnectionID.removeValue(forKey: id)
+        automaticAgentAdmissions.removeValue(forKey: id)
         connectionTasks.removeValue(forKey: id)
         pendingConnections.removeValue(forKey: id)
         connectionStats.removeValue(forKey: id)
@@ -7679,7 +8592,7 @@ actor ServerNetworkManager {
                     let bindingSnapshots = windows.map { windowState in
                         (
                             windowState: windowState,
-                            binding: windowState.mcpServer.connectionBindingSnapshot(forConnection: connectionID)
+                            binding: windowState.mcpServer.connectionBindingSnapshot(route: windowState.mcpServer.routeResources, forConnection: connectionID)
                         )
                     }
                     let authoritativeBinding = bindingSnapshots.first {
@@ -7771,8 +8684,17 @@ actor ServerNetworkManager {
         )
     }
 
-    private func cachedSchema(for name: String, schema: Value, purpose: MCPRunPurpose) async throws -> Value {
-        let cacheKey = ToolSchemaCacheKey(name: name, purpose: purpose)
+    private func cachedSchema(
+        for name: String,
+        schema: Value,
+        purpose: MCPRunPurpose,
+        agentSessionLinkSurface: AgentSessionLinkToolSurface = .full
+    ) async throws -> Value {
+        let cacheKey = ToolSchemaCacheKey(
+            name: name,
+            purpose: purpose,
+            agentSessionLinkSurface: name == MCPWindowToolName.agentSessionLink ? agentSessionLinkSurface : .full
+        )
         if let cached = toolSchemaCache[cacheKey] {
             return cached
         }
@@ -7903,6 +8825,124 @@ actor ServerNetworkManager {
         return mutableArgs
     }
 
+    /// Admission-only exception for app-launched providers. The controller verifies the helper
+    /// executable; this actor rechecks the same observed peer against current run-owned evidence.
+    /// Claimed PIDs, names alone, and expected ancestry without a policy/token never authorize it.
+    /// The one-initialize proof must survive normal policy consumption; fallback cannot widen it.
+    func authorizeAutomaticAppManagedAgentAdmission(
+        connectionID: UUID,
+        clientName: String,
+        verifiedBundledHelperPID: Int
+    ) async -> Bool {
+        automaticAgentAdmissions.removeValue(forKey: connectionID)
+        guard let generation = connectionLifecycleGenerationByID[connectionID] else { return false }
+        let deadline = Date().addingTimeInterval(2)
+        // Launchers register the parent PID just after Process.run(). The helper may win
+        // that race. Wait only while a PID-gated policy exists, using observed identity
+        // throughout; absence of proof never becomes approval when the bound expires.
+        repeat {
+            guard !Task.isCancelled,
+                  isCurrentConnection(connectionID, lifecycleGeneration: generation),
+                  bootstrapObservedPeerPIDByConnectionID[connectionID] == verifiedBundledHelperPID
+            else { return false }
+            if tryAuthorizeAutomaticAppManagedAgentAdmission(
+                connectionID: connectionID, clientName: clientName,
+                verifiedBundledHelperPID: verifiedBundledHelperPID
+            ) { return true }
+            guard hasPIDGatedPendingPolicy(for: clientName), Date() < deadline else { return false }
+            try? await Task.sleep(for: .milliseconds(50))
+        } while true
+    }
+
+    private func tryAuthorizeAutomaticAppManagedAgentAdmission(
+        connectionID: UUID,
+        clientName: String,
+        verifiedBundledHelperPID: Int
+    ) -> Bool {
+        automaticAgentAdmissions.removeValue(forKey: connectionID)
+        guard let generation = connectionLifecycleGenerationByID[connectionID],
+              isCurrentConnection(connectionID, lifecycleGeneration: generation),
+              verifiedBundledHelperPID > 1,
+              bootstrapObservedPeerPIDByConnectionID[connectionID] == verifiedBundledHelperPID
+        else { return false }
+
+        func ownsLiveRun(_ runID: UUID) -> Bool {
+            guard runPolicyStateByRunID[runID] != nil,
+                  let authorityGeneration = runRoutingAuthorityGenerationByRunID[runID],
+                  revocationFenceGenerationByRunID[runID] != authorityGeneration
+            else { return false }
+            let expectedPIDs = expectedAgentPIDs(for: clientName)
+                .intersection(expectedAgentPIDs(for: clientName, runID: runID))
+            return !expectedPIDs.isEmpty && isAncestor(expectedPIDs: expectedPIDs, ofPid: pid_t(verifiedBundledHelperPID))
+        }
+
+        if let entry = oldestPendingPolicyEntry(for: clientName, where: { policy in
+            guard policy.requiresExpectedAgentPID,
+                  policy.reservationConnectionID == nil,
+                  let runID = policy.runID
+            else { return false }
+            return ownsLiveRun(runID)
+        }) {
+            // Do not let an old connection's token or mapping borrow a successor run's policy.
+            let boundRunID = runIDByConnectionID[connectionID]
+            let sessionKey = connections[connectionID]?.capabilityToken ?? capabilityTokenByConnection[connectionID]
+            let affinity = preferredLiveRunAffinity(for: clientName, sessionKey: sessionKey)
+            guard let runID = entry.policy.runID,
+                  let authorityGeneration = runRoutingAuthorityGenerationByRunID[runID],
+                  boundRunID == nil || boundRunID == runID,
+                  affinity == nil || affinity?.runID == runID
+            else { return false }
+            automaticAgentAdmissions[connectionID] = AutomaticAgentAdmission(
+                runID: runID, authorityGeneration: authorityGeneration,
+                observedHelperPID: verifiedBundledHelperPID,
+                source: .pendingPolicy(key: entry.key, id: entry.policy.id)
+            )
+            return true
+        }
+
+        // Reconnects require the exact live capability token as well as current ancestry.
+        // An expected process alone cannot join an established run under a new token.
+        let sessionKey = connections[connectionID]?.capabilityToken ?? capabilityTokenByConnection[connectionID]
+        guard let sessionKey,
+              let affinity = preferredLiveRunAffinity(for: clientName, sessionKey: sessionKey),
+              admittedPolicyRunIDs.contains(affinity.runID),
+              ownsLiveRun(affinity.runID),
+              let authorityGeneration = runRoutingAuthorityGenerationByRunID[affinity.runID],
+              runIDByConnectionID[connectionID].map({ $0 == affinity.runID }) ?? true
+        else { return false }
+        automaticAgentAdmissions[connectionID] = AutomaticAgentAdmission(
+            runID: affinity.runID, authorityGeneration: authorityGeneration,
+            observedHelperPID: verifiedBundledHelperPID, source: .liveToken(sessionKey)
+        )
+        return true
+    }
+
+    private func isCurrentAutomaticAgentAdmission(
+        _ proof: AutomaticAgentAdmission,
+        connectionID: UUID,
+        clientName: String,
+        requiresPendingPolicy: Bool
+    ) -> Bool {
+        guard runPolicyStateByRunID[proof.runID] != nil,
+              runRoutingAuthorityGenerationByRunID[proof.runID] == proof.authorityGeneration,
+              revocationFenceGenerationByRunID[proof.runID] != proof.authorityGeneration,
+              bootstrapObservedPeerPIDByConnectionID[connectionID] == proof.observedHelperPID,
+              isExpectedAgentDescendant(clientName: clientName, clientPid: proof.observedHelperPID, runID: proof.runID) == true
+        else { return false }
+        switch proof.source {
+        case let .pendingPolicy(key, id):
+            guard requiresPendingPolicy else { return true }
+            pruneExpiredPolicies(for: clientName)
+            return pendingPoliciesByClient[key]?.contains {
+                $0.id == id && $0.runID == proof.runID && $0.reservationConnectionID == nil
+            } == true
+        case let .liveToken(token):
+            return (connections[connectionID]?.capabilityToken ?? capabilityTokenByConnection[connectionID]) == token
+                && preferredLiveRunAffinity(for: clientName, sessionKey: token)?.runID == proof.runID
+                && admittedPolicyRunIDs.contains(proof.runID)
+        }
+    }
+
     /// Shared post-approval initialize sequence. Routing is still PID/run-admitted and lifecycle fenced.
     private func completeApprovedAgentInitialization(
         clientName: String,
@@ -7912,6 +8952,10 @@ actor ServerNetworkManager {
         clientPid: Int,
         expectedLifecycleGeneration: UInt64
     ) async -> Bool {
+        let automaticAdmission = automaticAgentAdmissions.removeValue(forKey: connectionID)
+        if let automaticAdmission,
+           !isCurrentAutomaticAgentAdmission(automaticAdmission, connectionID: connectionID, clientName: clientName, requiresPendingPolicy: true)
+        { return false }
         let readiness = await awaitAgentPolicyAdmissionIfNeeded(
             clientName: clientName,
             bootstrapClientName: bootstrapClientName,
@@ -7925,6 +8969,9 @@ actor ServerNetworkManager {
             return false
         }
 
+        if let automaticAdmission,
+           !isCurrentAutomaticAgentAdmission(automaticAdmission, connectionID: connectionID, clientName: clientName, requiresPendingPolicy: true)
+        { return false }
         let policyOutcome = await applyPendingPolicyIfAvailable(
             clientName: clientName,
             connectionID: connectionID,
@@ -7939,6 +8986,14 @@ actor ServerNetworkManager {
             )
             pendingConnections.removeValue(forKey: connectionID)
             return false
+        }
+        if let automaticAdmission {
+            guard isCurrentAutomaticAgentAdmission(
+                automaticAdmission, connectionID: connectionID, clientName: clientName, requiresPendingPolicy: false
+            ),
+                runIDByConnectionID[connectionID] == automaticAdmission.runID,
+                admittedPolicyRunIDs.contains(automaticAdmission.runID)
+            else { return false }
         }
         notifyConnectionWaiters(
             connectionID: connectionID,
@@ -7980,8 +9035,15 @@ actor ServerNetworkManager {
         }
     #endif
 
-    func registerExpectedAgentPID(_ pid: pid_t, for clientName: String, runID: UUID? = nil) {
+    func registerExpectedAgentPID(_ pid: pid_t, for clientName: String, runID: UUID? = nil, registration: MCPRunRoutingCleanupReceipt? = nil) {
         let storageKey = Self.clientStorageKey(clientName)
+        if let registration {
+            guard registration.runID == runID, ownsRunRegistration(registration) else { return }
+            runPolicyStateByRunID[registration.runID]?.expectedAgentPIDsByClient[storageKey, default: []].insert(pid)
+            runPolicyStateByRunID[registration.runID]?.expectedAgentPIDOriginsByClient[storageKey, default: [:]][pid] = registration.policyID
+            return
+        }
+        if let runID, runPolicyStateByRunID[runID]?.cleanupReceipt?.routeOwner != nil { return }
         var pids = expectedAgentPIDsByClient[storageKey] ?? []
         pids.insert(pid)
         expectedAgentPIDsByClient[storageKey] = pids
@@ -8008,7 +9070,25 @@ actor ServerNetworkManager {
         #endif
     }
 
-    func clearExpectedAgentPID(_ pid: pid_t, for clientName: String, runID: UUID? = nil) {
+    func clearExpectedAgentPID(_ pid: pid_t, for clientName: String, runID: UUID? = nil, registration: MCPRunRoutingCleanupReceipt? = nil) {
+        if let registration {
+            guard registration.runID == runID, registration.managerIdentity == ObjectIdentifier(self),
+                  var state = runPolicyStateByRunID[registration.runID] else { return }
+            let ownsCurrent = ownsRunRegistration(registration)
+            guard ownsCurrent || (registration.routeOwner != nil && state.cleanupReceipt?.routeOwner === registration.routeOwner) else { return }
+            for key in matchingClientKeys(for: clientName, in: Array(state.expectedAgentPIDsByClient.keys)) {
+                guard ownsCurrent || state.expectedAgentPIDOriginsByClient[key]?[pid] == registration.policyID else { continue }
+                state.expectedAgentPIDsByClient[key]?.remove(pid)
+                state.expectedAgentPIDOriginsByClient[key]?.removeValue(forKey: pid)
+                if state.expectedAgentPIDsByClient[key]?.isEmpty == true {
+                    state.expectedAgentPIDsByClient.removeValue(forKey: key)
+                    state.expectedAgentPIDOriginsByClient.removeValue(forKey: key)
+                }
+            }
+            runPolicyStateByRunID[registration.runID] = state
+            return
+        }
+        if let runID, runPolicyStateByRunID[runID]?.cleanupReceipt?.routeOwner != nil { return }
         let keys = matchingClientKeys(for: clientName, in: Array(expectedAgentPIDsByClient.keys))
         guard !keys.isEmpty || runID != nil else { return }
         var removedCount = 0
@@ -8060,11 +9140,20 @@ actor ServerNetworkManager {
     }
 
     private func expectedAgentPIDs(for clientName: String, runID: UUID? = nil) -> Set<pid_t> {
+        func ownedPIDs(_ state: RunConnectionPolicyState) -> Set<pid_t> {
+            guard let receipt = state.cleanupReceipt, receipt.routeOwner != nil, ownsRunRegistration(receipt) else { return [] }
+            let keys = matchingClientKeys(for: clientName, in: Array(state.expectedAgentPIDsByClient.keys))
+            return keys.reduce(into: Set<pid_t>()) { result, key in
+                result.formUnion(state.expectedAgentPIDsByClient[key] ?? [])
+            }
+        }
         if let runID {
+            if let state = runPolicyStateByRunID[runID], state.cleanupReceipt?.routeOwner != nil { return ownedPIDs(state) }
             return expectedAgentPIDsByRunID[runID] ?? []
         }
+        let owned = runPolicyStateByRunID.values.reduce(into: Set<pid_t>()) { result, state in result.formUnion(ownedPIDs(state)) }
         let keys = matchingClientKeys(for: clientName, in: Array(expectedAgentPIDsByClient.keys))
-        return keys.reduce(into: Set<pid_t>()) { partialResult, key in
+        return keys.reduce(into: owned) { partialResult, key in
             partialResult.formUnion(expectedAgentPIDsByClient[key] ?? [])
         }
     }
@@ -8301,6 +9390,7 @@ actor ServerNetworkManager {
         return info.kp_eproc.e_ppid
     }
 
+    @discardableResult
     func installClientConnectionPolicy(
         for clientName: String,
         windowID: Int,
@@ -8315,12 +9405,17 @@ actor ServerNetworkManager {
         taskLabelKind: AgentModelCatalog.TaskLabelKind? = nil,
         allowsAgentExternalControlTools: Bool = false,
         requiresExpectedAgentPID: Bool = false,
-        prunesOnlyAfterSettlement: Bool = false
-    ) async {
+        prunesOnlyAfterSettlement: Bool = false,
+        routingOwner: MCPHostRouteResources? = nil,
+        originatingContextSource: MCPHostRouteResources.ProviderContextSource? = nil,
+        routingWaitGeneration: UUID? = nil,
+        reusingProcess: MCPRunRoutingProcessRegistration? = nil
+    ) async -> MCPRunRoutingCleanupReceipt? {
+        guard originatingContextSource == nil || (routingOwner?.identity.routeID == windowID && runID != nil) else { return nil }
         let storageKey = Self.clientStorageKey(clientName)
         pruneExpiredPolicies(for: clientName)
         let sanitizedRestricted = Self.sanitizedRoutingRestrictedTools(restrictedTools)
-        let policy = ClientConnectionPolicy(
+        var policy = ClientConnectionPolicy(
             id: UUID(),
             windowID: windowID,
             restrictedTools: sanitizedRestricted,
@@ -8344,20 +9439,83 @@ actor ServerNetworkManager {
             "Installing connection policy for client \(clientName) window=\(windowID) grants=\(grantDescription) restricted=\(restrictedDescription) oneShot=\(oneShot) ttl=\(ttl) reason=\(reason ?? "-") role=\(taskLabelKind?.rawValue ?? "-")"
         )
         if let runID {
-            runRoutingAuthorityGenerationByRunID[runID, default: 0] &+= 1
+            let previousGeneration = runRoutingAuthorityGenerationByRunID[runID, default: 0]
+            let providerContextResolver: MCPHostRouteResources.ProviderContextResolver?
+            if let routingOwner {
+                let admission = await routingOwner.admitProviderContext(runID: runID, tabID: tabID, originatingContextSource: originatingContextSource)
+                guard runRoutingAuthorityGenerationByRunID[runID, default: 0] == previousGeneration else { return nil }
+                switch admission {
+                case .compatibility: providerContextResolver = nil
+                case .refused: return nil
+                case let .canonical(resolve): providerContextResolver = resolve
+                }
+            } else {
+                providerContextResolver = nil
+            }
+            // A new attempt can reuse the already-admitted provider connection without
+            // another tools/list. Retain only that exact live route's workspace; a cold,
+            // revoked, pending or differently addressed route still requires admission.
+            let committedConnectionID = purpose == .agentModeRun
+                ? lateCommittedRunRouteCandidate(runID: runID, windowID: windowID, tabID: tabID) : nil
+            let committedWorkspaceID = committedConnectionID.flatMap { cachedModelRunRoute(connectionID: $0)?.workspaceID }
+            let receipt = MCPRunRoutingCleanupReceipt(
+                managerIdentity: ObjectIdentifier(self), policyID: policy.id, runID: runID,
+                routeID: windowID, routingAuthorityGeneration: previousGeneration &+ 1,
+                routingWaitGeneration: routingWaitGeneration, routeOwner: routingOwner,
+                providerContextResolver: providerContextResolver,
+                usesExplicitProviderContext: originatingContextSource != nil
+            )
+            var transferredPIDOrigin: UUID?
+            if purpose == .agentModeRun, let process = reusingProcess, let routingOwner,
+               process.receipt.routeOwner === routingOwner, process.receipt.runID == runID,
+               process.receipt.routeID == windowID, ownsRunRegistration(process.receipt),
+               runPolicyStateByRunID[runID]?.tabID == tabID,
+               revocationFenceGenerationByRunID[runID] != previousGeneration,
+               runPolicyStateByRunID[runID]?.expectedAgentPIDsByClient[storageKey]?.contains(process.pid) == true
+            {
+                let origin = process.receipt
+                transferredPIDOrigin = runPolicyStateByRunID[runID]?.expectedAgentPIDOriginsByClient[storageKey]?[process.pid] ?? origin.policyID
+                if let connectionID = committedConnectionID {
+                    let originalConnection = authoritativeRunRouteActorSnapshot(runID: runID, connectionID: connectionID, windowID: windowID, tabID: tabID)
+                    guard runCleanupOwnershipByConnectionID[connectionID]?.policyID == origin.policyID,
+                          await routingOwner.transferProcessConnection(connectionID, from: origin, to: receipt)
+                    else { return nil }
+                    // The MainActor hop may admit a different policy, disconnect, or clear/replace
+                    // the process registration. Never resurrect a captured PID or its old provenance.
+                    guard ownsRunRegistration(origin), runRoutingAuthorityGenerationByRunID[runID] == previousGeneration,
+                          runPolicyStateByRunID[runID]?.expectedAgentPIDsByClient[storageKey]?.contains(process.pid) == true,
+                          runPolicyStateByRunID[runID]?.expectedAgentPIDOriginsByClient[storageKey]?[process.pid] == transferredPIDOrigin,
+                          authoritativeRunRouteActorSnapshot(runID: runID, connectionID: connectionID, windowID: windowID, tabID: tabID) == originalConnection
+                    else {
+                        await routingOwner.consumeCleanup(receipt)
+                        return nil
+                    }
+                }
+            }
+            runRoutingAuthorityGenerationByRunID[runID] = receipt.routingAuthorityGeneration
             revocationFenceGenerationByRunID.removeValue(forKey: runID)
+            policy.cleanupReceipt = receipt
+            if let connectionID = committedConnectionID, routingOwner == nil || transferredPIDOrigin != nil {
+                runCleanupOwnershipByConnectionID[connectionID] = receipt.mappingOwnership
+            }
             seedRunPolicyState(
                 runID: runID,
                 windowID: windowID,
-                workspaceID: nil,
+                workspaceID: routingOwner == nil || transferredPIDOrigin != nil ? committedWorkspaceID : nil,
                 tabID: tabID,
                 restrictedTools: sanitizedRestricted,
                 additionalTools: additionalTools,
                 purpose: purpose,
                 taskLabelKind: taskLabelKind,
                 allowsAgentExternalControlTools: allowsAgentExternalControlTools,
-                updatedAt: policy.createdAt
+                updatedAt: policy.createdAt,
+                cleanupReceipt: policy.cleanupReceipt,
+                replacesRegistration: true
             )
+            if let originID = transferredPIDOrigin, let process = reusingProcess {
+                runPolicyStateByRunID[runID]?.expectedAgentPIDsByClient[storageKey, default: []].insert(process.pid)
+                runPolicyStateByRunID[runID]?.expectedAgentPIDOriginsByClient[storageKey, default: [:]][process.pid] = originID
+            }
         }
         var queue = pendingPoliciesByClient[storageKey] ?? []
         // Agent-mode runs can enqueue policies frequently (e.g. warmup/send/reconnect loops).
@@ -8434,14 +9592,17 @@ actor ServerNetworkManager {
                 )
             }
         #endif
+        return policy.cleanupReceipt
     }
 
     @discardableResult
     func requireExpectedAgentPIDForPendingPolicy(
         for clientName: String,
         runID: UUID,
-        windowID: Int? = nil
+        windowID: Int? = nil,
+        registration: MCPRunRoutingCleanupReceipt? = nil
     ) -> Bool {
+        guard registration.map({ ownsRunRegistration($0) && $0.runID == runID && (windowID == nil || $0.routeID == windowID) }) ?? true else { return false }
         pruneExpiredPolicies(for: clientName)
         let keys = matchingClientKeys(for: clientName, in: Array(pendingPoliciesByClient.keys))
         var matchedCount = 0
@@ -8776,6 +9937,10 @@ actor ServerNetworkManager {
             }
         }
 
+        func debugExpectedAgentPIDs(for clientName: String, runID: UUID? = nil) -> Set<pid_t> {
+            expectedAgentPIDs(for: clientName, runID: runID)
+        }
+
         func debugRunPolicyState(for runID: UUID) -> (windowID: Int, workspaceID: UUID?, restrictedTools: Set<String>, additionalTools: Set<String>?, purpose: MCPRunPurpose)? {
             guard let cached = runPolicyStateByRunID[runID] else { return nil }
             return (
@@ -8818,6 +9983,16 @@ actor ServerNetworkManager {
             )
         }
 
+        func debugValidateOwnedRouteDispatch(connectionID: UUID, routeID: Int, handle: MCPDomainToolRegistrationHandle, ownerIdentity: ObjectIdentifier) async -> Bool {
+            guard let resolution = connectionCallLimiterResolution(for: connectionID),
+                  let identity = await captureWindowToolDispatchIdentity(windowID: routeID, catalogRegistrationHandle: handle)
+            else { return false }
+            let authorization = toolDispatchAuthorization(connectionID: connectionID, resolution: resolution, windowIdentity: identity, policyAdmissionToken: nil)
+            return await Self.currentConnectionIDTaskLocal.withValue(connectionID) {
+                await validateToolDispatchAuthorization(authorization, expectedWindowID: routeID, expectedServerViewModelIdentity: ownerIdentity)
+            }
+        }
+
         func debugCachedRunID(for connectionID: UUID) -> UUID? {
             runIDByConnectionID[connectionID]
         }
@@ -8826,11 +10001,13 @@ actor ServerNetworkManager {
             connectionID: UUID,
             runID: UUID,
             purpose: MCPRunPurpose = .unknown,
-            windowID: Int? = nil
+            windowID: Int? = nil,
+            registration: MCPRunRoutingCleanupReceipt? = nil
         ) {
-            runIDByConnectionID[connectionID] = runID
+            setConnectionRunID(runID, for: connectionID)
+            runCleanupOwnershipByConnectionID[connectionID] = registration?.mappingOwnership
             if purpose != .unknown || runPurposeByConnection[connectionID] == nil {
-                runPurposeByConnection[connectionID] = purpose
+                setConnectionRunPurpose(purpose, for: connectionID)
             }
             if let windowID {
                 presentationWindowByConnection[connectionID] = windowID
@@ -9130,7 +10307,7 @@ actor ServerNetworkManager {
             private func debugBindingSnapshot(for connectionID: UUID, selectedWindowID: Int?) async -> MCPServerViewModel.ConnectionBindingSnapshot {
                 await MainActor.run {
                     let windows = WindowStatesManager.shared.allWindows
-                    let snapshots = windows.map { $0.mcpServer.connectionBindingSnapshot(forConnection: connectionID) }
+                    let snapshots = windows.map { $0.mcpServer.connectionBindingSnapshot(route: $0.mcpServer.routeResources, forConnection: connectionID) }
                     if let explicit = snapshots.first(where: { $0.bindingKind == .tabContext && $0.explicitlyBound && $0.runID == nil }) {
                         return explicit
                     }
@@ -9194,7 +10371,9 @@ actor ServerNetworkManager {
                         } else {
                             workspace?.name ?? NSNull()
                         }
-                        let workspaceInstanceNumber: Any = window.workspaceInstanceNumber ?? NSNull()
+                        let workspaceInstanceNumber: Any = workspace.flatMap {
+                            window.workspaceInstanceNumber(for: $0.id)
+                        } ?? NSNull()
                         let activeContextID: Any = activeTabID?.uuidString ?? NSNull()
                         let activeContextName: Any = activeTabID.flatMap { window.workspaceManager.composeTabName(with: $0) } ?? NSNull()
                         let repoPaths: [String] = workspace.map { WorkspaceManagerViewModel.loadableRepoPaths(for: $0) } ?? []
@@ -10182,12 +11361,7 @@ actor ServerNetworkManager {
                 }
             ) async -> AsyncLimiter {
                 let limiters = MCPConnectionCallLimiters(
-                    limit: limiterLimit(for: connectionID),
-                    controlLimit: controlLimiterLimit(for: connectionID),
-                    smallReadLimit: smallReadLimiterLimit(for: connectionID),
-                    fileReadLimit: fileReadLimit ?? fileReadLimiterLimit(for: connectionID),
-                    gitReadLimit: gitReadLimiterLimit(for: connectionID),
-                    fileSearchLimit: fileSearchLimiterLimit(for: connectionID),
+                    fileReadLimit: fileReadLimit ?? MCPDomainToolAdmissionLimits.fileReadConnection,
                     idleWaitSleep: idleWaitSleep
                 )
                 callLimiters[connectionID] = limiters
@@ -10218,14 +11392,7 @@ actor ServerNetworkManager {
                 connectionLifecycleGenerationByID[connectionID] = lifecycleGeneration
                 activeConnectionsByClient[clientID, default: []].insert(connectionID)
                 clientIDByConnection[connectionID] = clientID
-                callLimiters[connectionID] = MCPConnectionCallLimiters(
-                    limit: limiterLimit(for: connectionID),
-                    controlLimit: controlLimiterLimit(for: connectionID),
-                    smallReadLimit: smallReadLimiterLimit(for: connectionID),
-                    fileReadLimit: fileReadLimiterLimit(for: connectionID),
-                    gitReadLimit: gitReadLimiterLimit(for: connectionID),
-                    fileSearchLimit: fileSearchLimiterLimit(for: connectionID)
-                )
+                callLimiters[connectionID] = MCPConnectionCallLimiters()
                 connectionStats[connectionID] = ConnectionStats(
                     createdAt: createdAt,
                     totalToolCalls: totalToolCalls,
@@ -10260,6 +11427,14 @@ actor ServerNetworkManager {
                     }
                 }
                 connectionStats.removeValue(forKey: connectionID)
+            }
+
+            func debugSetObservedPeerPIDForTesting(_ peerPID: Int?, connectionID: UUID) {
+                if let peerPID {
+                    bootstrapObservedPeerPIDByConnectionID[connectionID] = peerPID
+                } else {
+                    bootstrapObservedPeerPIDByConnectionID.removeValue(forKey: connectionID)
+                }
             }
 
             func debugDirectAdmissionStateForTesting(connectionID: UUID) -> DebugDirectAdmissionState {
@@ -10547,14 +11722,7 @@ actor ServerNetworkManager {
                 pendingConnections[connectionID] = clientName
                 bindSessionToken(sessionToken, to: connectionID)
                 if callLimiters[connectionID] == nil {
-                    callLimiters[connectionID] = MCPConnectionCallLimiters(
-                        limit: limiterLimit(for: connectionID),
-                        controlLimit: controlLimiterLimit(for: connectionID),
-                        smallReadLimit: smallReadLimiterLimit(for: connectionID),
-                        fileReadLimit: fileReadLimiterLimit(for: connectionID),
-                        gitReadLimit: gitReadLimiterLimit(for: connectionID),
-                        fileSearchLimit: fileSearchLimiterLimit(for: connectionID)
-                    )
+                    callLimiters[connectionID] = MCPConnectionCallLimiters()
                 }
             }
 
@@ -10640,6 +11808,11 @@ actor ServerNetworkManager {
                 _ handler: (@Sendable (UUID, String) async -> Void)?
             ) {
                 debugBeforeToolResultFormattingForTesting = handler
+            }
+
+            /// Existing outer-handler ownership outlives wrapper cleanup and observer suspension.
+            nonisolated func debugHasPendingToolCardObservations(windowID: Int, runID: UUID) -> Bool {
+                toolCardOwnershipLedger.snapshots().contains { $0.key.windowID == windowID && $0.key.runID == runID && !$0.invocationIDs.isEmpty }
             }
 
             func debugSetBeforeToolCompletionObserversForTesting(
@@ -10749,9 +11922,9 @@ actor ServerNetworkManager {
 
         func debugSetAdditionalTools(for connectionID: UUID, additionalTools: Set<String>?) async {
             if let additionalTools {
-                additionalToolsByConnection[connectionID] = additionalTools
+                setConnectionAdditionalTools(additionalTools, for: connectionID)
             } else {
-                additionalToolsByConnection.removeValue(forKey: connectionID)
+                setConnectionAdditionalTools(nil, for: connectionID)
             }
             if connections[connectionID] != nil {
                 await notifyToolListChanged(connectionID: connectionID)
@@ -10783,29 +11956,48 @@ actor ServerNetworkManager {
             }
             let policy = effectivePolicyState(for: connectionID)
             let sessionLinkGrantSnapshot = await liveSessionLinkGrantSnapshot(connectionID: connectionID)
-            let domainPolicy = Self.domainPolicySnapshot(
+            let domainPolicy = MCPToolAdmissionPolicy.clientPolicySnapshot(
                 restricted: policy.restricted,
                 additional: policy.additional.union(
                     sessionLinkGrantSnapshot?.additionalGrants ?? []
                 ),
                 taskLabelKind: policy.taskLabelKind,
                 allowsAgentExternalControlTools: policy.allowsAgentExternalControlTools,
-                hasExactAgentSessionLinkGrant: sessionLinkGrantSnapshot?.hasAnyActiveLink == true
+                hasExactAgentSessionLinkGrant: sessionLinkGrantSnapshot?.hasAnyActiveLink == true,
+                canBecomeOverseer: sessionLinkGrantSnapshot?.canListBecomeOverseer == true,
+                hasActivatedOverseer: sessionLinkGrantSnapshot?.hasActivatedOverseer == true
             )
             let advertisement = await domainHost.advertisedCatalog(
                 MCPDomainCatalogAdvertisementRequest(
                     isGloballyEnabled: isEnabledState,
                     disabledToolNames: disabled,
-                    policy: domainPolicy
+                    policy: domainPolicy,
+                    agentSessionLinkSurface: sessionLinkGrantSnapshot?.toolSurface ?? .full
                 )
             )
             let names = advertisement.definitions.map(\.name).sorted()
             await completeRunCatalogObservation(
                 connectionID: connectionID,
                 initialRouteToken: sessionLinkGrantSnapshot?.routeToken,
-                returnedSessionLinkPresence: names.contains(MCPWindowToolName.agentSessionLink)
+                returnedSessionLinkPresence: names.contains(MCPWindowToolName.agentSessionLink),
+                returnedSurface: expectedSessionLinkCatalogSurface(connectionID: connectionID, snapshot: sessionLinkGrantSnapshot)
             )
             return names
+        }
+
+        /// Exercises the production cache without starting a transport or contacting a provider.
+        func debugCachedToolSchema(
+            definition: MCPDomainToolDefinition,
+            purpose: MCPRunPurpose,
+            surface: AgentSessionLinkToolSurface
+        ) async throws -> Value {
+            let projected = surface.project(definition)
+            return try await cachedSchema(
+                for: projected.name,
+                schema: projected.inputSchema,
+                purpose: purpose,
+                agentSessionLinkSurface: surface
+            )
         }
 
         /// Compatibility helper for tests whose linked endpoints are all outbound observers.
@@ -10829,12 +12021,21 @@ actor ServerNetworkManager {
             runCatalogObservationByRunID[runID]?.projection
         }
 
+        func debugCurrentRunCatalogOfferInputs(for runID: UUID) async -> MCPRunCatalogOfferInputs? {
+            guard let route = await authoritativeRunCatalogRouteToken(for: runID) else { return nil }
+            return await runCatalogOfferInputs(route: route)
+        }
+
         func debugHasRunCatalogState(for runID: UUID) -> Bool {
             runCatalogObservationByRunID[runID] != nil || runCatalogWaitersByRunID[runID] != nil
         }
 
         func debugRunCatalogWaiterCount(for runID: UUID) -> Int {
             runCatalogWaitersByRunID[runID]?.count ?? 0
+        }
+
+        func debugRunRouteChangeWaiterCount(for runID: UUID) -> Int {
+            runRouteChangeWaitersByRunID[runID]?.count ?? 0
         }
 
         func debugPublishRunCatalogObservation(
@@ -10948,14 +12149,11 @@ actor ServerNetworkManager {
         for key in keys {
             guard var queue = pendingPoliciesByClient[key] else { continue }
             let beforeCount = queue.count
-            if let targetRunID = runID, let targetWindow = windowID {
-                queue.removeAll { $0.windowID == targetWindow && $0.runID == targetRunID }
-            } else if let targetRunID = runID {
-                queue.removeAll { $0.runID == targetRunID }
-            } else if let targetWindow = windowID {
-                queue.removeAll { $0.windowID == targetWindow }
-            } else {
-                queue.removeAll()
+            queue.removeAll { policy in
+                guard policy.cleanupReceipt?.routeOwner == nil else { return false }
+                if let runID, policy.runID != runID { return false }
+                if let windowID, policy.windowID != windowID { return false }
+                return true
             }
             removedCount += beforeCount - queue.count
             remainingCount += queue.count
@@ -10992,6 +12190,7 @@ actor ServerNetworkManager {
         windowID: Int,
         runID: UUID
     ) async {
+        guard runPolicyStateByRunID[runID]?.cleanupReceipt?.routeOwner == nil else { return }
         // Any application already past reservation must fail its next ownership check.
         pendingPolicyApplicationIDByRunID.removeValue(forKey: runID)
         await clearClientConnectionPolicy(
@@ -11014,7 +12213,7 @@ actor ServerNetworkManager {
 
     func setRestrictedTools(for connectionID: UUID, tools: Set<String>) async {
         let sanitized = Self.sanitizedRoutingRestrictedTools(tools)
-        restrictedToolsByConnection[connectionID] = sanitized
+        setConnectionRestrictedTools(sanitized, for: connectionID)
         if connections[connectionID] != nil {
             await notifyToolListChanged(connectionID: connectionID)
         }
@@ -11025,16 +12224,16 @@ actor ServerNetworkManager {
         guard !sanitized.isEmpty else { return }
         var existing = restrictedToolsByConnection[connectionID] ?? []
         existing.formUnion(sanitized)
-        restrictedToolsByConnection[connectionID] = existing
+        setConnectionRestrictedTools(existing, for: connectionID)
         if connections[connectionID] != nil {
             await notifyToolListChanged(connectionID: connectionID)
         }
     }
 
     func clearRestrictedTools(for connectionID: UUID) async {
-        if restrictedToolsByConnection.removeValue(forKey: connectionID) != nil,
-           connections[connectionID] != nil
-        {
+        let hadRestrictions = restrictedToolsByConnection[connectionID] != nil
+        setConnectionRestrictedTools(nil, for: connectionID)
+        if hadRestrictions, connections[connectionID] != nil {
             await notifyToolListChanged(connectionID: connectionID)
         }
     }
@@ -11065,19 +12264,11 @@ actor ServerNetworkManager {
         #endif
         guard let mgr = connections[connectionID] else { return }
         if let standardProgressState {
-            switch standardProgressState {
-            case let .domain(handle):
-                await domainHost.sendRequestProgress(
-                    handle,
-                    through: mgr,
-                    message: "\(tool) [\(stage)]: \(message)"
-                )
-            case let .direct(state):
-                await state.send(
-                    through: mgr,
-                    message: "\(tool) [\(stage)]: \(message)"
-                )
-            }
+            await domainHost.sendRequestProgress(
+                standardProgressState,
+                through: mgr,
+                message: "\(tool) [\(stage)]: \(message)"
+            )
         } else if supportsRepoPromptControl {
             await mgr.sendProgress(tool: tool, kind: kind, stage: stage, message: message)
         }
@@ -11114,6 +12305,40 @@ actor ServerNetworkManager {
         }
     }
 
+    #if DEBUG
+        private(set) var debugCatalogHydrationWorkCount = 0
+        /// Controlled returned-catalog fixture only; no product advertisement or registration.
+        private var debugReturnedCatalogToolsForTesting: (@Sendable ([MCP.Tool], Bool) -> [MCP.Tool])?
+        func debugSetReturnedCatalogToolsForTesting(_ shape: (@Sendable ([MCP.Tool], Bool) -> [MCP.Tool])?) {
+            debugReturnedCatalogToolsForTesting = shape
+        }
+
+        private var debugCatalogOfferRouteForTesting: (@Sendable (AgentSessionLinkRunCatalogRouteToken?) -> AgentSessionLinkRunCatalogRouteToken?)?
+
+        func debugSetCatalogOfferRouteForTesting(_ transform: (@Sendable (AgentSessionLinkRunCatalogRouteToken?) -> AgentSessionLinkRunCatalogRouteToken?)?) {
+            debugCatalogOfferRouteForTesting = transform
+        }
+
+        private var debugAfterExpectedCatalogSurfaceForTesting: (@Sendable () async -> Void)?
+        private var debugAfterBecomeOverseerProofRegistrationForTesting: (
+            @Sendable (UUID, DomainAgentSessionLinkEndpointIdentity) async -> Void
+        )?
+
+        func debugSetAfterBecomeOverseerProofRegistrationForTesting(
+            _ hook: (@Sendable (UUID, DomainAgentSessionLinkEndpointIdentity) async -> Void)?
+        ) {
+            debugAfterBecomeOverseerProofRegistrationForTesting = hook
+        }
+
+        func debugSetAfterLegacyCleanupWaiterCapture(_ hook: (@Sendable (UUID) async -> Void)?) {
+            debugAfterLegacyCleanupWaiterCapture = hook
+        }
+
+        func debugSetAfterExpectedCatalogSurfaceForTesting(_ hook: (@Sendable () async -> Void)?) {
+            debugAfterExpectedCatalogSurfaceForTesting = hook
+        }
+    #endif
+
     @discardableResult
     private func hydratePersistedAgentModePolicyForConnectionIfNeeded(
         connectionID: UUID,
@@ -11126,6 +12351,9 @@ actor ServerNetworkManager {
             return false
         }
 
+        #if DEBUG
+            debugCatalogHydrationWorkCount += 1
+        #endif
         guard let clientName = clientIdentifier(forConnection: connectionID) else { return false }
         let sessionKey = connections[connectionID]?.capabilityToken ?? capabilityTokenByConnection[connectionID]
         if let liveAffinity = preferredLiveRunAffinity(for: clientName, sessionKey: sessionKey) {
@@ -11304,9 +12532,14 @@ actor ServerNetworkManager {
         requireRunRouting: Bool = true,
         expectedLifecycleGeneration: UInt64? = nil
     ) async -> PendingPolicyApplicationOutcome {
-        if let reservedEntry = oldestReservedPendingPolicyEntry(for: clientName),
-           canConsumePendingPolicy(reservedEntry.policy, clientName: clientName, clientPid: clientPid)
-        {
+        let initialSessionKey = connections[connectionID]?.capabilityToken ?? capabilityTokenByConnection[connectionID]
+        let initialRunID = runIDByConnectionID[connectionID]
+            ?? preferredLiveRunAffinity(for: clientName, sessionKey: initialSessionKey)?.runID
+        if let reservedEntry = oldestPendingPolicyEntry(for: clientName, where: {
+            $0.reservationConnectionID != nil
+                && (initialRunID == nil || $0.runID == initialRunID)
+                && canConsumePendingPolicy($0, clientName: clientName, clientPid: clientPid)
+        }) {
             mcpPolicyLog(
                 "pending policy route installation already reserved client=\(clientName) connection=\(connectionID) reservedConnection=\(reservedEntry.policy.reservationConnectionID?.uuidString ?? "nil") runID=\(reservedEntry.policy.runID?.uuidString ?? "nil")"
             )
@@ -11425,16 +12658,44 @@ actor ServerNetworkManager {
             #endif
         }
 
-        let hasPIDGatedPolicy = hasPIDGatedPendingPolicy(for: clientName)
-        let matchedQueueEntry = if hasPIDGatedPolicy {
-            oldestPIDGatedPendingPolicyEntry(for: clientName, matching: clientPid ?? -1)
-        } else {
-            oldestPendingPolicyEntry(for: clientName) { policy in
-                policy.reservationConnectionID == nil
-                    && canConsumePendingPolicy(policy, clientName: clientName, clientPid: clientPid)
-            }
+        // A PID proves ancestry, not which run a shared provider process is serving.
+        // Prefer the exact connection/token binding before selecting a pending policy;
+        // never assign an unbound peer to an arbitrary run by FIFO.
+        let boundRunID = await runIDForConnection(connectionID)
+        let sessionKey = connections[connectionID]?.capabilityToken ?? capabilityTokenByConnection[connectionID]
+        let liveAffinity = preferredLiveRunAffinity(for: clientName, sessionKey: sessionKey)
+        if let boundRunID, let liveAffinity, boundRunID != liveAffinity.runID {
+            return .rejected(runID: boundRunID, reason: "session_token_bound_to_other_run")
         }
+        let exactRunID = boundRunID ?? liveAffinity?.runID
+        let hasPIDGatedPolicy = hasPIDGatedPendingPolicy(for: clientName)
+        let eligible: (ClientConnectionPolicy) -> Bool = { policy in
+            policy.reservationConnectionID == nil
+                && (!hasPIDGatedPolicy || policy.requiresExpectedAgentPID)
+                && self.canConsumePendingPolicy(policy, clientName: clientName, clientPid: clientPid)
+                && (exactRunID == nil || policy.runID == exactRunID)
+        }
+        if exactRunID == nil,
+           let first = oldestPendingPolicyEntry(for: clientName, where: eligible),
+           first.policy.purpose == .agentModeRun, let firstRunID = first.policy.runID,
+           oldestPendingPolicyEntry(for: clientName, where: {
+               eligible($0) && $0.runID != nil && $0.runID != firstRunID
+           }) != nil || admittedPolicyRunIDs.contains(where: { otherRunID in
+               otherRunID != firstRunID
+                   && runPolicyStateByRunID[otherRunID]?.purpose == .agentModeRun
+                   && clientPid.map {
+                       isExpectedAgentDescendant(clientName: clientName, clientPid: $0, runID: otherRunID) == true
+                   } == true
+           })
+        {
+            return .rejected(runID: nil, reason: "ambiguous_run_policy")
+        }
+        let matchedQueueEntry = oldestPendingPolicyEntry(for: clientName, where: eligible)
         guard let matchedQueueEntry else {
+            if liveAffinity != nil {
+                await applyRoutingFallback(clientName: clientName, connectionID: connectionID, clientPid: clientPid)
+                return .fallback
+            }
             #if DEBUG
                 debugPolicyDiagnostic("pendingPolicyMiss", connectionID: connectionID, extra: [
                     "clientName": clientName,
@@ -11459,8 +12720,6 @@ actor ServerNetworkManager {
             await applyRoutingFallback(clientName: clientName, connectionID: connectionID, clientPid: clientPid)
             return .fallback
         }
-        let sessionKey = connections[connectionID]?.capabilityToken ?? capabilityTokenByConnection[connectionID]
-        let liveAffinity = preferredLiveRunAffinity(for: clientName, sessionKey: sessionKey)
         var queue = pendingPoliciesByClient[matchedQueueEntry.key] ?? []
         mcpRoutingLog("Applying FIFO policy client=\(clientName) matchedKey=\(matchedQueueEntry.key) connectionID=\(connectionID) queueLength=\(queue.count) policyWindow=\(matchedQueueEntry.policy.windowID)")
         let policy: ClientConnectionPolicy
@@ -11533,15 +12792,57 @@ actor ServerNetworkManager {
             return .rejected(runID: policyRunID, reason: "session_token_bound_to_other_run")
         }
 
+        if let receipt = policy.cleanupReceipt, receipt.routeOwner != nil,
+           !ownsRunRegistration(receipt) || runRoutingAuthorityGenerationByRunID[receipt.runID] != receipt.routingAuthorityGeneration
+        {
+            if policy.oneShot {
+                _ = rollbackOneShotPendingPolicyReservation(id: policy.id, key: matchedQueueEntry.key, connectionID: connectionID)
+            }
+            return .rejected(runID: policy.runID, reason: "stale_connection")
+        }
+        let pendingPolicyApplicationID = UUID()
+        let routingAuthorityGeneration = policy.runID.map {
+            runRoutingAuthorityGenerationByRunID[$0, default: 0]
+        }
+        pendingPolicyApplicationIDByConnectionID[connectionID] = pendingPolicyApplicationID
+        if let runID = policy.runID {
+            pendingPolicyApplicationIDByRunID[runID] = pendingPolicyApplicationID
+        }
+
+        // Capture readiness ownership before any application await. A restarted process may
+        // acquire a new waiter for this same run while this application's tail is suspended.
+        let routingWaitGeneration: UUID? = if let receipt = policy.cleanupReceipt, receipt.routeOwner != nil {
+            receipt.routingWaitGeneration
+        } else if requireRunRouting, let runID = policy.runID {
+            await MCPRoutingWaiter.generation(runID: runID)
+        } else {
+            nil
+        }
+
+        guard isPendingPolicyApplicationOwner(
+            pendingPolicyApplicationID,
+            connectionID: connectionID,
+            runID: policy.runID,
+            routingAuthorityGeneration: routingAuthorityGeneration
+        ) else {
+            if policy.oneShot {
+                _ = rollbackOneShotPendingPolicyReservation(
+                    id: policy.id, key: matchedQueueEntry.key, connectionID: connectionID
+                )
+            }
+            finishPendingPolicyApplication(pendingPolicyApplicationID, connectionID: connectionID, runID: policy.runID)
+            return .rejected(runID: policy.runID, reason: "stale_connection")
+        }
+
         // This is the authoritative child-observation boundary: the connection has
         // matched and reserved the exact run-owned name/PID policy and passed existing
         // run-affinity checks, but run-route installation has not started. Observation
         // remains sticky if a later route installation is rolled back.
-        if requireRunRouting, let runID = policy.runID {
+        if requireRunRouting, let runID = policy.runID, let routingWaitGeneration {
             #if DEBUG
                 await debugSuspendPendingPolicyObservationIfNeeded()
             #endif
-            let wasFirstObservation = await MCPRoutingWaiter.notifyConnectionObserved(runID: runID)
+            let wasFirstObservation = await MCPRoutingWaiter.notifyConnectionObserved(runID: runID, generation: routingWaitGeneration)
             #if DEBUG
                 if wasFirstObservation {
                     debugRecordRunRoutingEvent(
@@ -11558,6 +12859,21 @@ actor ServerNetworkManager {
             #endif
         }
 
+        guard isPendingPolicyApplicationOwner(
+            pendingPolicyApplicationID,
+            connectionID: connectionID,
+            runID: policy.runID,
+            routingAuthorityGeneration: routingAuthorityGeneration
+        ) else {
+            if policy.oneShot {
+                _ = rollbackOneShotPendingPolicyReservation(
+                    id: policy.id, key: matchedQueueEntry.key, connectionID: connectionID
+                )
+            }
+            finishPendingPolicyApplication(pendingPolicyApplicationID, connectionID: connectionID, runID: policy.runID)
+            return .rejected(runID: policy.runID, reason: "stale_connection")
+        }
+
         let restorePoint = PendingPolicyRestorePoint(
             restrictedTools: restrictedToolsByConnection[connectionID],
             additionalTools: additionalToolsByConnection[connectionID],
@@ -11565,35 +12881,28 @@ actor ServerNetworkManager {
             windowID: presentationWindowByConnection[connectionID],
             windowAssignment: resolvedPresentationWindowByConnection[connectionID],
             runID: runIDByConnectionID[connectionID],
+            runCleanupOwnership: runCleanupOwnershipByConnectionID[connectionID],
             wasPreassigned: preassignedConnections.contains(connectionID),
             wasRunAdmitted: policy.runID.map { admittedPolicyRunIDs.contains($0) } ?? false,
             runPolicyState: policy.runID.flatMap { runPolicyStateByRunID[$0] },
             runWindowID: policy.runID.flatMap { presentationWindowByRun[$0] }
         )
-        let pendingPolicyApplicationID = UUID()
-        let routingAuthorityGeneration = policy.runID.map {
-            runRoutingAuthorityGenerationByRunID[$0, default: 0]
-        }
-        pendingPolicyApplicationIDByConnectionID[connectionID] = pendingPolicyApplicationID
-        if let runID = policy.runID {
-            pendingPolicyApplicationIDByRunID[runID] = pendingPolicyApplicationID
-        }
-
         // Stage the complete policy before registering the run mapping. The mapping
         // signals MCPRoutingWaiter, so restrictions and run identity must already be
         // visible before the bootstrap gate can be released.
-        restrictedToolsByConnection[connectionID] = policy.restrictedTools
-        preassignedConnections.insert(connectionID)
-        runPurposeByConnection[connectionID] = policy.purpose
+        setConnectionRestrictedTools(policy.restrictedTools, for: connectionID)
+        setConnectionPreassigned(true, for: connectionID)
+        setConnectionRunPurpose(policy.purpose, for: connectionID)
         cacheRunPolicyStateIfNeeded(policy)
         if let runID = policy.runID {
             admittedPolicyRunIDs.insert(runID)
-            runIDByConnectionID[connectionID] = runID
+            setConnectionRunID(runID, for: connectionID)
+            runCleanupOwnershipByConnectionID[connectionID] = policy.cleanupReceipt?.mappingOwnership
         }
         if let additional = policy.additionalTools {
-            additionalToolsByConnection[connectionID] = additional
+            setConnectionAdditionalTools(additional, for: connectionID)
         } else {
-            additionalToolsByConnection.removeValue(forKey: connectionID)
+            setConnectionAdditionalTools(nil, for: connectionID)
         }
         presentationWindowByConnection[connectionID] = policy.windowID
         resolvedPresentationWindowByConnection[connectionID] = policy.windowID
@@ -11627,6 +12936,7 @@ actor ServerNetworkManager {
                 connectionID: connectionID,
                 restorePoint: restorePoint,
                 applicationID: pendingPolicyApplicationID,
+                routingWaitGeneration: routingWaitGeneration,
                 signalRoutingFailure: false
             )
             return .rejected(runID: policy.runID, reason: "stale_connection")
@@ -11635,7 +12945,22 @@ actor ServerNetworkManager {
         var pendingPolicyRunIDMappingToken: MCPServerViewModel.PendingPolicyRunIDMappingToken?
         if requireRunRouting, let runID = policy.runID {
             let routed: Bool
-            if let tabID = policy.tabID {
+            if let receipt = policy.cleanupReceipt, let routeOwner = receipt.routeOwner {
+                let installation = await routeOwner.installPendingPolicy(
+                    receipt, connectionID: connectionID, clientName: clientName, tabID: policy.tabID
+                )
+                pendingPolicyRunIDMappingToken = installation?.token
+                routed = installation != nil && ownsRunRegistration(receipt)
+                if routed, let installation, let cached = runPolicyStateByRunID[runID] {
+                    seedRunPolicyState(
+                        runID: runID, windowID: policy.windowID, workspaceID: installation.workspaceID,
+                        tabID: installation.tabID ?? policy.tabID, restrictedTools: cached.restrictedTools,
+                        additionalTools: cached.additionalTools, purpose: cached.purpose,
+                        taskLabelKind: cached.taskLabelKind, allowsAgentExternalControlTools: cached.allowsAgentExternalControlTools,
+                        updatedAt: Date(), cleanupReceipt: receipt
+                    )
+                }
+            } else if let tabID = policy.tabID {
                 mcpRoutingLog("Policy includes tab context - installing for tab=\(tabID) run=\(runID)")
                 let installation = await installTabContextFromPolicy(
                     clientID: connectionID.uuidString,
@@ -11680,6 +13005,7 @@ actor ServerNetworkManager {
                     connectionID: connectionID,
                     restorePoint: restorePoint,
                     applicationID: pendingPolicyApplicationID,
+                    routingWaitGeneration: routingWaitGeneration,
                     pendingPolicyRunIDMappingToken: pendingPolicyRunIDMappingToken
                 )
                 return .rejected(
@@ -11693,15 +13019,20 @@ actor ServerNetworkManager {
             #endif
 
             let routeMappingToken = pendingPolicyRunIDMappingToken
-            let routeMappingIsCurrent = await MainActor.run {
-                routeMappingToken.map { token in
-                    guard let window = WindowStatesManager.shared.window(withID: policy.windowID) else {
-                        return false
-                    }
-                    return window.mcpServer.isCurrentPendingPolicyRunIDMapping(token)
-                } ?? true
+            let routeMappingIsCurrent: Bool = if let token = routeMappingToken, let receipt = policy.cleanupReceipt, let routeOwner = receipt.routeOwner {
+                await routeOwner.canCommitPendingPolicy(receipt, token: token)
+            } else {
+                await MainActor.run {
+                    routeMappingToken.map { token in
+                        guard let window = WindowStatesManager.shared.window(withID: policy.windowID) else {
+                            return false
+                        }
+                        return window.mcpServer.isCurrentPendingPolicyRunIDMapping(route: window.mcpServer.routeResources, token)
+                    } ?? true
+                }
             }
             guard routeMappingIsCurrent,
+                  (policy.cleanupReceipt.map { $0.routeOwner == nil || ownsRunRegistration($0) } ?? true),
                   isPendingPolicyApplicationOwner(
                       pendingPolicyApplicationID,
                       connectionID: connectionID,
@@ -11727,6 +13058,7 @@ actor ServerNetworkManager {
                     connectionID: connectionID,
                     restorePoint: restorePoint,
                     applicationID: pendingPolicyApplicationID,
+                    routingWaitGeneration: routingWaitGeneration,
                     pendingPolicyRunIDMappingToken: pendingPolicyRunIDMappingToken,
                     signalRoutingFailure: false
                 )
@@ -11747,6 +13079,7 @@ actor ServerNetworkManager {
                 connectionID: connectionID,
                 restorePoint: restorePoint,
                 applicationID: pendingPolicyApplicationID,
+                routingWaitGeneration: routingWaitGeneration,
                 pendingPolicyRunIDMappingToken: pendingPolicyRunIDMappingToken
             )
             return .rejected(runID: policy.runID, reason: "policy_removed")
@@ -11759,19 +13092,61 @@ actor ServerNetworkManager {
             )
         }
 
+        // Catalog publication crosses actors after one-shot consumption. Revocation or a
+        // successor install during that await must also fence this completion tail.
+        let finalRouteIsCurrent: Bool = if let token = pendingPolicyRunIDMappingToken, token.validateProviderCarrier != nil,
+                                           let receipt = policy.cleanupReceipt, let routeOwner = receipt.routeOwner
+        {
+            await routeOwner.canCommitPendingPolicy(receipt, token: token)
+        } else {
+            true
+        }
+        guard finalRouteIsCurrent, isPendingPolicyApplicationOwner(
+            pendingPolicyApplicationID,
+            connectionID: connectionID,
+            runID: policy.runID,
+            routingAuthorityGeneration: routingAuthorityGeneration
+        ),
+            isPendingPolicyApplicationCurrent(
+                connectionID: connectionID,
+                clientName: clientName,
+                expectedLifecycleGeneration: expectedLifecycleGeneration
+            )
+        else {
+            await rollbackPendingPolicyApplication(
+                policy,
+                clientName: clientName,
+                connectionID: connectionID,
+                restorePoint: restorePoint,
+                applicationID: pendingPolicyApplicationID,
+                routingWaitGeneration: routingWaitGeneration,
+                pendingPolicyRunIDMappingToken: pendingPolicyRunIDMappingToken,
+                signalRoutingFailure: false
+            )
+            return .rejected(runID: policy.runID, reason: "stale_connection")
+        }
+
         finishPendingPolicyApplication(
             pendingPolicyApplicationID,
             connectionID: connectionID,
             runID: policy.runID
         )
+        if let runID = policy.runID {
+            // The run's route is committed here; wake any bounded route waiter for it.
+            signalRunRouteChanged(runID: runID)
+        }
         if let pendingPolicyRunIDMappingToken {
             schedulePendingPolicyConnectionReplacement(
                 pendingPolicyRunIDMappingToken,
-                windowID: policy.windowID
+                windowID: policy.windowID,
+                registration: policy.cleanupReceipt
             )
         }
-        if requireRunRouting, let runID = policy.runID {
-            await MCPRoutingWaiter.notifyRouted(runID: runID)
+        if requireRunRouting, let runID = policy.runID, let routingWaitGeneration {
+            await MCPRoutingWaiter.notifyRouted(runID: runID, generation: routingWaitGeneration)
+        }
+        if let receipt = policy.cleanupReceipt, receipt.routeOwner != nil, !ownsRunRegistration(receipt) {
+            return .rejected(runID: policy.runID, reason: "stale_connection")
         }
 
         let grantDescription = Self.describeGrantedTools(restricted: policy.restrictedTools)
@@ -11833,7 +13208,16 @@ actor ServerNetworkManager {
         mcpRoutingLog("Set window mapping connectionID=\(connectionID) → window=\(policy.windowID)")
 
         await updateRoutingRecordForConnection(connectionID, clientID: clientName)
+        if let receipt = policy.cleanupReceipt, receipt.routeOwner != nil, !ownsRunRegistration(receipt) {
+            return .rejected(runID: policy.runID, reason: "stale_connection")
+        }
         await notifyToolListChanged(connectionID: connectionID)
+        if let receipt = policy.cleanupReceipt, receipt.routeOwner != nil, !ownsRunRegistration(receipt) {
+            return .rejected(runID: policy.runID, reason: "stale_connection")
+        }
+        if let runID = policy.runID {
+            signalRunRouteChanged(runID: runID)
+        }
         return .applied(runID: policy.runID)
     }
 
@@ -11871,31 +13255,41 @@ actor ServerNetworkManager {
         connectionID: UUID,
         restorePoint: PendingPolicyRestorePoint,
         applicationID: UUID,
+        routingWaitGeneration: UUID? = nil,
         pendingPolicyRunIDMappingToken: MCPServerViewModel.PendingPolicyRunIDMappingToken? = nil,
         signalRoutingFailure: Bool = true
     ) async {
         var mappingRollbackResult: MCPServerViewModel.PendingPolicyRunIDMappingRollbackResult?
         if let runID = policy.runID {
             mappingRollbackResult = await MainActor.run {
+                if let receipt = policy.cleanupReceipt, let routeOwner = receipt.routeOwner {
+                    guard let pendingPolicyRunIDMappingToken else { return nil }
+                    return routeOwner.rollbackPendingPolicy(receipt, token: pendingPolicyRunIDMappingToken, clientName: clientName)
+                }
                 guard let window = WindowStatesManager.shared.window(withID: policy.windowID) else { return nil }
                 if let pendingPolicyRunIDMappingToken {
                     return window.mcpServer.rollbackPendingPolicyRunIDMapping(
+                        route: window.mcpServer.routeResources,
                         pendingPolicyRunIDMappingToken,
                         clientName: clientName,
                         windowID: policy.windowID,
-                        signalRoutingFailure: signalRoutingFailure
+                        signalRoutingFailure: signalRoutingFailure && routingWaitGeneration != nil,
+                        routingWaitGeneration: routingWaitGeneration
                     )
                 }
                 window.mcpServer.removeTabContext(
+                    route: window.mcpServer.routeResources,
                     forConnectionID: connectionID,
                     clientName: clientName,
                     windowID: policy.windowID,
                     runID: runID
                 )
                 window.mcpServer.cleanupRunIDMapping(
+                    route: window.mcpServer.routeResources,
                     runID: runID,
                     connectionID: connectionID,
-                    signalRoutingFailure: signalRoutingFailure
+                    signalRoutingFailure: signalRoutingFailure && routingWaitGeneration != nil,
+                    routingWaitGeneration: routingWaitGeneration
                 )
                 return .restored
             }
@@ -11948,19 +13342,19 @@ actor ServerNetworkManager {
     ) {
         if restoreConnectionScopedState {
             if let restrictedTools = restorePoint.restrictedTools {
-                restrictedToolsByConnection[connectionID] = restrictedTools
+                setConnectionRestrictedTools(restrictedTools, for: connectionID)
             } else {
-                restrictedToolsByConnection.removeValue(forKey: connectionID)
+                setConnectionRestrictedTools(nil, for: connectionID)
             }
             if let additionalTools = restorePoint.additionalTools {
-                additionalToolsByConnection[connectionID] = additionalTools
+                setConnectionAdditionalTools(additionalTools, for: connectionID)
             } else {
-                additionalToolsByConnection.removeValue(forKey: connectionID)
+                setConnectionAdditionalTools(nil, for: connectionID)
             }
             if let runPurpose = restorePoint.runPurpose {
-                runPurposeByConnection[connectionID] = runPurpose
+                setConnectionRunPurpose(runPurpose, for: connectionID)
             } else {
-                runPurposeByConnection.removeValue(forKey: connectionID)
+                setConnectionRunPurpose(nil, for: connectionID)
             }
             if let windowID = restorePoint.windowID {
                 presentationWindowByConnection[connectionID] = windowID
@@ -11972,30 +13366,32 @@ actor ServerNetworkManager {
             } else {
                 resolvedPresentationWindowByConnection.removeValue(forKey: connectionID)
             }
-            if let runID = restorePoint.runID {
-                runIDByConnectionID[connectionID] = runID
+            if let runID = restorePoint.runID, restorePoint.runCleanupOwnership?.isConsumed != true {
+                setConnectionRunID(runID, for: connectionID)
             } else {
-                runIDByConnectionID.removeValue(forKey: connectionID)
+                setConnectionRunID(nil, for: connectionID)
             }
+            runCleanupOwnershipByConnectionID[connectionID] = restorePoint.runCleanupOwnership?.isConsumed == true ? nil : restorePoint.runCleanupOwnership
             if restorePoint.wasPreassigned {
-                preassignedConnections.insert(connectionID)
+                setConnectionPreassigned(true, for: connectionID)
             } else {
-                preassignedConnections.remove(connectionID)
+                setConnectionPreassigned(false, for: connectionID)
             }
         }
 
         guard restoreRunScopedState, let policyRunID else { return }
-        if restorePoint.wasRunAdmitted {
+        let registrationWasRetired = restorePoint.runPolicyState?.cleanupReceipt?.isConsumed == true
+        if restorePoint.wasRunAdmitted, !registrationWasRetired {
             admittedPolicyRunIDs.insert(policyRunID)
         } else {
             admittedPolicyRunIDs.remove(policyRunID)
         }
-        if let runPolicyState = restorePoint.runPolicyState {
-            runPolicyStateByRunID[policyRunID] = runPolicyState
+        if let runPolicyState = restorePoint.runPolicyState, !registrationWasRetired {
+            setRunPolicyState(runPolicyState, for: policyRunID)
         } else {
             runPolicyStateByRunID.removeValue(forKey: policyRunID)
         }
-        if let runWindowID = restorePoint.runWindowID {
+        if let runWindowID = restorePoint.runWindowID, !registrationWasRetired {
             presentationWindowByRun[policyRunID] = runWindowID
         } else {
             presentationWindowByRun.removeValue(forKey: policyRunID)
@@ -12028,6 +13424,7 @@ actor ServerNetworkManager {
                 return nil
             }
             let replacementToken = windowState.mcpServer.installTabContext(
+                route: windowState.mcpServer.routeResources,
                 clientID: clientID,
                 clientName: clientName,
                 windowID: windowID,
@@ -12077,6 +13474,14 @@ actor ServerNetworkManager {
         else {
             return false
         }
+        if let receipt = cached.cleanupReceipt, let routeOwner = receipt.routeOwner {
+            guard ownsRunRegistration(receipt), receipt.routeID == windowID else { return false }
+            let bound = await MainActor.run {
+                routeOwner.runRouteBindings.hasCurrentMapping(runID: runID, connectionID: connectionID, expectedTabID: tabID)
+                    && routeOwner.runRouteBindings.cleanupOwnership(for: connectionID)?.policyID == receipt.policyID
+            }
+            return bound && ownsRunRegistration(receipt)
+        }
         let resolvedClientName = clientName ?? clientIdentifier(forConnection: connectionID)
         do {
             let bindingResult = try await MainActor.run { () throws -> (didBind: Bool, workspaceID: UUID?) in
@@ -12084,8 +13489,8 @@ actor ServerNetworkManager {
                     throw MCPError.invalidParams("Window \(windowID) not found")
                 }
                 // Fast path: already bound to this exact tab+run in this window.
-                let alreadyBoundTab = windowState.mcpServer.boundTabID(forConnection: connectionID) == tabID
-                let alreadyBoundRun = windowState.mcpServer.connectionIDToRunID[connectionID] == runID
+                let alreadyBoundTab = windowState.mcpServer.boundTabID(route: windowState.mcpServer.routeResources, forConnection: connectionID) == tabID
+                let alreadyBoundRun = windowState.mcpServer.runRouteBindings.connectionIDToRunID[connectionID] == runID
                 if alreadyBoundTab, alreadyBoundRun {
                     return (false, cached.workspaceID)
                 }
@@ -12094,6 +13499,7 @@ actor ServerNetworkManager {
                     throw MCPError.invalidParams("Tab \(tabID) not found in any workspace for window \(windowID)")
                 }
                 try windowState.mcpServer.bindTabForConnection(
+                    route: windowState.mcpServer.routeResources,
                     connectionID: connectionID,
                     clientName: resolvedClientName,
                     tabID: tabID,
@@ -12205,6 +13611,7 @@ actor ServerNetworkManager {
         // ------------------------------------------------------------------
         await server.withMethodHandler(ListTools.self) { [weak self] _ in
             guard let self else { return ListTools.Result(tools: []) }
+            let catalogStartRevision = await runCatalogProjectionRevision
 
             connectionLog("Handling ListTools request for \(connectionID)")
             let clientIdentifier = await clientIdentifier(forConnection: connectionID)
@@ -12234,19 +13641,53 @@ actor ServerNetworkManager {
                 reason: "tools/list"
             )
 
-            let disabled = await MainActor.run {
-                ToolAvailabilityStore.shared.effectiveDisabledTools
+            let offerRunID = await runIDByConnectionID[connectionID]
+            let resolvedOfferRoute: AgentSessionLinkRunCatalogRouteToken? = if let offerRunID {
+                await authoritativeRunCatalogRouteToken(for: offerRunID)
+            } else {
+                nil
             }
-            let policy = await effectivePolicyState(for: connectionID)
+            #if DEBUG
+                let offerRoute: AgentSessionLinkRunCatalogRouteToken? = if let transform = await debugCatalogOfferRouteForTesting {
+                    transform(resolvedOfferRoute)
+                } else {
+                    resolvedOfferRoute
+                }
+            #else
+                let offerRoute = resolvedOfferRoute
+            #endif
+            let offerInputs: MCPRunCatalogOfferInputs? = if let offerRoute {
+                await runCatalogOfferInputs(route: offerRoute)
+            } else {
+                nil
+            }
+            let (disabled, scopeExpiry) = await MainActor.run {
+                (
+                    ToolAvailabilityStore.shared.effectiveDisabledTools,
+                    offerRoute.flatMap {
+                        AgentSessionLinkRuntimeBridge.shared.delegationScopes.catalogOfferExpiresAt(grantedTo: $0.observerEndpoint.sessionID)
+                    }
+                )
+            }
+            let linkExpiry: Date? = if let endpoint = offerRoute?.observerEndpoint {
+                await AppDomainRuntimeComposition.shared.runtime.agentSessionLinkAuthority.catalogConsentExpiresAt(endpoint: endpoint)
+            } else {
+                nil
+            }
+            let offerExpiresAt = [scopeExpiry, linkExpiry].compactMap(\.self).min()
+            // Sample expiry and revision barriers before any grant/role facts used for shaping.
             let sessionLinkGrantSnapshot = await liveSessionLinkGrantSnapshot(connectionID: connectionID)
-            let domainPolicy = await Self.domainPolicySnapshot(
+            let policy = await effectivePolicyState(for: connectionID)
+            let domainPolicy = MCPToolAdmissionPolicy.clientPolicySnapshot(
                 restricted: policy.restricted,
                 additional: policy.additional.union(
                     sessionLinkGrantSnapshot?.additionalGrants ?? []
                 ),
                 taskLabelKind: policy.taskLabelKind,
                 allowsAgentExternalControlTools: policy.allowsAgentExternalControlTools,
-                hasExactAgentSessionLinkGrant: sessionLinkGrantSnapshot?.hasAnyActiveLink == true
+                hasExactAgentSessionLinkGrant: sessionLinkGrantSnapshot?.hasAnyActiveLink == true,
+                canBecomeOverseer: sessionLinkGrantSnapshot?.canListBecomeOverseer == true,
+                hasActivatedOverseer: sessionLinkGrantSnapshot?.hasActivatedOverseer == true
             )
             // The domain host owns canonical filtering; this app shell retains only
             // purpose-specific schema/description and client annotation projection.
@@ -12254,7 +13695,8 @@ actor ServerNetworkManager {
                 MCPDomainCatalogAdvertisementRequest(
                     isGloballyEnabled: isEnabledState,
                     disabledToolNames: disabled,
-                    policy: domainPolicy
+                    policy: domainPolicy,
+                    agentSessionLinkSurface: sessionLinkGrantSnapshot?.toolSurface ?? .full
                 )
             )
             #if DEBUG
@@ -12273,7 +13715,8 @@ actor ServerNetworkManager {
                 let schemaValue = try await cachedSchema(
                     for: definition.name,
                     schema: definition.inputSchema,
-                    purpose: policy.purpose
+                    purpose: policy.purpose,
+                    agentSessionLinkSurface: sessionLinkGrantSnapshot?.toolSurface ?? .full
                 )
                 let description = advertisedToolDescription(
                     for: definition.name,
@@ -12301,11 +13744,22 @@ actor ServerNetworkManager {
                     "hiddenSamples": hiddenToolSamples.joined(separator: ",")
                 ])
             #endif
+            #if DEBUG
+                if let shape = await debugReturnedCatalogToolsForTesting {
+                    tools = shape(tools, sessionLinkGrantSnapshot?.hasActiveOutboundLink == true)
+                }
+            #endif
             let returnedSessionLinkPresence = tools.contains { $0.name == MCPWindowToolName.agentSessionLink }
-            await completeRunCatalogObservation(
+            try await completeRunCatalogObservation(
                 connectionID: connectionID,
                 initialRouteToken: sessionLinkGrantSnapshot?.routeToken,
-                returnedSessionLinkPresence: returnedSessionLinkPresence
+                returnedSessionLinkPresence: returnedSessionLinkPresence,
+                returnedSurface: AgentSessionLinkCatalogSurface.fingerprint(tools),
+                returnedCatalog: Dictionary(grouping: tools, by: \.name),
+                // Capture barriers and deadlines must belong to the exact route used for shaping.
+                offerInputs: offerRoute == sessionLinkGrantSnapshot?.routeToken ? offerInputs : nil,
+                offerExpiresAt: offerRoute == sessionLinkGrantSnapshot?.routeToken ? offerExpiresAt : nil,
+                catalogStartRevision: catalogStartRevision
             )
             connectionLog("Returning \(tools.count) available tools for \(connectionID)")
             return ListTools.Result(tools: tools)
@@ -12469,7 +13923,7 @@ actor ServerNetworkManager {
             let evidenceClock = ContinuousClock()
             let evidenceArrival = evidenceClock.now
             let evidenceClass = MCPToolConcurrencyEvidenceClass(
-                admissionClass: MCPToolAdmissionPolicy.classification(forCanonicalToolName: toolName)
+                admissionClass: MCPDomainToolCatalog.admissionClass(for: toolName)
             )
             let preLimiterEnvelopeState = EditFlowPerf.begin(
                 EditFlowPerf.Stage.MCPToolCall.preLimiterEnvelope,
@@ -12485,16 +13939,11 @@ actor ServerNetworkManager {
 
             // Normalize arguments using shared module
             connectionLog("tools/call \(toolName): normalizing args")
-            let normalized = EditFlowPerf.measure(
-                EditFlowPerf.Stage.MCPToolCall.normalizeArgs,
-                EditFlowPerf.Dimensions(toolName: toolName)
-            ) {
-                MCPToolArgsNormalizer.normalize(
-                    params: transportAnnotatedArguments,
-                    originalToolName: originalName,
-                    canonicalToolName: toolName
-                )
-            }
+            let normalized = MCPToolCallPreparation.normalize(
+                params: transportAnnotatedArguments,
+                originalToolName: originalName,
+                canonicalToolName: toolName
+            )
 
             // Log any warnings from normalization
             for warning in normalized.warnings {
@@ -12508,93 +13957,31 @@ actor ServerNetworkManager {
             let extractedRawJSON = normalized.rawJSON
             let cleanedArguments = normalized.payload
             let capturedRawJSON = extractedRawJSON
-            let isPromptExport = (toolName == "prompt" || toolName == "workspace_context")
-                && MCPPromptContextOperation.parse(toolName: toolName, arguments: cleanedArguments) == .export
-            let promptExportOperationID: String = {
-                let supplied = cleanedArguments["operation_id"]?.stringValue?
-                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                return supplied.isEmpty ? invocationID.uuidString : supplied
-            }()
-            if isPromptExport, case .invalid = normalized.executionEnvelopeState {
+            let preparation = MCPToolCallPreparation(toolName: toolName, invocationID: invocationID, normalized: normalized)
+            let isPromptExport = preparation.isPromptExport
+            let promptExportOperationID = preparation.operationID
+            if let failure = preparation.invalidEnvelopeFailure {
                 return Self.executionContractToolErrorResult(
                     rawJSON: capturedRawJSON,
-                    code: "tool_execution_invalid_envelope",
-                    message: "Tool '\(toolName)' received an invalid execution envelope.",
-                    metadata: [
-                        "retryable": .bool(false),
-                        "mutation_state": .string("not_applied"),
-                        "operation_id": .string(promptExportOperationID),
-                        "tool": .string(toolName)
-                    ]
+                    code: failure.code,
+                    message: failure.message,
+                    metadata: failure.metadata
                 )
             }
             let executionWatchdogEnvironment = await toolExecutionWatchdogEnvironment
-            let promptExportExecutionEnvelope: PromptExportExecutionEnvelope? = {
-                guard isPromptExport else { return nil }
-                let receiptInstant = executionWatchdogEnvironment.now()
-                let totalEnvelopeSeconds = TimeInterval(MCPTimeoutPolicy.promptExportTotalEnvelopeSeconds)
-                let remainingSeconds: TimeInterval
-                let cancellationOrigin: MCPToolExecutionCancellationOrigin
-                switch normalized.executionEnvelopeState {
-                case let .valid(suppliedEnvelope):
-                    switch suppliedEnvelope.timeoutMode {
-                    case .ordinaryDefault:
-                        guard let expiresAtUnixMilliseconds = suppliedEnvelope.expiresAtUnixMilliseconds else {
-                            return nil
-                        }
-                        let wallNowMilliseconds = Int64((Date().timeIntervalSince1970 * 1000).rounded(.down))
-                        let suppliedRemaining = (
-                            TimeInterval(expiresAtUnixMilliseconds)
-                                - TimeInterval(wallNowMilliseconds)
-                        ) / 1000
-                        remainingSeconds = min(totalEnvelopeSeconds, max(0, suppliedRemaining))
-                        cancellationOrigin = .clientDeadline
-                    case .explicitFinite, .explicitUnbounded:
-                        return nil
-                    }
-                case .absent:
-                    remainingSeconds = totalEnvelopeSeconds
-                    cancellationOrigin = .serverExportEnvelope
-                case .invalid:
-                    return nil
-                }
-                let outerDeadline = receiptInstant + .seconds(remainingSeconds)
-                return PromptExportExecutionEnvelope(
-                    admissionDeadline: MCPDomainAdmissionDeadline(
-                        instant: outerDeadline - .seconds(MCPTimeoutPolicy.promptExportReservedProviderAndCleanupSeconds),
-                        now: executionWatchdogEnvironment.now,
-                        sleep: executionWatchdogEnvironment.sleep
-                    ),
-                    cleanupNotAfter: outerDeadline - .seconds(
-                        MCPTimeoutPolicy.promptExportResponseDeliveryAllowanceSeconds
-                    ),
-                    responseDeliveryDeadline: MCPExportResponseDeliveryDeadlineRegistry.Deadline(
-                        instant: outerDeadline,
-                        now: executionWatchdogEnvironment.now
-                    ),
-                    cancellationOrigin: cancellationOrigin
-                )
-            }()
+            let promptExportExecutionEnvelope = PromptExportExecutionEnvelope.capture(
+                isPromptExport: isPromptExport,
+                state: normalized.executionEnvelopeState,
+                executionWatchdogEnvironment: executionWatchdogEnvironment
+            )
             func promptExportAdmissionTimeoutResultIfExpired() -> CallTool.Result? {
-                guard let promptExportExecutionEnvelope else { return nil }
-                do {
-                    try promptExportExecutionEnvelope.admissionDeadline.check()
-                    return nil
-                } catch {
-                    return Self.executionContractToolErrorResult(
-                        rawJSON: capturedRawJSON,
-                        code: "tool_execution_admission_timeout",
-                        message: "Tool '\(toolName)' could not enter its provider while preserving the export execution envelope.",
-                        metadata: [
-                            "retryable": .bool(true),
-                            "mutation_state": .string("not_applied"),
-                            "operation_id": .string(promptExportOperationID),
-                            "tool": .string(toolName),
-                            "cancellation_origin": .string(promptExportExecutionEnvelope.cancellationOrigin.rawValue),
-                            "settlement": .string("admission_timeout")
-                        ]
-                    )
-                }
+                guard let failure = preparation.admissionTimeout(envelope: promptExportExecutionEnvelope) else { return nil }
+                return Self.executionContractToolErrorResult(
+                    rawJSON: capturedRawJSON,
+                    code: failure.code,
+                    message: failure.message,
+                    metadata: failure.metadata
+                )
             }
             if let admissionTimeout = promptExportAdmissionTimeoutResultIfExpired() {
                 return admissionTimeout
@@ -12623,15 +14010,31 @@ actor ServerNetworkManager {
             // Do not repeat it on each tools/call; it can re-enter routing notifications
             // while the call is waiting for a response.
 
-            var dispatchTabContextHint: MCPServerViewModel.TabContextHint?
-            var preResolvedWindowID: Int?
+            let isMemoryOnlyModelCall = Self.isMemoryOnlyModelCall(toolName: toolName, arguments: cleanedArguments)
+            let memoryRouteUnavailableMessage = toolName == MCPWindowToolName.becomeOverseer
+                ? "Tool 'become_overseer' is not available for this session." : Self.modelRouteUnavailableMessage
+            let modelRouteToken = isMemoryOnlyModelCall
+                ? await cachedModelCatalogRouteToken(connectionID: connectionID) : nil
+            if isMemoryOnlyModelCall {
+                guard let endpoint = modelRouteToken?.observerEndpoint,
+                      extractedWindowID.map({ $0 == endpoint.windowID }) ?? true,
+                      extractedContextID.map({ $0 == endpoint.tabID }) ?? true,
+                      extractedTabID.map({ $0 == endpoint.tabID }) ?? true
+                else {
+                    return Self.toolErrorResult(rawJSON: capturedRawJSON, message: memoryRouteUnavailableMessage)
+                }
+            }
+            var dispatchTabContextHint: MCPServerViewModel.TabContextHint? = modelRouteToken.map {
+                .init(tabID: $0.observerEndpoint.tabID, workspaceID: $0.observerEndpoint.workspaceID, windowID: $0.observerEndpoint.windowID)
+            }
+            var preResolvedWindowID: Int? = modelRouteToken?.observerEndpoint.windowID
             do {
                 let logicalContextState = EditFlowPerf.begin(
                     EditFlowPerf.Stage.MCPToolCall.logicalContextResolution,
                     EditFlowPerf.Dimensions(toolName: toolName)
                 )
                 defer { EditFlowPerf.end(EditFlowPerf.Stage.MCPToolCall.logicalContextResolution, logicalContextState) }
-                if !Self.shouldBypassLogicalContextPreResolution(for: toolName) {
+                if !isMemoryOnlyModelCall, !Self.shouldBypassLogicalContextPreResolution(for: toolName) {
                     do {
                         let logicalBinding: MCPLogicalContextBindingResolution? = if extractedContextID == nil,
                                                                                      extractedTabID == nil,
@@ -12684,6 +14087,29 @@ actor ServerNetworkManager {
                 return admissionTimeout
             }
 
+            let policyAdmission = await EditFlowPerf.measure(
+                EditFlowPerf.Stage.MCPToolCall.effectivePolicySnapshot,
+                EditFlowPerf.Dimensions(toolName: toolName)
+            ) {
+                await self.toolPolicyAdmissionSnapshot(connectionID: connectionID, toolName: toolName)
+            }
+            guard let policyAdmission else {
+                return Self.executionContractToolErrorResult(
+                    rawJSON: capturedRawJSON,
+                    code: "tool_execution_connection_terminal",
+                    message: "The MCP connection is closing."
+                )
+            }
+            let initialPolicy = policyAdmission.policy
+            let policyAdmissionToken = policyAdmission.token
+            @Sendable func policyChangedResult() -> CallTool.Result {
+                Self.executionContractToolErrorResult(
+                    rawJSON: capturedRawJSON,
+                    code: "tool_execution_policy_changed",
+                    message: "Tool '\(toolName)' was not started because this connection's policy changed. Retry under the current policy."
+                )
+            }
+
             do {
                 let policyState = EditFlowPerf.begin(
                     EditFlowPerf.Stage.MCPToolCall.policyGating,
@@ -12694,31 +14120,44 @@ actor ServerNetworkManager {
                 // tools/list already performs any needed persisted routing hydration.
                 // Avoid repeating that work while a tool call is in-flight.
 
-                let effectivePolicy = await effectivePolicyState(for: connectionID)
+                let effectivePolicy = initialPolicy
                 // Recomputed live rather than read from the installed policy: a `list_changed`
                 // notification can lag a grant change in either direction, so stale advertisement
-                // must never decide execution. Scoped to the only tool whose grant is live link
-                // state, so no other tool call pays for the lookup or its actor hop.
-                let liveSessionLinkGrant = toolName == MCPWindowToolName.agentSessionLink
-                    ? await liveSessionLinkGrantSnapshot(connectionID: connectionID)
+                let liveSessionLinkGrant = (
+                    toolName == MCPWindowToolName.agentSessionLink
+                        || toolName == MCPWindowToolName.becomeOverseer
+                        || toolName == MCPWindowToolName.sessionAdmin
+                        || toolName == MCPWindowToolName.selfNoop
+                )
+                    ? await liveSessionLinkGrantSnapshot(connectionID: connectionID, modelOnly: isMemoryOnlyModelCall)
                     : nil
+                guard await isCurrentToolPolicyAdmission(policyAdmissionToken) else {
+                    return policyChangedResult()
+                }
                 let liveAdditional = effectivePolicy.additional.union(
                     liveSessionLinkGrant?.additionalGrants ?? []
                 )
-                let domainPolicy = Self.domainPolicySnapshot(
+                let domainPolicy = MCPToolAdmissionPolicy.clientPolicySnapshot(
                     restricted: effectivePolicy.restricted,
                     additional: liveAdditional,
                     taskLabelKind: effectivePolicy.taskLabelKind,
                     allowsAgentExternalControlTools: effectivePolicy.allowsAgentExternalControlTools,
-                    hasExactAgentSessionLinkGrant: liveSessionLinkGrant?.hasAnyActiveLink == true
+                    hasExactAgentSessionLinkGrant: liveSessionLinkGrant?.hasAnyActiveLink == true,
+                    canBecomeOverseer: liveSessionLinkGrant?.canListBecomeOverseer == true,
+                    hasActivatedOverseer: liveSessionLinkGrant?.hasActivatedOverseer == true
                 )
                 do {
                     try await domainHost.evaluateEarlyCallPolicy(
                         toolName: toolName,
                         policy: domainPolicy
                     )
+                    guard await isCurrentToolPolicyAdmission(policyAdmissionToken) else {
+                        return policyChangedResult()
+                    }
                 } catch MCPDomainCallPolicyDenial.missingAdditionalGrant
                     where toolName == MCPWindowToolName.agentSessionLink
+                    || toolName == MCPWindowToolName.becomeOverseer
+                    || toolName == MCPWindowToolName.sessionAdmin
                 {
                     #if DEBUG
                         await debugPolicyDiagnostic("toolsCallRejected", connectionID: connectionID, policy: effectivePolicy, extra: [
@@ -12776,15 +14215,14 @@ actor ServerNetworkManager {
                 argsForFormatter["_rawJSON"] = .bool(true)
             }
 
-            connectionLog("tools/call \(toolName): computing effective policy")
-            let policy = await EditFlowPerf.measure(
-                EditFlowPerf.Stage.MCPToolCall.effectivePolicySnapshot,
-                EditFlowPerf.Dimensions(toolName: toolName)
-            ) {
-                await self.effectivePolicyState(for: connectionID)
+            connectionLog("tools/call \(toolName): validating admitted policy")
+            // Unfenced ordinary calls retain their existing fresh second policy read.
+            let policy = if policyAdmissionToken != nil {
+                initialPolicy
+            } else {
+                await effectivePolicyState(for: connectionID)
             }
-            connectionLog("tools/call \(toolName): policy ready")
-            let preAdmissionDecision: MCPDomainPreAdmissionDecision
+            let preAdmissionDecision: MCPToolAdmissionDecision
             do {
                 let policyState = EditFlowPerf.begin(
                     EditFlowPerf.Stage.MCPToolCall.policyGating,
@@ -12794,25 +14232,41 @@ actor ServerNetworkManager {
                 // Rebuild with a fresh exact link fact. The early grant check and this role/profile
                 // gate are separated by routing work, so carrying the earlier answer would let a
                 // revocation stale-authorize this exception.
-                let liveSessionLinkGrant = toolName == MCPWindowToolName.agentSessionLink
-                    ? await liveSessionLinkGrantSnapshot(connectionID: connectionID)
+                let liveSessionLinkGrant = (
+                    toolName == MCPWindowToolName.agentSessionLink
+                        || toolName == MCPWindowToolName.becomeOverseer
+                        || toolName == MCPWindowToolName.sessionAdmin
+                        || toolName == MCPWindowToolName.selfNoop
+                )
+                    ? await liveSessionLinkGrantSnapshot(connectionID: connectionID, modelOnly: isMemoryOnlyModelCall)
                     : nil
-                let domainPolicy = Self.domainPolicySnapshot(
+                guard await isCurrentToolPolicyAdmission(policyAdmissionToken) else {
+                    return policyChangedResult()
+                }
+                let domainPolicy = MCPToolAdmissionPolicy.clientPolicySnapshot(
                     restricted: policy.restricted,
                     additional: policy.additional.union(
                         liveSessionLinkGrant?.additionalGrants ?? []
                     ),
                     taskLabelKind: policy.taskLabelKind,
                     allowsAgentExternalControlTools: policy.allowsAgentExternalControlTools,
-                    hasExactAgentSessionLinkGrant: liveSessionLinkGrant?.hasAnyActiveLink == true
+                    hasExactAgentSessionLinkGrant: liveSessionLinkGrant?.hasAnyActiveLink == true,
+                    canBecomeOverseer: liveSessionLinkGrant?.canListBecomeOverseer == true,
+                    hasActivatedOverseer: liveSessionLinkGrant?.hasActivatedOverseer == true
                 )
                 preAdmissionDecision = try await domainHost.evaluatePreAdmissionCallPolicy(
                     toolName: toolName,
                     policy: domainPolicy
                 )
+                guard await isCurrentToolPolicyAdmission(policyAdmissionToken) else {
+                    return policyChangedResult()
+                }
             } catch MCPDomainCallPolicyDenial.restricted {
                 log.notice("Connection \(connectionID) attempted to call restricted tool \(toolName)")
                 return Self.toolErrorResult(rawJSON: capturedRawJSON, message: "Tool '\(toolName)' is disabled for this connection.")
+            } catch MCPDomainCallPolicyDenial.roleUnavailable where toolName == MCPWindowToolName.sessionAdmin {
+                // Same uniform text as an ungranted call, so the role gate reveals nothing more.
+                return Self.toolErrorResult(rawJSON: capturedRawJSON, message: "Tool '\(toolName)' is not available for this session.")
             } catch MCPDomainCallPolicyDenial.roleUnavailable {
                 return Self.toolErrorResult(
                     rawJSON: capturedRawJSON,
@@ -12852,6 +14306,9 @@ actor ServerNetworkManager {
                 nil
             }
             let capturedConnectionGeneration = await requestTimelineConnectionGeneration(for: connectionID)
+            let candidateClaudeToolUseID = ToolInvocationContext.candidateClaudeToolUseID(params._meta?["claudecode/toolUseId"])
+            let candidateCodexCallID = ToolInvocationContext.correlationString(params._meta?["callId"])
+            let candidateCodexThreadID = ToolInvocationContext.correlationString(params._meta?["threadId"])
             let capturedProgressState: MCPDomainRequestProgressHandle? = if let progressToken = params._meta?.progressToken,
                                                                             let connectionGeneration = capturedConnectionGeneration
             {
@@ -12874,7 +14331,7 @@ actor ServerNetworkManager {
             // Snapshot only routing state before entering the per-connection limiter.
             // Tool definitions and handlers are resolved exactly once from the domain registry
             // after window routing chooses the canonical application/window scope.
-            let bypassWindowRoutingForSnapshot = Self.shouldBypassWindowRouting(for: toolName)
+            let bypassWindowRoutingForSnapshot = isMemoryOnlyModelCall || Self.shouldBypassWindowRouting(for: toolName)
             connectionLog("tools/call \(toolName): reading MainActor routing state")
             if let admissionTimeout = promptExportAdmissionTimeoutResultIfExpired() {
                 return await finishRequestProgress(admissionTimeout)
@@ -12927,67 +14384,35 @@ actor ServerNetworkManager {
                     )
                 )
             }
+            let dispatchFence = MCPToolDispatchFence(
+                admissionDeadline: promptExportExecutionEnvelope?.admissionDeadline,
+                isLimiterCurrent: { await self.isCurrentConnectionCallLimiterResolution(limiterResolution, connectionID: connectionID) },
+                isAuthorizationCurrent: { await self.isCurrentToolDispatchAuthorization($0) },
+                isWindowIdentityCurrent: { await self.isCurrentWindowToolDispatchIdentity($0) }
+            )
+            let publicationGate = MCPToolPublicationGate(
+                promptExportExecutionEnvelope: promptExportExecutionEnvelope,
+                promptExportMutationObservation: promptExportMutationObservation,
+                promptExportPublicationAuthorityObservation: promptExportPublicationAuthorityObservation,
+                fence: dispatchFence,
+                connectionID: connectionID,
+                invocationID: invocationID,
+                toolName: toolName,
+                resolvedRequestIdentity: resolvedRequestIdentity,
+                beforeClaim: {
+                    #if DEBUG
+                        await self.debugBeforePromptExportPublicationClaimForTesting?(connectionID, toolName)
+                    #endif
+                },
+                closeAfterAuthorityLoss: {
+                    await self.removeConnection(connectionID, context: MCPConnectionCloseContext(reason: "prompt_export_publication_authority_lost", initiator: .app))
+                },
+                droppedResult: {
+                    Self.toolErrorResult(rawJSON: capturedRawJSON, message: "Publication authority was lost after '\(toolName)' completed.")
+                }
+            )
             func finalizeToolResult(_ result: CallTool.Result) async -> CallTool.Result {
-                guard promptExportMutationObservation?.snapshot()?.state == .applied else {
-                    return await finishRequestProgress(result)
-                }
-                #if DEBUG
-                    await debugBeforePromptExportPublicationClaimForTesting?(connectionID, toolName)
-                #endif
-                let authorization = promptExportPublicationAuthorityObservation?.snapshot()
-                let windowAuthorityIsCurrent: Bool = if let windowIdentity = authorization?.windowIdentity {
-                    await self.isCurrentWindowToolDispatchIdentity(windowIdentity)
-                } else {
-                    true
-                }
-                let limiterIsCurrent = await self.isCurrentConnectionCallLimiterResolution(
-                    limiterResolution,
-                    connectionID: connectionID
-                )
-                let dispatchAuthorizationIsCurrent: Bool = if let authorization {
-                    await self.isCurrentToolDispatchAuthorization(authorization)
-                } else {
-                    false
-                }
-                let responseDeliveryIsCurrent = promptExportExecutionEnvelope?.responseDeliveryDeadline.hasExpired != true
-                let authorityIsCurrent = responseDeliveryIsCurrent
-                    && !Task.isCancelled
-                    && limiterIsCurrent
-                    && dispatchAuthorizationIsCurrent
-                    && windowAuthorityIsCurrent
-                guard authorityIsCurrent else {
-                    MCPResponseDeliveryTracer.emit(MCPResponseDeliveryTraceEvent(
-                        layer: "app_tool_handler",
-                        phase: "publication_suppressed_after_applied_mutation",
-                        connectionID: resolvedRequestIdentity?.connectionID ?? connectionID.uuidString,
-                        connectionGeneration: resolvedRequestIdentity?.connectionGeneration,
-                        method: "tools/call",
-                        tool: toolName,
-                        invocationID: invocationID.uuidString,
-                        lifecycleState: "applied",
-                        requestOrdinal: resolvedRequestIdentity?.requestOrdinal,
-                        requestIdentity: resolvedRequestIdentity,
-                        providerActive: false,
-                        networkScopeActive: false,
-                        permitActive: false,
-                        publicationPending: false,
-                        terminalBarrier: true
-                    ))
-                    await removeConnection(
-                        connectionID,
-                        context: MCPConnectionCloseContext(
-                            reason: "prompt_export_publication_authority_lost",
-                            initiator: .app
-                        )
-                    )
-                    return await finishRequestProgress(
-                        Self.toolErrorResult(
-                            rawJSON: capturedRawJSON,
-                            message: "Publication authority was lost after '\(toolName)' completed."
-                        )
-                    )
-                }
-                return await finishRequestProgress(result)
+                await finishRequestProgress(publicationGate.finalize(result))
             }
             connectionLog("tools/call \(toolName): entering limiter lane=\(callLane.rawValue)")
             let evidenceLaneWaitStart = evidenceClock.now
@@ -13054,6 +14479,9 @@ actor ServerNetworkManager {
                             message: "The MCP connection was closed after an earlier tool failed to stop."
                         )
                     }
+                    guard await self.isCurrentToolPolicyAdmission(policyAdmissionToken) else {
+                        return policyChangedResult()
+                    }
                     EditFlowPerf.lifecycleEvent(
                         EditFlowPerf.Lifecycle.MCPToolCall.limiterAcquired,
                         correlation: lifecycleCorrelation,
@@ -13069,7 +14497,7 @@ actor ServerNetworkManager {
                             lifecycleCorrelation: lifecycleCorrelation,
                             progressHandle: capturedProgressState
                         ) {
-                            await Self.$currentTabContextHint.withValue(capturedTabContextHint) {
+                            await Self.currentTabContextHintTaskLocal.withValue(capturedTabContextHint) {
                                 let permitPreDispatchEnvelopeState = EditFlowPerf.begin(
                                     EditFlowPerf.Stage.MCPToolCall.permitPreDispatchEnvelope,
                                     EditFlowPerf.Dimensions(toolName: toolName)
@@ -13112,9 +14540,15 @@ actor ServerNetworkManager {
                                     )
                                     defer { EditFlowPerf.end(EditFlowPerf.Stage.MCPToolCall.windowRunResolution, windowRunResolutionState) }
 
-                                    let bypassWindowRouting = Self.shouldBypassWindowRouting(for: toolName)
+                                    if isMemoryOnlyModelCall,
+                                       await self.cachedModelCatalogRouteToken(connectionID: connectionID) != modelRouteToken
+                                    {
+                                        return Self.toolErrorResult(rawJSON: capturedRawJSON, message: memoryRouteUnavailableMessage)
+                                    }
+                                    let bypassWindowRouting = isMemoryOnlyModelCall || Self.shouldBypassWindowRouting(for: toolName)
                                     let existingMapping = bypassWindowRouting ? nil : await self.presentationWindowByConnection[connectionID]
-                                    chosenID = bypassWindowRouting ? nil : capturedPreResolvedWindowID
+                                    chosenID = isMemoryOnlyModelCall ? modelRouteToken?.observerEndpoint.windowID
+                                        : (bypassWindowRouting ? nil : capturedPreResolvedWindowID)
                                     let preassigned = await self.preassignedConnections.contains(connectionID)
                                     var persistedRoutingAffinityBlocked = false
                                     if let cid = existingMapping {
@@ -13301,153 +14735,38 @@ actor ServerNetworkManager {
                                     // Notify enhanced tool event observers using the connection's resolved run mapping.
                                     // Coordination/app-wide routing tools run before a stable window/run context may
                                     // exist, so avoid re-entering MainActor run lookup on that hot path.
-                                    observerRunIDForCallbacksFinal = Self.shouldBypassWindowRouting(for: toolName)
-                                        ? nil
-                                        : await self.runIDForConnection(connectionID)
+                                    observerRunIDForCallbacksFinal = await isMemoryOnlyModelCall ? modelRouteToken?.runID
+                                        : (Self.shouldBypassWindowRouting(for: toolName) ? nil : self.runIDForConnection(connectionID))
                                 }
                                 if let admissionTimeout = promptExportAdmissionTimeoutResultIfExpired() {
                                     return admissionTimeout
                                 }
-                                let mutationAdmissionLease: MCPDomainToolResourceAdmissionController.Lease?
-                                if admissionClass == .exclusive {
-                                    let mutationResource: MCPDomainToolResourceAdmissionController.Resource
-                                    if MCPGlobalToolName.orderedToolNames.contains(toolName) {
-                                        mutationResource = .appWide
-                                    } else if let chosenID {
-                                        mutationResource = .window(chosenID)
-                                    } else {
-                                        return Self.executionContractToolErrorResult(
-                                            rawJSON: capturedRawJSON,
-                                            code: "tool_execution_mutation_resource_unresolved",
-                                            message: "The exclusive tool '\(toolName)' has no resolved window resource."
-                                        )
+                                let resourceAdmissionLease: MCPDomainToolResourceAdmissionController.Lease?
+                                switch await MCPServerResourceAdmission.acquire(
+                                    host: self.domainHost,
+                                    toolName: toolName,
+                                    admissionClass: admissionClass,
+                                    windowID: chosenID,
+                                    deadline: promptExportExecutionEnvelope?.admissionDeadline,
+                                    evidenceClass: evidenceClass,
+                                    operationIdentity: evidenceOperationIdentity
+                                ) {
+                                case let .admitted(lease):
+                                    resourceAdmissionLease = lease
+                                case let .rejected(code, message, deadlineExpired):
+                                    if deadlineExpired, let result = promptExportAdmissionTimeoutResultIfExpired() {
+                                        return result
                                     }
-                                    do {
-                                        let evidenceLeaseWaitStart = evidenceClock.now
-                                        mutationAdmissionLease = try await self.domainHost.acquireMutationResourceAdmission(
-                                            mutationResource,
-                                            admissionDeadline: promptExportExecutionEnvelope?.admissionDeadline
-                                        )
-                                        MCPToolConcurrencyEvidenceRecorder.shared.recordLeaseWait(
-                                            classKey: evidenceClass,
-                                            operationIdentity: evidenceOperationIdentity,
-                                            milliseconds: evidenceLeaseWaitStart.duration(to: evidenceClock.now).mcpMilliseconds
-                                        )
-                                    } catch {
-                                        MCPToolConcurrencyEvidenceRecorder.shared.recordRejection(
-                                            classKey: evidenceClass,
-                                            operationIdentity: evidenceOperationIdentity,
-                                            reason: .leaseWaitTermination(for: error)
-                                        )
-                                        if error is MCPDomainAdmissionDeadline.Expired,
-                                           let timeoutResult = promptExportAdmissionTimeoutResultIfExpired()
-                                        {
-                                            return timeoutResult
-                                        }
-                                        return Self.executionContractToolErrorResult(
-                                            rawJSON: capturedRawJSON,
-                                            code: "tool_execution_connection_terminal",
-                                            message: "The MCP connection closed while waiting for exclusive resource admission."
-                                        )
-                                    }
-                                } else {
-                                    mutationAdmissionLease = nil
+                                    return Self.executionContractToolErrorResult(rawJSON: capturedRawJSON, code: code, message: message)
                                 }
-                                defer { mutationAdmissionLease?.release() }
-
-                                let smallReadAdmissionLease: MCPDomainToolResourceAdmissionController.Lease?
-                                if admissionClass == .smallRead {
-                                    guard let chosenID else {
-                                        return Self.executionContractToolErrorResult(
-                                            rawJSON: capturedRawJSON,
-                                            code: "tool_execution_read_resource_unresolved",
-                                            message: "The small-read tool '\(toolName)' has no resolved window/store resource."
-                                        )
-                                    }
-                                    do {
-                                        let evidenceLeaseWaitStart = evidenceClock.now
-                                        smallReadAdmissionLease = try await self.domainHost.acquireSmallReadResourceAdmission(
-                                            windowID: chosenID,
-                                            admissionDeadline: promptExportExecutionEnvelope?.admissionDeadline
-                                        )
-                                        MCPToolConcurrencyEvidenceRecorder.shared.recordLeaseWait(
-                                            classKey: evidenceClass,
-                                            operationIdentity: evidenceOperationIdentity,
-                                            milliseconds: evidenceLeaseWaitStart.duration(to: evidenceClock.now).mcpMilliseconds
-                                        )
-                                    } catch {
-                                        MCPToolConcurrencyEvidenceRecorder.shared.recordRejection(
-                                            classKey: evidenceClass,
-                                            operationIdentity: evidenceOperationIdentity,
-                                            reason: .leaseWaitTermination(for: error)
-                                        )
-                                        if error is MCPDomainAdmissionDeadline.Expired,
-                                           let timeoutResult = promptExportAdmissionTimeoutResultIfExpired()
-                                        {
-                                            return timeoutResult
-                                        }
-                                        return Self.executionContractToolErrorResult(
-                                            rawJSON: capturedRawJSON,
-                                            code: "tool_execution_connection_terminal",
-                                            message: "The MCP connection closed while waiting for window/store read admission."
-                                        )
-                                    }
-                                } else {
-                                    smallReadAdmissionLease = nil
-                                }
-                                defer { smallReadAdmissionLease?.release() }
-
-                                let fileReadAdmissionLease: MCPDomainToolResourceAdmissionController.Lease?
-                                if admissionClass == .fileRead {
-                                    guard let chosenID else {
-                                        return Self.executionContractToolErrorResult(
-                                            rawJSON: capturedRawJSON,
-                                            code: "tool_execution_read_resource_unresolved",
-                                            message: "The file-read tool '\(toolName)' has no resolved window/store resource."
-                                        )
-                                    }
-                                    do {
-                                        let evidenceLeaseWaitStart = evidenceClock.now
-                                        fileReadAdmissionLease = try await self.domainHost.acquireFileReadResourceAdmission(
-                                            windowID: chosenID,
-                                            admissionDeadline: promptExportExecutionEnvelope?.admissionDeadline
-                                        )
-                                        MCPToolConcurrencyEvidenceRecorder.shared.recordLeaseWait(
-                                            classKey: evidenceClass,
-                                            operationIdentity: evidenceOperationIdentity,
-                                            milliseconds: evidenceLeaseWaitStart.duration(to: evidenceClock.now).mcpMilliseconds
-                                        )
-                                    } catch {
-                                        MCPToolConcurrencyEvidenceRecorder.shared.recordRejection(
-                                            classKey: evidenceClass,
-                                            operationIdentity: evidenceOperationIdentity,
-                                            reason: .leaseWaitTermination(for: error)
-                                        )
-                                        if error is MCPDomainAdmissionDeadline.Expired,
-                                           let timeoutResult = promptExportAdmissionTimeoutResultIfExpired()
-                                        {
-                                            return timeoutResult
-                                        }
-                                        return Self.executionContractToolErrorResult(
-                                            rawJSON: capturedRawJSON,
-                                            code: "tool_execution_connection_terminal",
-                                            message: "The MCP connection closed while waiting for file-read admission."
-                                        )
-                                    }
-                                } else {
-                                    fileReadAdmissionLease = nil
-                                }
-                                defer { fileReadAdmissionLease?.release() }
+                                defer { resourceAdmissionLease?.release() }
 
                                 let resourceAdmissionWindowID = chosenID
                                 let resourceAdmissionOwner = MCPGlobalToolName.orderedToolNames.contains(toolName)
                                     ? "app_wide"
                                     : resourceAdmissionWindowID.map { "window:\($0)" }
                                 @Sendable func releaseResourceAdmissionLeases(outcome: String) {
-                                    let releasedMutation = mutationAdmissionLease?.release() ?? false
-                                    let releasedSmallRead = smallReadAdmissionLease?.release() ?? false
-                                    let releasedFileRead = fileReadAdmissionLease?.release() ?? false
-                                    guard releasedMutation || releasedSmallRead || releasedFileRead else { return }
+                                    guard resourceAdmissionLease?.release() == true else { return }
                                     EditFlowPerf.lifecycleEvent(
                                         EditFlowPerf.Lifecycle.MCPToolCall.resourceAdmissionReleased,
                                         correlation: lifecycleCorrelation,
@@ -13494,12 +14813,35 @@ actor ServerNetworkManager {
                                 }
                                 defer { toolCardOwnershipLease?.release() }
 
+                                let networkInvocationContext = await ToolInvocationContext(
+                                    origin: .network,
+                                    invocationID: invocationID,
+                                    requestID: validatedTransportDispatchIdentity?.requestID ?? resolvedRequestIdentity?.jsonRPCRequestID,
+                                    toolName: toolName,
+                                    metadata: MCPRequestMetadata(
+                                        connectionID: connectionID,
+                                        clientName: self.clientIdentifier(forConnection: connectionID),
+                                        windowID: chosenID,
+                                        runPurpose: self.runPurpose(for: connectionID),
+                                        tabContextHint: capturedTabContextHint.map {
+                                            MCPTabContextHint(tabID: $0.tabID, workspaceID: $0.workspaceID, windowID: $0.windowID)
+                                        },
+                                        invocationID: invocationID,
+                                        requestID: validatedTransportDispatchIdentity?.requestID ?? resolvedRequestIdentity?.jsonRPCRequestID
+                                    ),
+                                    dispatchAuthorization: nil,
+                                    claudeToolUseID: candidateClaudeToolUseID,
+                                    codexCallID: candidateCodexCallID,
+                                    codexThreadID: candidateCodexThreadID
+                                )
                                 if let runID = observerRunIDForCallbacksFinal {
                                     let observerState = EditFlowPerf.begin(
                                         EditFlowPerf.Stage.MCPToolCall.observerCallbacks,
                                         EditFlowPerf.Dimensions(toolName: toolName)
                                     )
-                                    let eventObserverCount = await self.fireToolCalledObservers(runID: runID, invocationID: invocationID, toolName: toolName, args: capturedArguments)
+                                    let eventObserverCount = await MCPInvocationContextBridge.withInvocation(networkInvocationContext) {
+                                        await self.fireToolCalledObservers(runID: runID, invocationID: invocationID, toolName: toolName, args: capturedArguments)
+                                    }
                                     EditFlowPerf.end(EditFlowPerf.Stage.MCPToolCall.observerCallbacks, observerState)
                                     #if DEBUG
                                         if toolName == "agent_run" {
@@ -13539,7 +14881,7 @@ actor ServerNetworkManager {
                                 // ────────────────────────────────────────────────────────
                                 // Run-scoped tab rebind fallback on reconnect handovers
                                 // ────────────────────────────────────────────────────────
-                                let shouldAttemptRunScopedTabRebindFallback = observerRunIDForCallbacksFinal != nil
+                                let shouldAttemptRunScopedTabRebindFallback = !isMemoryOnlyModelCall && observerRunIDForCallbacksFinal != nil
                                     && chosenID != nil
                                     && !Self.shouldSkipPerCallRunScopedTabRebindFallback(
                                         toolName: toolName,
@@ -13580,591 +14922,44 @@ actor ServerNetworkManager {
                                     now: { executionWatchdogEnvironment.now() }
                                 )
 
-                                @Sendable func reportPromptExportPostProviderPhase(
-                                    _ phase: MCPToolExecutionHandlerPhase,
-                                    transition: MCPToolExecutionHandlerPhaseTransition = .started
-                                ) async {
-                                    guard isPromptExport, let contract = selectedExecutionContract else { return }
-                                    let snapshot = await MCPToolExecutionHandlerPhaseContext.report(
-                                        phase,
-                                        transition: transition,
-                                        using: handlerPhaseRecorder
-                                    )
-                                    let now = executionWatchdogEnvironment.now()
-                                    executionSink.record(MCPToolExecutionDiagnosticEvent(
-                                        toolName: toolName,
-                                        canonicalTool: evidenceOperationIdentity.canonicalTool,
-                                        normalizedOperation: evidenceOperationIdentity.normalizedOperation,
-                                        connectionID: connectionID,
-                                        invocationID: invocationID,
-                                        runID: observerRunIDForCallbacksFinal,
-                                        requestIdentity: resolvedRequestIdentity,
-                                        contractKind: .init(contract.kind),
-                                        executionDeadlineSeconds: contract.deadline?.mcpSeconds,
-                                        cleanupGraceSeconds: contract.cancellationGrace?.mcpSeconds,
-                                        cleanupDisposition: contract.cleanupDisposition.map(MCPToolExecutionDiagnosticEvent.CleanupDisposition.init),
-                                        phase: .handlerPhaseTransition,
-                                        elapsedMilliseconds: max(
-                                            0,
-                                            now.mcpMilliseconds - executionTraceOrigin.mcpMilliseconds
-                                        ),
-                                        cancellationRequested: nil,
-                                        cancellationOutcome: nil,
-                                        cancellationOrigin: nil,
-                                        settlement: nil,
-                                        graceOutcome: nil,
-                                        escalationReason: nil,
-                                        handlerPhase: snapshot,
-                                        handlerPhaseAgeMilliseconds: max(
-                                            0,
-                                            now.mcpMilliseconds - executionTraceOrigin.mcpMilliseconds
-                                                - snapshot.elapsedMilliseconds
-                                        )
-                                    ))
-                                }
-
-                                @Sendable func dispatchResolvedProvider(
-                                    _ operation: @escaping @Sendable (PromptExportProviderEntryBridge?) async throws -> Value
-                                ) async throws -> Value {
-                                    try promptExportExecutionEnvelope?.admissionDeadline.check()
-                                    guard await self.isCurrentConnectionCallLimiterResolution(
-                                        limiterResolution,
-                                        connectionID: connectionID
-                                    ) else {
-                                        throw ToolDispatchAdmissionError.connectionTerminal
-                                    }
-                                    try promptExportExecutionEnvelope?.admissionDeadline.check()
-                                    if let authorization = Self.currentToolDispatchAuthorization {
-                                        guard await self.isCurrentToolDispatchAuthorization(authorization) else {
-                                            throw ToolDispatchAdmissionError.connectionTerminal
+                                var executionEffects = MCPToolExecutionEffects(
+                                    clearAfterAdmission: { windowID in
+                                        if let projection = await self.takeCodeStructureSettlementLimitNoticeAfterSuccessfulAdmission(windowID: windowID) {
+                                            await self.clearCodeStructureSettlementLimitNotice(windowID: windowID, projection: projection)
                                         }
-                                        try promptExportExecutionEnvelope?.admissionDeadline.check()
-                                        if let windowIdentity = authorization.windowIdentity,
-                                           await !(self.isCurrentWindowToolDispatchIdentity(windowIdentity))
-                                        {
-                                            throw ToolDispatchAdmissionError.windowTerminal
-                                        }
-                                        try promptExportExecutionEnvelope?.admissionDeadline.check()
-                                    }
-                                    guard let contract = selectedExecutionContract else {
-                                        throw MCPToolExecutionDispatchError.missingContract(toolName: toolName)
-                                    }
-
-                                    let settlementAdmission: (
-                                        cleanupDisposition: MCPToolExecutionCleanupDisposition?,
-                                        slot: MCPCodeStructureSettlementRegistry.Slot?
-                                    )
-                                    if contract.cleanupDisposition == .detachAndSettle,
-                                       toolName != MCPWindowToolName.fileActions
-                                    {
-                                        guard let windowID = Self.currentToolDispatchAuthorization?.windowIdentity?.windowID else {
-                                            throw MCPToolExecutionDispatchError.structureSettlementWindowUnresolved
-                                        }
-                                        switch self.codeStructureSettlementRegistry.admit(
-                                            windowID: windowID,
-                                            connectionID: connectionID,
-                                            invocationID: invocationID,
-                                            toolName: toolName,
-                                            now: executionWatchdogEnvironment.now(),
-                                            handlerPhase: {
-                                                handlerPhaseRecorder.snapshot()?.phase.rawValue
-                                            }
-                                        ) {
-                                        case let .admitted(slot):
-                                            if let noticeProjection = await self.takeCodeStructureSettlementLimitNoticeAfterSuccessfulAdmission(
-                                                windowID: windowID
-                                            ) {
-                                                await self.clearCodeStructureSettlementLimitNotice(
-                                                    windowID: windowID,
-                                                    projection: noticeProjection
-                                                )
-                                            }
-                                            settlementAdmission = (.detachAndSettle, slot)
-                                        case let .busy(context):
-                                            throw MCPToolExecutionDispatchError.structureSettlementBusy(
-                                                windowID: windowID,
-                                                context: context
-                                            )
-                                        }
-                                    } else {
-                                        settlementAdmission = (contract.cleanupDisposition, nil)
-                                    }
-
-                                    defer {
-                                        _ = settlementAdmission.slot?.closeBeforeExecutionExit()
-                                    }
-
-                                    @Sendable func emitExecutionTrace(
-                                        _ phase: MCPToolExecutionDiagnosticEvent.Phase,
-                                        resolvedCleanupDisposition: MCPToolExecutionCleanupDisposition? = nil,
-                                        cancellationRequested: Bool? = nil,
-                                        cancellationOutcome: MCPToolExecutionSettlement? = nil,
-                                        cancellationOrigin: MCPToolExecutionCancellationOrigin? = nil,
-                                        settlement: MCPToolExecutionDiagnosticEvent.Settlement? = nil,
-                                        graceOutcome: MCPToolExecutionDiagnosticEvent.GraceOutcome? = nil,
-                                        escalationReason: MCPToolExecutionDiagnosticEvent.EscalationReason? = nil
-                                    ) async {
-                                        let now = executionWatchdogEnvironment.now()
-                                        let handlerPhase = handlerPhaseRecorder.snapshot()
-                                        let handlerPhaseAgeMilliseconds = handlerPhase.map {
-                                            max(0, now.mcpMilliseconds - executionTraceOrigin.mcpMilliseconds - $0.elapsedMilliseconds)
-                                        }
-                                        executionSink.record(MCPToolExecutionDiagnosticEvent(
-                                            toolName: toolName,
-                                            canonicalTool: evidenceOperationIdentity.canonicalTool,
-                                            normalizedOperation: evidenceOperationIdentity.normalizedOperation,
-                                            connectionID: connectionID,
-                                            invocationID: invocationID,
-                                            runID: observerRunIDForCallbacksFinal,
-                                            requestIdentity: resolvedRequestIdentity,
-                                            contractKind: .init(contract.kind),
-                                            executionDeadlineSeconds: contract.deadline?.mcpSeconds,
-                                            cleanupGraceSeconds: contract.cancellationGrace?.mcpSeconds,
-                                            cleanupDisposition: (resolvedCleanupDisposition ?? settlementAdmission.cleanupDisposition).map(MCPToolExecutionDiagnosticEvent.CleanupDisposition.init),
-                                            phase: phase,
-                                            elapsedMilliseconds: max(0, now.mcpMilliseconds - executionTraceOrigin.mcpMilliseconds),
-                                            cancellationRequested: cancellationRequested,
-                                            cancellationOutcome: cancellationOutcome.map(MCPToolExecutionDiagnosticEvent.Outcome.init),
-                                            cancellationOrigin: cancellationOrigin.map(MCPToolExecutionDiagnosticEvent.CancellationOrigin.init),
-                                            settlement: settlement,
-                                            graceOutcome: graceOutcome,
-                                            escalationReason: escalationReason,
-                                            handlerPhase: handlerPhase,
-                                            handlerPhaseAgeMilliseconds: handlerPhaseAgeMilliseconds
-                                        ))
-                                    }
-
-                                    await emitExecutionTrace(.contractSelected)
-                                    try promptExportExecutionEnvelope?.admissionDeadline.check()
-                                    await emitExecutionTrace(.started)
-                                    try promptExportExecutionEnvelope?.admissionDeadline.check()
-                                    EditFlowPerf.lifecycleEvent(
-                                        EditFlowPerf.Lifecycle.MCPToolCall.resolvedProviderBegan,
-                                        correlation: lifecycleCorrelation,
-                                        EditFlowPerf.Dimensions(toolName: toolName)
-                                    )
-                                    EditFlowPerf.lifecycleEvent(
-                                        EditFlowPerf.Lifecycle.MCPToolCall.publicationOwnershipState,
-                                        correlation: lifecycleCorrelation,
-                                        EditFlowPerf.Dimensions(
-                                            toolName: toolName,
-                                            windowID: Self.currentToolDispatchAuthorization?.windowIdentity?.windowID,
-                                            runID: observerRunIDForCallbacksFinal?.uuidString,
-                                            providerActive: true,
-                                            networkScopeActive: Self.currentToolDispatchAuthorization?.windowIdentity != nil,
-                                            permitActive: true,
-                                            publicationPending: false,
-                                            terminalBarrier: false
-                                        )
-                                    )
-
-                                    let tracedOperation: @Sendable (PromptExportProviderEntryBridge?) async throws -> Value = { providerEntryBridge in
-                                        try promptExportExecutionEnvelope?.admissionDeadline.check()
-                                        guard await self.isCurrentConnectionCallLimiterResolution(
-                                            limiterResolution,
-                                            connectionID: connectionID
-                                        ) else {
-                                            throw ToolDispatchAdmissionError.connectionTerminal
-                                        }
-                                        try promptExportExecutionEnvelope?.admissionDeadline.check()
-                                        if let authorization = Self.currentToolDispatchAuthorization {
-                                            guard await self.isCurrentToolDispatchAuthorization(authorization) else {
-                                                throw ToolDispatchAdmissionError.connectionTerminal
-                                            }
-                                            try promptExportExecutionEnvelope?.admissionDeadline.check()
-                                            if let windowIdentity = authorization.windowIdentity,
-                                               await !(self.isCurrentWindowToolDispatchIdentity(windowIdentity))
-                                            {
-                                                throw ToolDispatchAdmissionError.windowTerminal
-                                            }
-                                            try promptExportExecutionEnvelope?.admissionDeadline.check()
-                                        }
-                                        return try await MCPToolExecutionHandlerPhaseContext.$recorder.withValue(handlerPhaseRecorder) {
-                                            let executeOperation = {
-                                                try promptExportExecutionEnvelope?.admissionDeadline.check()
-                                                return try await EditFlowPerf.measure(
-                                                    EditFlowPerf.Stage.MCPToolCall.resolvedProviderDispatch,
-                                                    EditFlowPerf.Dimensions(toolName: toolName),
-                                                    operation: { try await operation(providerEntryBridge) }
-                                                )
-                                            }
-                                            guard let promptExportMutationObservation else {
-                                                return try await executeOperation()
-                                            }
-                                            return try await MCPDomainProtectedMutationSettlementContext.$observer.withValue(
-                                                { promptExportMutationObservation.record($0) },
-                                                operation: executeOperation
-                                            )
+                                    },
+                                    clearAfterSettlement: { slot in
+                                        if let projection = await self.takeCodeStructureSettlementLimitNoticeAfterSettlement(slot: slot) {
+                                            await self.clearCodeStructureSettlementLimitNotice(windowID: slot.windowID, projection: projection)
                                         }
                                     }
-
-                                    @Sendable func recordSynchronousSettlement(
-                                        _ providerSettlement: MCPToolExecutionSettlement
-                                    ) async {
-                                        if let slot = settlementAdmission.slot,
-                                           let noticeProjection = await self.takeCodeStructureSettlementLimitNoticeAfterSettlement(
-                                               slot: slot
-                                           )
-                                        {
-                                            await self.clearCodeStructureSettlementLimitNotice(
-                                                windowID: slot.windowID,
-                                                projection: noticeProjection
-                                            )
-                                        }
-                                        let outcome = providerSettlement.rawValue
-                                        await emitExecutionTrace(.handlerCompleted, cancellationOutcome: providerSettlement)
-                                        EditFlowPerf.lifecycleEvent(
-                                            EditFlowPerf.Lifecycle.MCPToolCall.resolvedProviderEnded,
-                                            correlation: lifecycleCorrelation,
-                                            EditFlowPerf.Dimensions(toolName: toolName, outcome: outcome)
-                                        )
-                                        EditFlowPerf.lifecycleEvent(
-                                            EditFlowPerf.Lifecycle.MCPToolCall.publicationOwnershipState,
-                                            correlation: lifecycleCorrelation,
-                                            EditFlowPerf.Dimensions(
-                                                toolName: toolName,
-                                                outcome: providerSettlement == .success ? "provider_completed" : outcome,
-                                                windowID: Self.currentToolDispatchAuthorization?.windowIdentity?.windowID,
-                                                runID: observerRunIDForCallbacksFinal?.uuidString,
-                                                providerActive: false,
-                                                networkScopeActive: Self.currentToolDispatchAuthorization?.windowIdentity != nil,
-                                                permitActive: true,
-                                                publicationPending: true,
-                                                terminalBarrier: false
-                                            )
-                                        )
+                                )
+                                #if DEBUG
+                                    executionEffects.debugHostCompletion = { await self.debugAfterPromptExportHostCompletionForTesting }
+                                    executionEffects.debugProviderEntry = { connectionID, toolName in
+                                        await self.debugAfterPromptExportProviderEntryForTesting?(connectionID, toolName)
                                     }
-
-                                    @Sendable func recordDetachedSettlement(
-                                        _ providerSettlement: MCPToolExecutionSettlement
-                                    ) async {
-                                        if let slot = settlementAdmission.slot,
-                                           let noticeProjection = await self.takeCodeStructureSettlementLimitNoticeAfterSettlement(
-                                               slot: slot
-                                           )
-                                        {
-                                            await self.clearCodeStructureSettlementLimitNotice(
-                                                windowID: slot.windowID,
-                                                projection: noticeProjection
-                                            )
-                                        }
-                                        await emitExecutionTrace(
-                                            .detachedSettled,
-                                            cancellationRequested: true,
-                                            cancellationOutcome: providerSettlement,
-                                            cancellationOrigin: .watchdogDeadline,
-                                            settlement: .detached,
-                                            graceOutcome: .expired
-                                        )
-                                        EditFlowPerf.lifecycleEvent(
-                                            EditFlowPerf.Lifecycle.MCPToolCall.resolvedProviderEnded,
-                                            correlation: lifecycleCorrelation,
-                                            EditFlowPerf.Dimensions(
-                                                toolName: toolName,
-                                                outcome: "detached_settled_\(providerSettlement.rawValue)"
-                                            )
-                                        )
-                                        EditFlowPerf.lifecycleEvent(
-                                            EditFlowPerf.Lifecycle.MCPToolCall.publicationOwnershipState,
-                                            correlation: lifecycleCorrelation,
-                                            EditFlowPerf.Dimensions(
-                                                toolName: toolName,
-                                                outcome: "detached_settled",
-                                                windowID: settlementAdmission.slot?.windowID,
-                                                runID: observerRunIDForCallbacksFinal?.uuidString,
-                                                providerActive: false,
-                                                networkScopeActive: false,
-                                                permitActive: false,
-                                                publicationPending: false,
-                                                terminalBarrier: false
-                                            )
-                                        )
-                                    }
-
-                                    @Sendable func recordAbandonedSettlement(
-                                        _ providerSettlement: MCPToolExecutionSettlement
-                                    ) async {
-                                        MCPLifecycleDiagnostics.shared.record(.abandonedSettlement, connectionID: connectionID, invocationID: invocationID)
-                                        if let slot = settlementAdmission.slot,
-                                           let noticeProjection = await self.takeCodeStructureSettlementLimitNoticeAfterSettlement(
-                                               slot: slot
-                                           )
-                                        {
-                                            await self.clearCodeStructureSettlementLimitNotice(
-                                                windowID: slot.windowID,
-                                                projection: noticeProjection
-                                            )
-                                        }
-                                        await emitExecutionTrace(
-                                            .handlerCompleted,
-                                            cancellationRequested: true,
-                                            cancellationOutcome: providerSettlement,
-                                            cancellationOrigin: .requestCancellation
-                                        )
-                                        EditFlowPerf.lifecycleEvent(
-                                            EditFlowPerf.Lifecycle.MCPToolCall.resolvedProviderEnded,
-                                            correlation: lifecycleCorrelation,
-                                            EditFlowPerf.Dimensions(
-                                                toolName: toolName,
-                                                outcome: "request_cancelled_settled_\(providerSettlement.rawValue)"
-                                            )
-                                        )
-                                    }
-
-                                    @Sendable func recordForceDisconnectedSettlement(
-                                        _ providerSettlement: MCPToolExecutionSettlement
-                                    ) async {
-                                        MCPLifecycleDiagnostics.shared.record(.forceDisconnectedSettlement, connectionID: connectionID, invocationID: invocationID)
-                                        if let slot = settlementAdmission.slot,
-                                           let noticeProjection = await self.takeCodeStructureSettlementLimitNoticeAfterSettlement(
-                                               slot: slot
-                                           )
-                                        {
-                                            await self.clearCodeStructureSettlementLimitNotice(
-                                                windowID: slot.windowID,
-                                                projection: noticeProjection
-                                            )
-                                        }
-                                        EditFlowPerf.lifecycleEvent(
-                                            EditFlowPerf.Lifecycle.MCPToolCall.resolvedProviderEnded,
-                                            correlation: lifecycleCorrelation,
-                                            EditFlowPerf.Dimensions(
-                                                toolName: toolName,
-                                                outcome: "force_disconnected_settled_\(providerSettlement.rawValue)"
-                                            )
-                                        )
-                                    }
-
-                                    switch contract {
-                                    case let .bounded(deadline, cancellationGrace, _):
-                                        do {
-                                            let watchdogEnvironment: MCPToolExecutionWatchdogEnvironment
-                                            let cleanupNotAfter: Duration?
-                                            let operationCompletionInstant: @Sendable () -> Duration?
-                                            let watchdogOperation: @Sendable () async throws -> Value
-                                            if isPromptExport {
-                                                // Host validation runs in one task before the watchdog supervises
-                                                // that same task from the exact provider-entry instant. Outer-envelope
-                                                // cleanup policy remains absent for explicit client timeout modes.
-                                                let providerEntryBridge = PromptExportProviderEntryBridge(
-                                                    environment: executionWatchdogEnvironment,
-                                                    executionDeadline: deadline,
-                                                    cancellationGrace: cancellationGrace,
-                                                    outerCleanupNotAfter: promptExportExecutionEnvelope?.cleanupNotAfter
-                                                )
-                                                #if DEBUG
-                                                    let debugHostCompletion = await self.debugAfterPromptExportHostCompletionForTesting
-                                                #endif
-                                                let hostTask = Task<Value, Error> {
-                                                    defer {
-                                                        // Supervision can begin after this task finishes, so completion time
-                                                        // must be captured here rather than when Task.value is observed.
-                                                        let completionInstant = executionWatchdogEnvironment.now()
-                                                        providerEntryBridge.hostDidComplete(at: completionInstant)
-                                                        #if DEBUG
-                                                            debugHostCompletion?(connectionID, toolName, completionInstant)
-                                                        #endif
-                                                    }
-                                                    return try await tracedOperation(providerEntryBridge)
-                                                }
-                                                let initialEvent = await withTaskCancellationHandler {
-                                                    await providerEntryBridge.waitForInitialEvent()
-                                                } onCancel: {
-                                                    providerEntryBridge.cancel()
-                                                    hostTask.cancel()
-                                                }
-                                                switch initialEvent {
-                                                case let .providerEntered(providerEntry):
-                                                    #if DEBUG
-                                                        await self.debugAfterPromptExportProviderEntryForTesting?(
-                                                            connectionID,
-                                                            toolName
-                                                        )
-                                                    #endif
-                                                    // Once provider entry wins the bridge, the watchdog must retain
-                                                    // cleanup ownership even when request cancellation is already pending.
-                                                    if Task.isCancelled {
-                                                        hostTask.cancel()
-                                                    }
-                                                    watchdogEnvironment = providerEntry.watchdogEnvironment
-                                                    cleanupNotAfter = providerEntry.cleanupNotAfter
-                                                    operationCompletionInstant = {
-                                                        providerEntryBridge.recordedHostCompletionInstant()
-                                                    }
-                                                    watchdogOperation = {
-                                                        try await withTaskCancellationHandler {
-                                                            try await hostTask.value
-                                                        } onCancel: {
-                                                            hostTask.cancel()
-                                                        }
-                                                    }
-                                                case .providerEntryRejected, .hostCompleted:
-                                                    try Task.checkCancellation()
-                                                    return try await hostTask.value
-                                                case .cancelled:
-                                                    hostTask.cancel()
-                                                    throw CancellationError()
-                                                }
-                                            } else {
-                                                watchdogEnvironment = executionWatchdogEnvironment
-                                                cleanupNotAfter = nil
-                                                operationCompletionInstant = { nil }
-                                                watchdogOperation = { try await tracedOperation(nil) }
-                                            }
-
-                                            return try await MCPToolExecutionWatchdog.execute(
-                                                deadline: deadline,
-                                                cancellationGrace: cancellationGrace,
-                                                cleanupNotAfter: cleanupNotAfter,
-                                                cleanupDisposition: settlementAdmission.cleanupDisposition ?? .forceDisconnect,
-                                                settlementSlot: settlementAdmission.slot,
-                                                environment: watchdogEnvironment,
-                                                onEvent: { event in
-                                                    switch event {
-                                                    case .deadlineExpired:
-                                                        await emitExecutionTrace(.deadlineExpired)
-                                                    case let .cancellationRequested(origin):
-                                                        MCPLifecycleDiagnostics.shared.record(
-                                                            origin == .requestCancellation ? .requestCancellation : .deadlineCancellation,
-                                                            connectionID: connectionID,
-                                                            invocationID: invocationID
-                                                        )
-                                                        await emitExecutionTrace(
-                                                            .cancellationRequested,
-                                                            cancellationRequested: true,
-                                                            cancellationOrigin: origin
-                                                        )
-                                                    case let .settledDuringGrace(settlement, cancellationRequested):
-                                                        MCPLifecycleDiagnostics.shared.record(.settledDuringGrace, connectionID: connectionID, invocationID: invocationID)
-                                                        await emitExecutionTrace(
-                                                            .settledDuringGrace,
-                                                            cancellationRequested: cancellationRequested,
-                                                            cancellationOutcome: settlement,
-                                                            cancellationOrigin: cancellationRequested ? .watchdogDeadline : nil,
-                                                            graceOutcome: cancellationRequested ? .settled : .lateCompletion
-                                                        )
-                                                    case .cleanupGraceCappedByOuterEnvelope:
-                                                        MCPLifecycleDiagnostics.shared.record(.cleanupGraceExpired, connectionID: connectionID, invocationID: invocationID)
-                                                        await emitExecutionTrace(
-                                                            .cleanupGraceExpired,
-                                                            resolvedCleanupDisposition: .forceDisconnect,
-                                                            cancellationRequested: true,
-                                                            cancellationOrigin: .watchdogDeadline,
-                                                            graceOutcome: .capped,
-                                                            escalationReason: .outerEnvelopeCleanupCap
-                                                        )
-                                                    case let .cleanupGraceExpired(resolvedDisposition):
-                                                        MCPLifecycleDiagnostics.shared.record(.cleanupGraceExpired, connectionID: connectionID, invocationID: invocationID)
-                                                        await emitExecutionTrace(
-                                                            .cleanupGraceExpired,
-                                                            resolvedCleanupDisposition: resolvedDisposition,
-                                                            cancellationRequested: true,
-                                                            cancellationOrigin: .watchdogDeadline,
-                                                            graceOutcome: .expired,
-                                                            escalationReason: .handlerIgnoredCancellation
-                                                        )
-                                                    case .detachedForSettlement:
-                                                        await emitExecutionTrace(
-                                                            .detachedForSettlement,
-                                                            resolvedCleanupDisposition: .detachAndSettle,
-                                                            cancellationRequested: true,
-                                                            cancellationOrigin: .watchdogDeadline,
-                                                            settlement: .detached,
-                                                            graceOutcome: .expired,
-                                                            escalationReason: .detachDispositionHandlerIgnoredCancellation
-                                                        )
-                                                    }
-                                                },
-                                                onSynchronousSettlement: recordSynchronousSettlement,
-                                                onDetachedSettlement: recordDetachedSettlement,
-                                                onAbandonedSettlement: recordAbandonedSettlement,
-                                                onForceDisconnectedSettlement: recordForceDisconnectedSettlement,
-                                                operationCompletionInstant: operationCompletionInstant,
-                                                operation: watchdogOperation
-                                            )
-                                        } catch MCPToolExecutionWatchdogError.cleanupUnresponsive {
-                                            await emitExecutionTrace(
-                                                .connectionForceDisconnectRequested,
-                                                resolvedCleanupDisposition: .forceDisconnect,
-                                                cancellationRequested: true,
-                                                cancellationOrigin: .watchdogDeadline,
-                                                graceOutcome: .expired,
-                                                escalationReason: .handlerIgnoredCancellation
-                                            )
-                                            throw MCPToolExecutionWatchdogError.cleanupUnresponsive
-                                        }
-                                    case .longSynchronousCancellable,
-                                         .lifecycleManagedCancellable,
-                                         .interactiveCancellable,
-                                         .workspaceLifecycleCancellable:
-                                        do {
-                                            let value = try await tracedOperation(nil)
-                                            await recordSynchronousSettlement(.success)
-                                            return value
-                                        } catch {
-                                            let providerSettlement: MCPToolExecutionSettlement = MCPToolExecutionCancelledError.matches(error)
-                                                ? .cancellation
-                                                : .error
-                                            await recordSynchronousSettlement(providerSettlement)
-                                            throw error
-                                        }
-                                    }
-                                }
-
-                                @Sendable func validatePromptExportPublicationAuthority(
-                                    requiresUncancelledRequest: Bool = true
-                                ) async throws {
-                                    guard promptExportMutationObservation != nil else { return }
-                                    guard promptExportExecutionEnvelope?.responseDeliveryDeadline.hasExpired != true,
-                                          !requiresUncancelledRequest || !Task.isCancelled,
-                                          await self.isCurrentConnectionCallLimiterResolution(
-                                              limiterResolution,
-                                              connectionID: connectionID
-                                          ),
-                                          let authorization =
-                                          Self.currentToolDispatchAuthorization
-                                              ?? promptExportPublicationAuthorityObservation?.snapshot(),
-                                              await self.isCurrentToolDispatchAuthorization(authorization)
-                                    else {
-                                        throw PromptExportPublicationAuthorityLost()
-                                    }
-                                    if let windowIdentity = authorization.windowIdentity,
-                                       await !(self.isCurrentWindowToolDispatchIdentity(windowIdentity))
-                                    {
-                                        throw PromptExportPublicationAuthorityLost()
-                                    }
-                                }
-
-                                @Sendable func isPromptExportPublicationAuthorityCurrent() async -> Bool {
-                                    do {
-                                        try await validatePromptExportPublicationAuthority()
-                                        return true
-                                    } catch {
-                                        return false
-                                    }
-                                }
-
-                                @Sendable func isPromptExportCompletionObserverAuthorityCurrent() async -> Bool {
-                                    do {
-                                        // Request cancellation suppresses the response, but the watchdog-owned
-                                        // completion observer remains authoritative until its delivery fence expires.
-                                        try await validatePromptExportPublicationAuthority(
-                                            requiresUncancelledRequest: false
-                                        )
-                                        return true
-                                    } catch {
-                                        return false
-                                    }
-                                }
-
-                                @Sendable func droppedPromptExportPublicationPlaceholder() -> CallTool.Result {
-                                    // The outer final publication claim closes the transport before this
-                                    // placeholder can cross the SDK handler boundary.
-                                    Self.toolErrorResult(
-                                        rawJSON: capturedRawJSON,
-                                        message: "Publication authority was lost after '\(toolName)' completed."
-                                    )
-                                }
+                                #endif
+                                let executionSupervisor = MCPToolExecutionSupervisor(
+                                    toolName: toolName,
+                                    connectionID: connectionID,
+                                    invocationID: invocationID,
+                                    isPromptExport: isPromptExport,
+                                    selectedExecutionContract: selectedExecutionContract,
+                                    promptExportExecutionEnvelope: promptExportExecutionEnvelope,
+                                    fence: dispatchFence,
+                                    effects: executionEffects,
+                                    codeStructureSettlementRegistry: self.codeStructureSettlementRegistry,
+                                    executionWatchdogEnvironment: executionWatchdogEnvironment,
+                                    executionSink: executionSink,
+                                    handlerPhaseRecorder: handlerPhaseRecorder,
+                                    executionTraceOrigin: executionTraceOrigin,
+                                    evidenceOperationIdentity: evidenceOperationIdentity,
+                                    observerRunIDForCallbacksFinal: observerRunIDForCallbacksFinal,
+                                    resolvedRequestIdentity: resolvedRequestIdentity,
+                                    lifecycleCorrelation: lifecycleCorrelation,
+                                    promptExportMutationObservation: promptExportMutationObservation
+                                )
 
                                 @Sendable func handlerResult(_ result: CallTool.Result, outcome: String) -> CallTool.Result {
                                     EditFlowPerf.lifecycleEvent(
@@ -14201,166 +14996,24 @@ actor ServerNetworkManager {
                                     for error: Error,
                                     context: String
                                 ) async -> CallTool.Result? {
-                                    let isAdmissionExpiry = error is MCPDomainAdmissionDeadline.Expired
-                                        || (error as? MCPToolExecutionWatchdogError) == .admissionEnvelopeExpired
-                                    let code: String
-                                    let message: String
-                                    let outcome: String
-                                    let shouldForceDisconnect: Bool
-                                    let errorMetadata: [String: Value]
-                                    let selectedDeadlineDescription: String = {
-                                        guard let seconds = selectedExecutionContract?.deadline?.mcpSeconds else {
-                                            return "declared"
-                                        }
-                                        if seconds.rounded() == seconds {
-                                            return String(Int(seconds))
-                                        }
-                                        return seconds.formatted()
-                                    }()
-
-                                    switch error {
-                                    case ToolDispatchAdmissionError.connectionTerminal:
-                                        code = "tool_execution_connection_terminal"
-                                        message = "The MCP connection is closing."
-                                        outcome = "connectionTerminal"
-                                        shouldForceDisconnect = false
-                                        errorMetadata = [:]
-                                    case ToolDispatchAdmissionError.windowTerminal:
-                                        code = "tool_execution_window_terminal"
-                                        message = "The selected window is closing or no longer owns this tool catalog."
-                                        outcome = "windowTerminal"
-                                        shouldForceDisconnect = false
-                                        errorMetadata = [:]
-                                    case let MCPToolExecutionDispatchError.missingContract(missingToolName):
-                                        code = "tool_execution_contract_missing"
-                                        message = "No declared execution contract exists for MCP tool '\(missingToolName)'."
-                                        outcome = "executionContractMissing"
-                                        shouldForceDisconnect = false
-                                        errorMetadata = [:]
-                                    case let MCPToolExecutionDispatchError.structureSettlementBusy(windowID, busyContext):
-                                        code = "tool_execution_structure_settlement_busy"
-                                        let limitReached = busyContext.reason == .releasedProviderLimitReached
-                                        let abandoned = busyContext.reason == .abandoned
-                                        if limitReached {
-                                            let noticeProjection = await self.recordCodeStructureSettlementLimitNotice(
-                                                windowID: windowID
-                                            )
-                                            await self.presentCodeStructureSettlementLimitNotice(
-                                                windowID: windowID,
-                                                projection: noticeProjection
-                                            )
-                                            message = "Window \(windowID) reached its limit of one released cancellation-ignoring structure provider. Wait for it to settle or restart RepoPrompt CE."
-                                        } else if abandoned {
-                                            message = "A prior canceled MCP operation for window \(windowID) is still settling. Retry after the bounded recovery wait."
-                                        } else {
-                                            message = "A prior timed-out MCP operation for window \(windowID) is still settling. Retry after the bounded recovery wait."
-                                        }
-                                        outcome = "executionStructureSettlementBusy"
-                                        shouldForceDisconnect = false
-
-                                        var busyMetadata: [String: Value] = [
-                                            "retryable": .bool(!limitReached),
-                                            "busy_reason": .string(
-                                                limitReached
-                                                    ? "released_provider_limit_reached"
-                                                    : abandoned
-                                                    ? "abandoned_settlement_in_progress"
-                                                    : "detached_settlement_in_progress"
-                                            ),
-                                            "settlement": .string("busy"),
-                                            "origin_tool": .string(busyContext.originToolName),
-                                            "origin_invocation_id": .string(busyContext.originInvocationID.uuidString),
-                                            "origin_connection_id": .string(busyContext.originConnectionID.uuidString),
-                                            "detached_age_ms": .double(busyContext.detachedAge.mcpMilliseconds),
-                                            "last_handler_phase": .string(busyContext.handlerPhase ?? "unreported"),
-                                            "released_provider_count": .int(busyContext.releasedProviderCount)
-                                        ]
-                                        if let recoveryAfter = busyContext.recoveryAfter {
-                                            let recoveryAfterMilliseconds = max(
-                                                0,
-                                                Int(recoveryAfter.mcpMilliseconds.rounded(.up))
-                                            )
-                                            busyMetadata["retry_after_ms"] = .int(recoveryAfterMilliseconds)
-                                        }
-                                        errorMetadata = busyMetadata
-                                    case MCPToolExecutionDispatchError.structureSettlementWindowUnresolved:
-                                        code = "tool_execution_structure_settlement_window_unresolved"
-                                        message = "\(toolName) requires a resolved window before its settlement policy can be selected."
-                                        outcome = "executionStructureSettlementWindowUnresolved"
-                                        shouldForceDisconnect = false
-                                        errorMetadata = ["retryable": .bool(false)]
-                                    case is MCPDomainAdmissionDeadline.Expired,
-                                         MCPToolExecutionWatchdogError.admissionEnvelopeExpired:
-                                        code = "tool_execution_admission_timeout"
-                                        message = "Tool '\(toolName)' could not enter its provider while preserving the export execution envelope."
-                                        outcome = "executionAdmissionTimeout"
-                                        shouldForceDisconnect = false
-                                        errorMetadata = [
-                                            "retryable": .bool(true),
-                                            "mutation_state": .string("not_applied"),
-                                            "operation_id": .string(promptExportOperationID),
-                                            "tool": .string(toolName),
-                                            "cancellation_origin": .string(
-                                                promptExportExecutionEnvelope?.cancellationOrigin.rawValue
-                                                    ?? MCPToolExecutionCancellationOrigin.serverExportEnvelope.rawValue
-                                            ),
-                                            "settlement": .string("admission_timeout")
-                                        ]
-                                    case let MCPToolExecutionWatchdogError.executionTimedOut(settlement):
-                                        code = "tool_execution_timeout"
-                                        message = "Tool '\(toolName)' exceeded its \(selectedDeadlineDescription)-second execution contract and settled as \(settlement.rawValue) during cancellation grace."
-                                        outcome = "executionTimeout"
-                                        shouldForceDisconnect = false
-                                        errorMetadata = [
-                                            "cancellation_origin": .string(MCPToolExecutionCancellationOrigin.watchdogDeadline.rawValue),
-                                            "settlement": .string(settlement.rawValue)
-                                        ].merging(
-                                            promptExportMutationObservation?.errorMetadata(toolName: toolName) ?? [:],
-                                            uniquingKeysWith: { _, authorityValue in authorityValue }
-                                        )
-                                    case MCPToolExecutionWatchdogError.executionDetached:
-                                        let mutationOutcomeMayStillReconcile = toolName == MCPWindowToolName.fileActions
-                                        code = "tool_execution_timeout"
-                                        message = mutationOutcomeMayStillReconcile
-                                            ? "Tool '\(toolName)' exceeded its \(selectedDeadlineDescription)-second execution contract. Watchdog cancellation did not settle the mutation provider during grace, so it was detached for eventual reconciliation. Inspect the filesystem before issuing another mutation."
-                                            : "Tool '\(toolName)' exceeded its \(selectedDeadlineDescription)-second execution contract. Watchdog cancellation did not settle the read-only provider during grace, so it was detached for eventual cleanup."
-                                        outcome = "executionDetached"
-                                        shouldForceDisconnect = false
-                                        errorMetadata = [
-                                            "retryable": .bool(!mutationOutcomeMayStillReconcile),
-                                            "cancellation_origin": .string(MCPToolExecutionCancellationOrigin.watchdogDeadline.rawValue),
-                                            "settlement": .string("detached")
-                                        ]
-                                    case MCPToolExecutionWatchdogError.cleanupUnresponsive:
-                                        code = "tool_execution_cleanup_unresponsive"
-                                        message = "Tool '\(toolName)' exceeded its \(selectedDeadlineDescription)-second execution contract and did not stop during cancellation grace. The MCP connection was force-disconnected."
-                                        outcome = "executionCleanupUnresponsive"
-                                        shouldForceDisconnect = true
-                                        errorMetadata = [
-                                            "retryable": .bool(false),
-                                            "cancellation_origin": .string(MCPToolExecutionCancellationOrigin.watchdogDeadline.rawValue),
-                                            "settlement": .string("force_disconnect")
-                                        ].merging(
-                                            promptExportMutationObservation?.errorMetadata(toolName: toolName) ?? [:],
-                                            uniquingKeysWith: { _, authorityValue in authorityValue }
-                                        )
-                                    case let protectedError as DomainProtectedMutationError
-                                        where promptExportMutationObservation != nil:
-                                        let settlement = protectedError.settlement
-                                        code = "protected_mutation_indeterminate_after_commit"
-                                        message = protectedError.localizedDescription
-                                        outcome = "protectedMutationIndeterminateAfterCommit"
-                                        shouldForceDisconnect = false
-                                        errorMetadata = [
-                                            "mutation_state": .string(settlement.state.rawValue),
-                                            "retryable": .bool(false),
-                                            "operation_id": .string(settlement.operationID),
-                                            "tool": .string(toolName),
-                                            "settlement": .string("error")
-                                        ]
-                                    default:
-                                        return nil
+                                    guard let failure = MCPServerExecutionFailure.classify(
+                                        error,
+                                        toolName: toolName,
+                                        selectedExecutionContract: selectedExecutionContract,
+                                        promptExportOperationID: promptExportOperationID,
+                                        promptExportExecutionEnvelope: promptExportExecutionEnvelope,
+                                        promptExportMutationObservation: promptExportMutationObservation
+                                    ) else { return nil }
+                                    if let windowID = failure.limitReachedWindowID {
+                                        let noticeProjection = await self.recordCodeStructureSettlementLimitNotice(windowID: windowID)
+                                        await self.presentCodeStructureSettlementLimitNotice(windowID: windowID, projection: noticeProjection)
                                     }
+                                    let code = failure.code
+                                    let message = failure.message
+                                    let outcome = failure.outcome
+                                    let shouldForceDisconnect = failure.shouldForceDisconnect
+                                    let errorMetadata = failure.errorMetadata
+                                    let isAdmissionExpiry = failure.isAdmissionExpiry
 
                                     log.error("MCP execution contract failure tool=\(toolName) context=\(context) code=\(code)")
                                     var errorJSONObject: [String: Value] = [
@@ -14373,9 +15026,9 @@ actor ServerNetworkManager {
                                     }
                                     let errorJSON = ToolOutputFormatter.rawJSONString(.object(errorJSONObject))
                                     if !isAdmissionExpiry,
-                                       await isPromptExportCompletionObserverAuthorityCurrent(),
+                                       await publicationGate.isCompletionObserverCurrent(),
                                        let runID = await self.toolTrackingRunIDForCompletion(
-                                           callTimeRunID: observerRunIDForCallbacksFinal,
+                                           callTimeRunID: observerRunIDForCallbacksFinal, modelOnly: isMemoryOnlyModelCall,
                                            connectionID: connectionID,
                                            toolName: toolName,
                                            invocationID: invocationID,
@@ -14389,7 +15042,7 @@ actor ServerNetworkManager {
                                             args: nil,
                                             resultJSON: errorJSON,
                                             isError: true,
-                                            shouldDeliver: isPromptExportCompletionObserverAuthorityCurrent
+                                            shouldDeliver: { await publicationGate.isCompletionObserverCurrent() }
                                         )
                                     }
 
@@ -14490,11 +15143,19 @@ actor ServerNetworkManager {
                                     EditFlowPerf.end(EditFlowPerf.Stage.MCPToolCall.serviceToolLookup, serviceToolLookupState)
                                     endPermitPreDispatchEnvelopeIfNeeded()
 
-                                    let invocationSecurityContext = await self.domainInvocationSecurityContext(
-                                        connectionID: connectionID,
-                                        invocationID: invocationID,
-                                        toolName: toolName
-                                    )
+                                    let invocationSecurityContext: DomainToolInvocationSecurityContext
+                                    if isMemoryOnlyModelCall {
+                                        guard let context = try? await self.modelInvocationSecurityContext(
+                                            connectionID: connectionID, invocationID: invocationID, expectedRoute: modelRouteToken
+                                        ) else {
+                                            return Self.toolErrorResult(rawJSON: capturedRawJSON, message: memoryRouteUnavailableMessage)
+                                        }
+                                        invocationSecurityContext = context
+                                    } else {
+                                        invocationSecurityContext = await self.domainInvocationSecurityContext(
+                                            connectionID: connectionID, invocationID: invocationID, toolName: toolName
+                                        )
+                                    }
                                     let admittedDomainContext: MCPDomainAdmittedContext? = if let hint = capturedTabContextHint,
                                                                                               let workspaceID = hint.workspaceID,
                                                                                               let admittedWindowID = hint.windowID ?? chosenID
@@ -14508,41 +15169,110 @@ actor ServerNetworkManager {
                                     } else {
                                         nil
                                     }
-                                    let resolvedOperation: @Sendable (PromptExportProviderEntryBridge?) async throws -> Value = { providerEntryBridge in
-                                        #if DEBUG
-                                            if let operation = await self.debugResolvedToolOperationOverrides[toolName] {
-                                                try providerEntryBridge?.providerWillEnter()
-                                                MCPLifecycleDiagnostics.shared.record(.providerEntered, connectionID: connectionID, invocationID: invocationID)
-                                                defer {
-                                                    MCPLifecycleDiagnostics.shared.record(.providerReturning, connectionID: connectionID, invocationID: invocationID)
-                                                }
-                                                return try await operation()
+                                    let resolvedInvocation = MCPServerResolvedInvocation(
+                                        host: { await self.domainHost },
+                                        invocationID: invocationID,
+                                        connectionID: connectionID,
+                                        resolution: resolvedTool,
+                                        arguments: effectiveArgs,
+                                        securityContext: invocationSecurityContext,
+                                        admittedContext: admittedDomainContext,
+                                        admissionDeadline: promptExportExecutionEnvelope?.admissionDeadline
+                                    )
+                                    let resolvedOperation: @Sendable (PromptExportProviderEntryBridge?, ToolInvocationContext) async throws -> Value = { providerEntryBridge, invocationContext in
+                                        let diagnosticAdapter = MCPInvocationDiagnosticAdapter()
+                                        return try await resolvedInvocation.invoke(
+                                            context: invocationContext,
+                                            providerEntry: providerEntryBridge,
+                                            diagnosticSink: { diagnosticAdapter.report($0) },
+                                            testOperation: {
+                                                #if DEBUG
+                                                    await self.debugResolvedToolOperationOverrides[toolName]
+                                                #else
+                                                    nil
+                                                #endif
                                             }
-                                        #endif
-                                        return try await self.domainHost.invoke(MCPDomainHostInvocation(
-                                            invocationID: invocationID,
-                                            connectionID: connectionID,
-                                            resolution: resolvedTool,
-                                            arguments: effectiveArgs,
-                                            securityContext: invocationSecurityContext,
-                                            admittedContext: admittedDomainContext,
-                                            admissionDeadline: promptExportExecutionEnvelope?.admissionDeadline,
-                                            onProviderEntry: {
-                                                try providerEntryBridge?.providerWillEnter()
-                                                MCPLifecycleDiagnostics.shared.record(.providerEntered, connectionID: connectionID, invocationID: invocationID)
-                                            },
-                                            onProviderReturn: {
-                                                MCPLifecycleDiagnostics.shared.record(.providerReturning, connectionID: connectionID, invocationID: invocationID)
-                                            }
-                                        ))
+                                        )
                                     }
+
+                                    let completionPublisher = MCPToolCompletionPublisher(
+                                        toolName: toolName, supervisor: executionSupervisor, gate: publicationGate,
+                                        beforeFormatting: {
+                                            #if DEBUG
+                                                await self.debugBeforeToolResultFormattingForTesting?(connectionID, toolName)
+                                            #endif
+                                        },
+                                        beforeObservers: {
+                                            #if DEBUG
+                                                await self.debugBeforeToolCompletionObserversForTesting?(connectionID, toolName)
+                                            #endif
+                                        },
+                                        format: { Self.formatToolResult(toolName: toolName, args: effectiveArgsForFormatter, value: $0) },
+                                        notify: { value, isError, windowScoped in
+                                            let context = (windowScoped ? "window-scoped" : "global") + (isError ? " error" : " success")
+                                            guard let runID = await self.toolTrackingRunIDForCompletion(
+                                                callTimeRunID: observerRunIDForCallbacksFinal, modelOnly: isMemoryOnlyModelCall,
+                                                connectionID: connectionID, toolName: toolName, invocationID: invocationID, context: context
+                                            ) else { return }
+                                            let resultJSON = EditFlowPerf.measure(
+                                                EditFlowPerf.Stage.MCPToolCall.completionObserverResultEncoding,
+                                                EditFlowPerf.Dimensions(toolName: toolName)
+                                            ) { ToolOutputFormatter.rawJSONString(value) }
+                                            let eventObserverCount = await EditFlowPerf.measure(
+                                                EditFlowPerf.Stage.MCPToolCall.completionObserverCallbacks,
+                                                EditFlowPerf.Dimensions(toolName: toolName)
+                                            ) {
+                                                if windowScoped, !isError {
+                                                    return await MCPInvocationContextBridge.withInvocation(networkInvocationContext) {
+                                                        await self.fireToolCompletedObservers(
+                                                            runID: runID,
+                                                            invocationID: invocationID,
+                                                            toolName: toolName,
+                                                            args: capturedArguments,
+                                                            resultJSON: resultJSON,
+                                                            isError: false,
+                                                            shouldDeliver: { await publicationGate.isPublicationCurrent() }
+                                                        )
+                                                    }
+                                                }
+                                                if isError {
+                                                    return await self.fireToolCompletedObservers(
+                                                        runID: runID,
+                                                        invocationID: invocationID,
+                                                        toolName: toolName,
+                                                        args: capturedArguments,
+                                                        resultJSON: resultJSON,
+                                                        isError: true,
+                                                        shouldDeliver: { await publicationGate.isCompletionObserverCurrent() }
+                                                    )
+                                                }
+                                                return await self.fireToolCompletedObservers(
+                                                    runID: runID,
+                                                    invocationID: invocationID,
+                                                    toolName: toolName,
+                                                    args: capturedArguments,
+                                                    resultJSON: resultJSON,
+                                                    isError: false
+                                                )
+                                            }
+                                            #if DEBUG
+                                                if toolName == "agent_run" {
+                                                    print("[ACPAgentRunToolTracking] MCP observer completion tool=\(toolName) conn=\(connectionID.uuidString) runID=\(runID.uuidString) invocation=\(invocationID.uuidString) eventObservers=\(eventObserverCount) isError=\(isError) resultChars=\(resultJSON.count)")
+                                                }
+                                            #endif
+                                        },
+                                        errorResult: { Self.toolErrorResult(rawJSON: capturedRawJSON, message: "Error: \($0)") },
+                                        logError: { log.error("Error executing tool \(toolName): \($0.localizedDescription)") },
+                                        finish: { handlerResult($0, outcome: $1) }
+                                    )
 
                                     // Window-scoped bindings retain exact registry generation ownership.
                                     if case let .window(registeredWindowID) = resolvedTool.scope {
                                         let ownershipWindowID = chosenID ?? registeredWindowID
                                         guard let windowDispatchIdentity = await self.captureWindowToolDispatchIdentity(
                                             windowID: ownershipWindowID,
-                                            catalogRegistrationHandle: resolvedTool.registrationHandle
+                                            catalogRegistrationHandle: resolvedTool.registrationHandle,
+                                            modelRouteToken: modelRouteToken
                                         ) else {
                                             return Self.executionContractToolErrorResult(
                                                 rawJSON: capturedRawJSON,
@@ -14553,7 +15283,8 @@ actor ServerNetworkManager {
                                         let dispatchAuthorization = await self.toolDispatchAuthorization(
                                             connectionID: connectionID,
                                             resolution: limiterResolution,
-                                            windowIdentity: windowDispatchIdentity
+                                            windowIdentity: windowDispatchIdentity,
+                                            policyAdmissionToken: policyAdmissionToken
                                         )
                                         promptExportPublicationAuthorityObservation?.bind(dispatchAuthorization)
                                         let explicitWindowRoutingHint = Self.explicitWindowRoutingHint(
@@ -14561,6 +15292,10 @@ actor ServerNetworkManager {
                                             toolName: toolName,
                                             explicitWindowID: capturedWindowID,
                                             authorization: dispatchAuthorization
+                                        )
+                                        let dispatchInvocationContext = networkInvocationContext.withDispatchAuthorization(
+                                            dispatchAuthorization,
+                                            explicitWindowRoutingHint: explicitWindowRoutingHint
                                         )
                                         do {
                                             return try await self.withWindowToolOwnership(
@@ -14571,109 +15306,17 @@ actor ServerNetworkManager {
                                                 windowIdentity: windowDispatchIdentity,
                                                 recordScope: shouldTrackToolOwnership
                                             ) {
-                                                try await Self.$currentToolDispatchAuthorization.withValue(dispatchAuthorization) {
-                                                    let value = try await Self.$currentExplicitWindowRoutingHint.withValue(explicitWindowRoutingHint) {
-                                                        try await EditFlowPerf.measure(
-                                                            EditFlowPerf.Stage.MCPToolCall.dispatch,
-                                                            EditFlowPerf.Dimensions(toolName: toolName)
-                                                        ) {
-                                                            try await dispatchResolvedProvider(resolvedOperation)
+                                                try await Self.currentToolDispatchAuthorizationTaskLocal.withValue(dispatchAuthorization) {
+                                                    try await completionPublisher.dispatchAndComplete(operation: {
+                                                        try await Self.currentExplicitWindowRoutingHintTaskLocal.withValue(explicitWindowRoutingHint) {
+                                                            try await executionSupervisor.dispatch(resolvedOperation, invocationContext: dispatchInvocationContext)
                                                         }
-                                                    }
-                                                    releaseResourceAdmissionLeases(outcome: "provider_success")
-                                                    let permitPostDispatchEnvelopeState = EditFlowPerf.begin(
-                                                        EditFlowPerf.Stage.MCPToolCall.permitPostDispatchEnvelope,
-                                                        EditFlowPerf.Dimensions(toolName: toolName, outcome: "success")
-                                                    )
-                                                    defer { EditFlowPerf.end(EditFlowPerf.Stage.MCPToolCall.permitPostDispatchEnvelope, permitPostDispatchEnvelopeState) }
-
-                                                    await reportPromptExportPostProviderPhase(.promptExportFormatting)
-                                                    #if DEBUG
-                                                        await self.debugBeforeToolResultFormattingForTesting?(connectionID, toolName)
-                                                    #endif
-                                                    try await validatePromptExportPublicationAuthority()
-                                                    // Build well‑structured, human‑readable content blocks for the result
-                                                    let contentBlocks = EditFlowPerf.measure(
-                                                        EditFlowPerf.Stage.MCPToolCall.formatResult,
-                                                        EditFlowPerf.Dimensions(toolName: toolName)
-                                                    ) {
-                                                        Self.formatToolResult(
-                                                            toolName: toolName,
-                                                            args: effectiveArgsForFormatter,
-                                                            value: value
-                                                        )
-                                                    }
-                                                    EditFlowPerf.lifecycleEvent(
-                                                        EditFlowPerf.Lifecycle.MCPToolCall.formatResultReturned,
-                                                        EditFlowPerf.Dimensions(toolName: toolName)
-                                                    )
-                                                    await reportPromptExportPostProviderPhase(
-                                                        .promptExportFormatting,
-                                                        transition: .completed
-                                                    )
-                                                    await reportPromptExportPostProviderPhase(.promptExportPublication)
-
-                                                    // Fire completion observer with result for detailed UI rendering
-                                                    #if DEBUG
-                                                        await self.debugBeforeToolCompletionObserversForTesting?(connectionID, toolName)
-                                                    #endif
-                                                    try await validatePromptExportPublicationAuthority()
-                                                    await EditFlowPerf.measure(
-                                                        EditFlowPerf.Stage.MCPToolCall.completionObservers,
-                                                        EditFlowPerf.Dimensions(toolName: toolName)
-                                                    ) {
-                                                        if let runID = await self.toolTrackingRunIDForCompletion(callTimeRunID: observerRunIDForCallbacksFinal, connectionID: connectionID, toolName: toolName, invocationID: invocationID, context: "window-scoped success") {
-                                                            let resultJSON = EditFlowPerf.measure(
-                                                                EditFlowPerf.Stage.MCPToolCall.completionObserverResultEncoding,
-                                                                EditFlowPerf.Dimensions(toolName: toolName)
-                                                            ) {
-                                                                ToolOutputFormatter.rawJSONString(value)
-                                                            }
-                                                            let eventObserverCount = await EditFlowPerf.measure(
-                                                                EditFlowPerf.Stage.MCPToolCall.completionObserverCallbacks,
-                                                                EditFlowPerf.Dimensions(toolName: toolName)
-                                                            ) {
-                                                                await self.fireToolCompletedObservers(
-                                                                    runID: runID,
-                                                                    invocationID: invocationID,
-                                                                    toolName: toolName,
-                                                                    args: capturedArguments,
-                                                                    resultJSON: resultJSON,
-                                                                    isError: false,
-                                                                    shouldDeliver: isPromptExportPublicationAuthorityCurrent
-                                                                )
-                                                            }
-                                                            #if DEBUG
-                                                                if toolName == "agent_run" {
-                                                                    print("[ACPAgentRunToolTracking] MCP observer completion tool=\(toolName) conn=\(connectionID.uuidString) runID=\(runID.uuidString) invocation=\(invocationID.uuidString) eventObservers=\(eventObserverCount) isError=false resultChars=\(resultJSON.count)")
-                                                                }
-                                                            #endif
-                                                        }
-                                                    }
-                                                    EditFlowPerf.lifecycleEvent(
-                                                        EditFlowPerf.Lifecycle.MCPToolCall.completionObserverReturned,
-                                                        EditFlowPerf.Dimensions(toolName: toolName, status: "success")
-                                                    )
-
-                                                    // Note: context_builder caller termination is NOT done here.
-                                                    // The spawned agent connection is terminated by ContextBuilderAgentViewModel
-                                                    // when the run completes. This prevents killing the host MCP client
-                                                    // (e.g., Claude Desktop) that invoked context_builder.
-
-                                                    try await validatePromptExportPublicationAuthority()
-                                                    await reportPromptExportPostProviderPhase(
-                                                        .promptExportPublication,
-                                                        transition: .completed
-                                                    )
-                                                    return handlerResult(
-                                                        CallTool.Result(content: contentBlocks, isError: false),
-                                                        outcome: "success"
-                                                    )
+                                                    }, windowScoped: true, release: { releaseResourceAdmissionLeases(outcome: "provider_success") })
                                                 }
                                             }
                                         } catch is PromptExportPublicationAuthorityLost {
                                             releaseResourceAdmissionLeases(outcome: "publication_authority_lost")
-                                            return droppedPromptExportPublicationPlaceholder()
+                                            return publicationGate.droppedPublicationResult()
                                         } catch {
                                             releaseResourceAdmissionLeasesAfterProviderError(error)
                                             if let failure = await executionContractFailureResult(
@@ -14682,144 +15325,14 @@ actor ServerNetworkManager {
                                             ) {
                                                 return failure
                                             }
-                                            let permitPostDispatchEnvelopeState = EditFlowPerf.begin(
-                                                EditFlowPerf.Stage.MCPToolCall.permitPostDispatchEnvelope,
-                                                EditFlowPerf.Dimensions(toolName: toolName, outcome: "dispatchError")
-                                            )
-                                            defer { EditFlowPerf.end(EditFlowPerf.Stage.MCPToolCall.permitPostDispatchEnvelope, permitPostDispatchEnvelopeState) }
-                                            log.error("Error executing tool \(toolName): \(error.localizedDescription)")
-                                            await EditFlowPerf.measure(
-                                                EditFlowPerf.Stage.MCPToolCall.completionObservers,
-                                                EditFlowPerf.Dimensions(toolName: toolName)
-                                            ) {
-                                                if await isPromptExportCompletionObserverAuthorityCurrent(),
-                                                   let runID = await self.toolTrackingRunIDForCompletion(
-                                                       callTimeRunID: observerRunIDForCallbacksFinal,
-                                                       connectionID: connectionID,
-                                                       toolName: toolName,
-                                                       invocationID: invocationID,
-                                                       context: "window-scoped error"
-                                                   )
-                                                {
-                                                    let errorJSON = EditFlowPerf.measure(
-                                                        EditFlowPerf.Stage.MCPToolCall.completionObserverResultEncoding,
-                                                        EditFlowPerf.Dimensions(toolName: toolName)
-                                                    ) {
-                                                        ToolOutputFormatter.rawJSONString(.object(["error": .string(error.localizedDescription), "tool": .string(toolName)]))
-                                                    }
-                                                    let eventObserverCount = await EditFlowPerf.measure(
-                                                        EditFlowPerf.Stage.MCPToolCall.completionObserverCallbacks,
-                                                        EditFlowPerf.Dimensions(toolName: toolName)
-                                                    ) {
-                                                        await self.fireToolCompletedObservers(
-                                                            runID: runID,
-                                                            invocationID: invocationID,
-                                                            toolName: toolName,
-                                                            args: capturedArguments,
-                                                            resultJSON: errorJSON,
-                                                            isError: true,
-                                                            shouldDeliver: isPromptExportCompletionObserverAuthorityCurrent
-                                                        )
-                                                    }
-                                                    #if DEBUG
-                                                        if toolName == "agent_run" {
-                                                            print("[ACPAgentRunToolTracking] MCP observer completion tool=\(toolName) conn=\(connectionID.uuidString) runID=\(runID.uuidString) invocation=\(invocationID.uuidString) eventObservers=\(eventObserverCount) isError=true resultChars=\(errorJSON.count)")
-                                                        }
-                                                    #endif
-                                                }
-                                            }
-                                            EditFlowPerf.lifecycleEvent(
-                                                EditFlowPerf.Lifecycle.MCPToolCall.completionObserverReturned,
-                                                EditFlowPerf.Dimensions(toolName: toolName, status: "dispatchError")
-                                            )
-                                            return handlerResult(
-                                                Self.toolErrorResult(rawJSON: capturedRawJSON, message: "Error: \(error)"),
-                                                outcome: "dispatchError"
-                                            )
+                                            return await completionPublisher.failure(error, windowScoped: true)
                                         }
                                     } else {
                                         // Not window-scoped → no ownership tracking needed
                                         do {
-                                            let value = try await EditFlowPerf.measure(
-                                                EditFlowPerf.Stage.MCPToolCall.dispatch,
-                                                EditFlowPerf.Dimensions(toolName: toolName)
-                                            ) {
-                                                try await dispatchResolvedProvider(resolvedOperation)
-                                            }
-                                            releaseResourceAdmissionLeases(outcome: "provider_success")
-                                            let permitPostDispatchEnvelopeState = EditFlowPerf.begin(
-                                                EditFlowPerf.Stage.MCPToolCall.permitPostDispatchEnvelope,
-                                                EditFlowPerf.Dimensions(toolName: toolName, outcome: "success")
-                                            )
-                                            defer { EditFlowPerf.end(EditFlowPerf.Stage.MCPToolCall.permitPostDispatchEnvelope, permitPostDispatchEnvelopeState) }
-
-                                            #if DEBUG
-                                                await self.debugBeforeToolResultFormattingForTesting?(connectionID, toolName)
-                                            #endif
-                                            // Build well‑structured, human‑readable content blocks for the result
-                                            let contentBlocks = EditFlowPerf.measure(
-                                                EditFlowPerf.Stage.MCPToolCall.formatResult,
-                                                EditFlowPerf.Dimensions(toolName: toolName)
-                                            ) {
-                                                Self.formatToolResult(
-                                                    toolName: toolName,
-                                                    args: effectiveArgsForFormatter,
-                                                    value: value
-                                                )
-                                            }
-                                            EditFlowPerf.lifecycleEvent(
-                                                EditFlowPerf.Lifecycle.MCPToolCall.formatResultReturned,
-                                                EditFlowPerf.Dimensions(toolName: toolName)
-                                            )
-
-                                            // Fire completion observer with result for detailed UI rendering
-                                            #if DEBUG
-                                                await self.debugBeforeToolCompletionObserversForTesting?(connectionID, toolName)
-                                            #endif
-                                            await EditFlowPerf.measure(
-                                                EditFlowPerf.Stage.MCPToolCall.completionObservers,
-                                                EditFlowPerf.Dimensions(toolName: toolName)
-                                            ) {
-                                                if await isPromptExportPublicationAuthorityCurrent(),
-                                                   let runID = await self.toolTrackingRunIDForCompletion(
-                                                       callTimeRunID: observerRunIDForCallbacksFinal,
-                                                       connectionID: connectionID,
-                                                       toolName: toolName,
-                                                       invocationID: invocationID,
-                                                       context: "global success"
-                                                   )
-                                                {
-                                                    let resultJSON = EditFlowPerf.measure(
-                                                        EditFlowPerf.Stage.MCPToolCall.completionObserverResultEncoding,
-                                                        EditFlowPerf.Dimensions(toolName: toolName)
-                                                    ) {
-                                                        ToolOutputFormatter.rawJSONString(value)
-                                                    }
-                                                    let eventObserverCount = await EditFlowPerf.measure(
-                                                        EditFlowPerf.Stage.MCPToolCall.completionObserverCallbacks,
-                                                        EditFlowPerf.Dimensions(toolName: toolName)
-                                                    ) {
-                                                        await self.fireToolCompletedObservers(runID: runID, invocationID: invocationID, toolName: toolName, args: capturedArguments, resultJSON: resultJSON, isError: false)
-                                                    }
-                                                    #if DEBUG
-                                                        if toolName == "agent_run" {
-                                                            print("[ACPAgentRunToolTracking] MCP observer completion tool=\(toolName) conn=\(connectionID.uuidString) runID=\(runID.uuidString) invocation=\(invocationID.uuidString) eventObservers=\(eventObserverCount) isError=false resultChars=\(resultJSON.count)")
-                                                        }
-                                                    #endif
-                                                }
-                                            }
-                                            EditFlowPerf.lifecycleEvent(
-                                                EditFlowPerf.Lifecycle.MCPToolCall.completionObserverReturned,
-                                                EditFlowPerf.Dimensions(toolName: toolName, status: "success")
-                                            )
-
-                                            // Note: context_builder caller termination is NOT done here.
-                                            // See comment in window-scoped branch above.
-
-                                            return handlerResult(
-                                                CallTool.Result(content: contentBlocks, isError: false),
-                                                outcome: "success"
-                                            )
+                                            return try await completionPublisher.dispatchAndComplete(operation: {
+                                                try await executionSupervisor.dispatch(resolvedOperation, invocationContext: networkInvocationContext)
+                                            }, windowScoped: false, release: { releaseResourceAdmissionLeases(outcome: "provider_success") })
                                         } catch {
                                             releaseResourceAdmissionLeasesAfterProviderError(error)
                                             if let failure = await executionContractFailureResult(
@@ -14828,60 +15341,7 @@ actor ServerNetworkManager {
                                             ) {
                                                 return failure
                                             }
-                                            let permitPostDispatchEnvelopeState = EditFlowPerf.begin(
-                                                EditFlowPerf.Stage.MCPToolCall.permitPostDispatchEnvelope,
-                                                EditFlowPerf.Dimensions(toolName: toolName, outcome: "dispatchError")
-                                            )
-                                            defer { EditFlowPerf.end(EditFlowPerf.Stage.MCPToolCall.permitPostDispatchEnvelope, permitPostDispatchEnvelopeState) }
-                                            log.error("Error executing tool \(toolName): \(error.localizedDescription)")
-                                            await EditFlowPerf.measure(
-                                                EditFlowPerf.Stage.MCPToolCall.completionObservers,
-                                                EditFlowPerf.Dimensions(toolName: toolName)
-                                            ) {
-                                                if await isPromptExportCompletionObserverAuthorityCurrent(),
-                                                   let runID = await self.toolTrackingRunIDForCompletion(
-                                                       callTimeRunID: observerRunIDForCallbacksFinal,
-                                                       connectionID: connectionID,
-                                                       toolName: toolName,
-                                                       invocationID: invocationID,
-                                                       context: "global error"
-                                                   )
-                                                {
-                                                    let errorJSON = EditFlowPerf.measure(
-                                                        EditFlowPerf.Stage.MCPToolCall.completionObserverResultEncoding,
-                                                        EditFlowPerf.Dimensions(toolName: toolName)
-                                                    ) {
-                                                        ToolOutputFormatter.rawJSONString(.object(["error": .string(error.localizedDescription), "tool": .string(toolName)]))
-                                                    }
-                                                    let eventObserverCount = await EditFlowPerf.measure(
-                                                        EditFlowPerf.Stage.MCPToolCall.completionObserverCallbacks,
-                                                        EditFlowPerf.Dimensions(toolName: toolName)
-                                                    ) {
-                                                        await self.fireToolCompletedObservers(
-                                                            runID: runID,
-                                                            invocationID: invocationID,
-                                                            toolName: toolName,
-                                                            args: capturedArguments,
-                                                            resultJSON: errorJSON,
-                                                            isError: true,
-                                                            shouldDeliver: isPromptExportCompletionObserverAuthorityCurrent
-                                                        )
-                                                    }
-                                                    #if DEBUG
-                                                        if toolName == "agent_run" {
-                                                            print("[ACPAgentRunToolTracking] MCP observer completion tool=\(toolName) conn=\(connectionID.uuidString) runID=\(runID.uuidString) invocation=\(invocationID.uuidString) eventObservers=\(eventObserverCount) isError=true resultChars=\(errorJSON.count)")
-                                                        }
-                                                    #endif
-                                                }
-                                            }
-                                            EditFlowPerf.lifecycleEvent(
-                                                EditFlowPerf.Lifecycle.MCPToolCall.completionObserverReturned,
-                                                EditFlowPerf.Dimensions(toolName: toolName, status: "dispatchError")
-                                            )
-                                            return handlerResult(
-                                                Self.toolErrorResult(rawJSON: capturedRawJSON, message: "Error: \(error)"),
-                                                outcome: "dispatchError"
-                                            )
+                                            return await completionPublisher.failure(error, windowScoped: false)
                                         }
                                     }
                                 }
@@ -14904,7 +15364,7 @@ actor ServerNetworkManager {
                                     ) {
                                         ToolOutputFormatter.rawJSONString(.object(["error": .string("Tool not found: \(toolName)"), "tool": .string(toolName)]))
                                     }
-                                    if let runID = await self.toolTrackingRunIDForCompletion(callTimeRunID: observerRunIDForCallbacksFinal, connectionID: connectionID, toolName: toolName, invocationID: invocationID, context: "final tool-not-found fallthrough") {
+                                    if let runID = await self.toolTrackingRunIDForCompletion(callTimeRunID: observerRunIDForCallbacksFinal, modelOnly: isMemoryOnlyModelCall, connectionID: connectionID, toolName: toolName, invocationID: invocationID, context: "final tool-not-found fallthrough") {
                                         let eventObserverCount = await EditFlowPerf.measure(
                                             EditFlowPerf.Stage.MCPToolCall.completionObserverCallbacks,
                                             EditFlowPerf.Dimensions(toolName: toolName)
@@ -14948,6 +15408,7 @@ actor ServerNetworkManager {
         // Only do something if the state actually changes
         guard isEnabledState != enabled else { return }
 
+        Self.catalogAdvertisementDidChange()
         isEnabledState = enabled
         log.notice("RepoPrompt MCP enabled state changed to: \(enabled)")
 
@@ -15110,6 +15571,37 @@ actor ServerNetworkManager {
         )
     }
 
+    /// set_model has no protected filesystem capability. Do not stat the executable or
+    /// canonicalize roots just to populate unused grants. This context deliberately carries
+    /// *less* authority: no verified-process claim, roots, or ephemeral mutation grants.
+    /// The normal host validates the existing connection generation; the model service still
+    /// requires the original exact Manage lease. Missing registration never gets repaired here.
+    private func modelInvocationSecurityContext(
+        connectionID: UUID,
+        invocationID: UUID,
+        expectedRoute: AgentSessionLinkRunCatalogRouteToken?
+    ) async throws -> DomainToolInvocationSecurityContext {
+        let runtime = AppDomainRuntimeComposition.shared.runtime
+        let registration = try await runtime.routingCoordinator.currentRegistration(connectionID: connectionID)
+        guard let expectedRoute,
+              await cachedModelCatalogRouteToken(connectionID: connectionID) == expectedRoute
+        else {
+            throw MCPError.invalidParams(Self.modelRouteUnavailableMessage)
+        }
+        let displayName = clientIdentifier(forConnection: connectionID) ?? "unknown"
+        return DomainToolInvocationSecurityContext(
+            principal: DomainClientPrincipal(
+                principalID: connectionID, stableKey: MCPClientIdentity.storageKey(displayName),
+                displayName: displayName, kind: .runScoped, assurance: .displayNameOnly,
+                processID: nil, runID: expectedRoute.runID, provider: nil
+            ),
+            connectionID: connectionID, connectionGeneration: registration.generation,
+            invocationID: invocationID, runtimeID: runtime.identity.runtimeID,
+            runtimeGeneration: runtime.identity.lifecycleGeneration,
+            hasAuthoritativeRoutingContext: false, ephemeralGrantedToolNames: []
+        )
+    }
+
     private func domainInvocationSecurityContext(
         connectionID: UUID,
         invocationID: UUID,
@@ -15264,6 +15756,13 @@ actor ServerNetworkManager {
         return (fingerprint, nil)
     }
 
+    /// Liveness fence for queued approval UI; process identity may be unavailable
+    /// even for a live connection, so a missing peer PID is not a close signal.
+    func isConnectionLiveForApproval(_ connectionID: UUID) -> Bool {
+        guard let generation = connectionLifecycleGenerationByID[connectionID] else { return false }
+        return isCurrentConnection(connectionID, lifecycleGeneration: generation)
+    }
+
     /// Returns the verified peer PID for a bootstrap socket connection, if available.
     func peerPID(for connectionID: UUID) async -> Int? {
         guard let connection = connections[connectionID] else { return nil }
@@ -15302,9 +15801,9 @@ actor ServerNetworkManager {
         blocks.compactMap { block -> String? in
             switch block {
             case .text(text: let text, annotations: _, _meta: _):
-                return text
+                text
             default:
-                return nil
+                nil
             }
         }.joined(separator: "\n")
     }
@@ -15479,6 +15978,7 @@ actor ServerNetworkManager {
         var set = activeConnectionsByClient[clientID, default: []]
         set.insert(connectionID)
         activeConnectionsByClient[clientID] = set
+        if clientIDByConnection[connectionID] != clientID { Self.catalogAdvertisementDidChange() }
         clientIDByConnection[connectionID] = clientID
         connectionLog("Admitted connection \(connectionID) with clientID='\(clientID)'")
         // Once admitted, the authoritative map is set — drop only the pending label this admission owns.
@@ -15519,11 +16019,12 @@ actor ServerNetworkManager {
             }
         #endif
         return await MainActor.run {
-            WindowStatesManager.shared.allWindows.map {
-                MCPRoutingWindowSnapshot(
-                    workspaceID: $0.workspaceManager.activeWorkspace?.id,
-                    instanceNumber: $0.workspaceInstanceNumber,
-                    windowID: $0.windowID
+            WindowStatesManager.shared.allWindows.map { window in
+                let workspaceID = window.workspaceManager.activeWorkspace?.id
+                return MCPRoutingWindowSnapshot(
+                    workspaceID: workspaceID,
+                    instanceNumber: workspaceID.flatMap { window.workspaceInstanceNumber(for: $0) },
+                    windowID: window.windowID
                 )
             }
         }
@@ -15728,7 +16229,9 @@ actor ServerNetworkManager {
                 let windowID,
                 let win = WindowStatesManager.shared.window(withID: windowID)
             else { return (nil, nil) }
-            return (win.workspaceManager.activeWorkspace?.id, win.workspaceInstanceNumber)
+            // Pair the number with the same workspace ID; a pending assignment records nil.
+            let workspaceID = win.workspaceManager.activeWorkspace?.id
+            return (workspaceID, workspaceID.flatMap { win.workspaceInstanceNumber(for: $0) })
         }
 
         await pruneRoutingRecords()
@@ -15882,41 +16385,6 @@ actor ServerNetworkManager {
         recentToolCallHistory
     }
 
-    private func limiterLimit(for connectionID: UUID) -> Int {
-        // The legacy `ordinary` lane is now the explicit exclusive class only.
-        _ = connectionID
-        return MCPToolAdmissionPolicy.exclusiveConnectionLimit
-    }
-
-    private func controlLimiterLimit(for connectionID: UUID) -> Int {
-        _ = connectionID
-        return Self.controlCallLaneLimit
-    }
-
-    private func smallReadLimiterLimit(for connectionID: UUID) -> Int {
-        _ = connectionID
-        return Self.smallReadCallLaneLimit
-    }
-
-    private func fileReadLimiterLimit(for connectionID: UUID) -> Int {
-        _ = connectionID
-        return Self.fileReadCallLaneLimit
-    }
-
-    private func gitReadLimiterLimit(for connectionID: UUID) -> Int {
-        _ = connectionID
-        return Self.gitReadCallLaneLimit
-    }
-
-    private func fileSearchLimiterLimit(for connectionID: UUID) -> Int {
-        // Admit a bounded burst of concurrent file_search calls per connection. Agents batch
-        // read-only searches; running the burst concurrently lets every member share one
-        // workspace ingress freshness flight instead of reconstructing it serially per call.
-        // Per-workspace broad admission still bounds unscoped content searches downstream.
-        _ = connectionID
-        return Self.fileSearchCallLaneLimit
-    }
-
     private struct ConnectionCallLimiterResolution {
         let limiters: MCPConnectionCallLimiters
         let connectionIdentity: ObjectIdentifier
@@ -15952,16 +16420,26 @@ actor ServerNetworkManager {
         return ObjectIdentifier(connection as AnyObject) == resolution.connectionIdentity
     }
 
+    private func ownedRunRoutingRegistration(for connectionID: UUID) -> MCPRunRoutingCleanupReceipt? {
+        guard let runID = runIDByConnectionID[connectionID],
+              let receipt = runPolicyStateByRunID[runID]?.cleanupReceipt,
+              receipt.routeOwner != nil else { return nil }
+        return receipt
+    }
+
     private func toolDispatchAuthorization(
         connectionID: UUID,
         resolution: ConnectionCallLimiterResolution,
-        windowIdentity: WindowToolDispatchIdentity? = nil
+        windowIdentity: WindowToolDispatchIdentity? = nil,
+        policyAdmissionToken: MCPToolPolicyAdmissionToken?
     ) -> ToolDispatchAuthorization {
         ToolDispatchAuthorization(
             connectionID: connectionID,
             connectionIdentity: resolution.connectionIdentity,
             lifecycleGeneration: resolution.lifecycleGeneration,
-            windowIdentity: windowIdentity
+            windowIdentity: windowIdentity,
+            policyAdmissionToken: policyAdmissionToken,
+            runRoutingRegistrationID: ownedRunRoutingRegistration(for: connectionID)?.policyID
         )
     }
 
@@ -16343,14 +16821,7 @@ actor ServerNetworkManager {
         // closeIfIdle() admitted no owners before closing all lanes. Replacing that exact,
         // still-registered bundle is therefore a safe rollback: stale references can only
         // observe cancellation, while all subsequent calls resolve these fresh open lanes.
-        let replacement = MCPConnectionCallLimiters(
-            limit: limiterLimit(for: id),
-            controlLimit: controlLimiterLimit(for: id),
-            smallReadLimit: smallReadLimiterLimit(for: id),
-            fileReadLimit: fileReadLimiterLimit(for: id),
-            gitReadLimit: gitReadLimiterLimit(for: id),
-            fileSearchLimit: fileSearchLimiterLimit(for: id)
-        )
+        let replacement = MCPConnectionCallLimiters()
         callLimiters[id] = replacement
         await closedLimiters.markTentativeCloseRestored(by: replacement)
         return true

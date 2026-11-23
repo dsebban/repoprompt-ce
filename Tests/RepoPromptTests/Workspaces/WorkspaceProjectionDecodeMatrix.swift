@@ -1,5 +1,6 @@
 import Foundation
 @testable import RepoPromptApp
+@testable import RepoPromptWorkspaceContext
 
 #if DEBUG
     /// Finite headless diagnostic invoked only by testMeasurementMatrix's explicit opt-in.
@@ -158,7 +159,7 @@ import Foundation
                 for index in values.indices {
                     do {
                         WorkspaceFileDecodeCache.shared.removeAllForTesting()
-                        values[index] = try Diagnostics.$context.withValue(.init(
+                        values[index] = try Diagnostics.contextTaskLocal.withValue(.init(
                             recorder: recorder, contentOrdinal: revision, consumerOrdinal: index + 1,
                             revision: UInt64(revision), schemaVersion: 1, onMainActor: true
                         )) { try fixture.decode(bytes[revision]) }

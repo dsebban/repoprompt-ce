@@ -1,7 +1,11 @@
 import Foundation
 import OSLog
+import RepoPromptAIContracts
+import RepoPromptCodexProvider
+import RepoPromptDomainRuntime
 import RepoPromptFoundation
 import RepoPromptInstrumentation
+import RepoPromptWorkspaceContext
 
 private actor CodexInboundStreamTaskStartGate {
     private var continuation: CheckedContinuation<Void, Never>?
@@ -133,6 +137,7 @@ enum CodexTurnInterruptError: Error, LocalizedError, Equatable {
 protocol CodexSessionControlling: AnyObject {
     var hasActiveThread: Bool { get }
     var currentSessionReference: CodexNativeSessionController.SessionRef? { get }
+    func routingProcessID() async -> pid_t?
     var events: AsyncStream<CodexNativeSessionController.Event> { get }
 
     func ensureEventsStreamReady()
@@ -153,22 +158,34 @@ protocol CodexSessionControlling: AnyObject {
         reasoningEffort: String?,
         serviceTier: String?
     ) async throws -> CodexNativeSessionController.SessionRef
+    func startOrResume(
+        existing: CodexNativeSessionController.SessionRef?,
+        baseInstructions: String,
+        developerInstructions: String?,
+        model: String?,
+        reasoningEffort: String?,
+        serviceTier: String?
+    ) async throws -> CodexNativeSessionController.SessionRef
     func readThreadSnapshot(
         includeTurns: Bool,
+        timeout: TimeInterval?
+    ) async throws -> CodexNativeSessionController.ThreadSnapshot
+    func readNativeToolProbeSnapshot(
+        expectedTurnID: String,
         timeout: TimeInterval?
     ) async throws -> CodexNativeSessionController.ThreadSnapshot
     func outstandingBlockingNativeToolCallNames() async -> [String]
     func setThreadName(_ name: String, threadID: String?) async throws
     func startUserTurn(
         text: String,
-        images: [AgentImageAttachment],
+        attachments: [AgentFileAttachment],
         model: String?,
         reasoningEffort: String?,
         serviceTier: String?
     ) async throws -> CodexTurnStartReceipt
     func steerUserTurn(
         text: String,
-        images: [AgentImageAttachment],
+        attachments: [AgentFileAttachment],
         expectedTurnID: String
     ) async throws -> CodexTurnSteerReceipt
     func prepareLifecycleAuthorityReconciliationAfterAcceptedMismatch(
@@ -176,6 +193,7 @@ protocol CodexSessionControlling: AnyObject {
         acceptedDispatchTurnID: String
     ) async -> Bool
     func interruptUserTurn(expectedTurnID: String) async throws -> CodexTurnInterruptReceipt
+    func interruptUserTurn(expectedThreadID: String, expectedTurnID: String, answering receipt: CodexServerRequestReceipt) async throws -> CodexTurnInterruptReceipt
     func reconcileAndInterruptCurrentTurn() async throws -> CodexTurnInterruptReceipt
     func compactThread() async throws
     func getThreadGoal() async throws -> CodexNativeSessionController.ThreadGoal?
@@ -195,11 +213,33 @@ protocol CodexSessionControlling: AnyObject {
     func cancelCurrentTurn() async
     func cleanupConversation(_ handle: ProviderConversationCleanupHandle, action: ProviderConversationCleanupAction) async -> ProviderConversationCleanupOutcome
     func shutdown() async
-    func respondToServerRequest(id: CodexAppServerRequestID, result: [String: Any]) async
+    /// Retain originating MCP cleanup through actual controller shutdown, not merely one turn.
+    func retainRoutingCleanup(_ receipt: MCPRunRoutingCleanupReceipt) -> Bool
+    func revokeComputerUseAutoApproval()
+    @discardableResult
+    func respondToServerRequest(receipt: CodexServerRequestReceipt, result: [String: Any]) async -> CodexServerResponseDelivery
+}
+
+/// Written means the originating transport accepted the response line, not that Codex acted on it.
+enum CodexServerResponseDelivery: Equatable {
+    case written
+    case refused
+    case failed
 }
 
 extension CodexSessionControlling {
+    /// Legacy/test controllers cannot silently accept an independently owned routing resource.
+    func retainRoutingCleanup(_: MCPRunRoutingCleanupReceipt) -> Bool {
+        false
+    }
+
+    func revokeComputerUseAutoApproval() {}
+
     var currentSessionReference: CodexNativeSessionController.SessionRef? {
+        nil
+    }
+
+    func routingProcessID() async -> pid_t? {
         nil
     }
 
@@ -248,7 +288,7 @@ final class CodexNativeSessionController {
         category: "CodexNativeSessionController"
     )
 
-    private static func logCodexDebug(_ message: @autoclosure () -> String) {
+    static func logCodexDebug(_ message: @autoclosure () -> String) {
         #if DEBUG
             guard UserDefaults.standard.bool(forKey: "enableCodexDebugLogging") else { return }
             print(message())
@@ -288,7 +328,13 @@ final class CodexNativeSessionController {
     private static let maxPendingTurnFailures = 64
     private static let hookTrustWriteMutex = AsyncMutex()
     private static let maxHookTrustWriteSettlementDeadline: TimeInterval = 30
-    private static let computerUseMCPServerName = "computer-use"
+    private static let computerUseMCPServerName = MCPIntegrationHelper.computerUseMCPServerName
+    // Controller-scoped: never follows a live settings toggle while requests are outstanding.
+    private var computerUseRequiresUserReview = false
+    private var computerUseAutoApprovalRevoked = false
+    private var computerUseScopePrepared = false
+    private var computerUseAcceptedClientPath: String?
+    private var effectiveComputerUseServerNames: [String] = []
     private static let runningOutputTruncationMarker = "\n...(output truncated)...\n"
     private static let removedSyntheticNotificationMethods: Set<String> = [
         "item/file_change/output_delta",
@@ -485,6 +531,7 @@ final class CodexNativeSessionController {
             case commandOrProcessOutput = "command-or-process-output"
             case processExited = "process-exited"
             case hookLifecycle = "hook-lifecycle"
+            case protocolMetadata = "protocol-metadata"
             case warning
             case deprecationNotice = "deprecation-notice"
             case serverRequestResolved = "server-request-resolved"
@@ -523,6 +570,18 @@ final class CodexNativeSessionController {
 
     typealias ChatgptAuthTokensRefreshHandler = @Sendable (ChatgptAuthTokensRefreshRequest) async throws -> ChatgptAuthTokensRefreshResponse
 
+    /// Original MCP item.id from the pinned native stream, alongside the local display UUID.
+    struct MCPToolIdentity: Equatable {
+        let callID: String
+        let threadID: String?
+        let turnID: String?
+    }
+
+    struct ResponseUsage: Equatable {
+        let inputTokens: Int
+        let outputTokens: Int
+    }
+
     enum Event {
         case assistantDelta(String)
         case canonicalAssistantDelta(text: String, scope: ItemScope)
@@ -530,6 +589,7 @@ final class CodexNativeSessionController {
         case reasoningDelta(ReasoningDeltaPayload)
         case reasoningCompleted(ReasoningCompletionPayload)
         case tokenUsage(AgentContextUsage)
+        case responseUsage(threadID: String, turnID: String, responseID: String?, usage: ResponseUsage?)
         case turnStarted(turnID: String?)
         case turnCompleted(turnID: String?, status: TurnStatus, failure: TurnFailure? = nil)
         case contextCompacted(turnID: String?)
@@ -538,8 +598,8 @@ final class CodexNativeSessionController {
         case requestUserInput(AgentRequestUserInputRequest)
         case mcpElicitationRequest(AgentMCPElicitationRequest)
         case serverRequestIssue(ServerRequestIssue)
-        case toolCall(name: String, invocationID: UUID?, argsJSON: String?)
-        case toolResult(name: String, invocationID: UUID?, argsJSON: String?, resultJSON: String, isError: Bool?)
+        case toolCall(name: String, invocationID: UUID?, argsJSON: String?, mcpIdentity: MCPToolIdentity? = nil)
+        case toolResult(name: String, invocationID: UUID?, argsJSON: String?, resultJSON: String, isError: Bool?, mcpIdentity: MCPToolIdentity? = nil)
         case commandExecutionRunning(CommandExecutionRunningUpdate)
         case livenessActivity(LivenessActivity)
         case errorNotification(ErrorNotification)
@@ -552,6 +612,8 @@ final class CodexNativeSessionController {
         var rolloutPath: String?
         var model: String?
         var reasoningEffort: String?
+        /// How the thread's base instructions were chosen at start; nil when unknown.
+        var instructionMode: CodexThreadInstructionMode?
     }
 
     enum ThreadGoalStatus: String, Equatable {
@@ -619,6 +681,9 @@ final class CodexNativeSessionController {
         let runtimeStatus: RuntimeStatus
         let currentTurnID: String?
         let activeTurnIDs: [String]
+        /// False when bounded metadata omits older turns; absence cannot prove uniqueness.
+        /// Describes pagination coverage, not whether turn metadata or items were requested.
+        let hasCompleteTurnMetadata: Bool
         /// Identifier paired with `latestTurnStatus`; this is the last terminal turn, not an active turn.
         let latestTerminalTurnID: String?
         let latestTurnStatus: TurnStatus?
@@ -634,6 +699,7 @@ final class CodexNativeSessionController {
             runtimeStatus: RuntimeStatus,
             currentTurnID: String?,
             activeTurnIDs: [String],
+            hasCompleteTurnMetadata: Bool = true,
             latestTerminalTurnID: String? = nil,
             latestTurnStatus: TurnStatus?,
             latestTurnFailure: TurnFailure? = nil,
@@ -647,6 +713,7 @@ final class CodexNativeSessionController {
             self.runtimeStatus = runtimeStatus
             self.currentTurnID = currentTurnID
             self.activeTurnIDs = activeTurnIDs
+            self.hasCompleteTurnMetadata = hasCompleteTurnMetadata
             self.latestTerminalTurnID = latestTerminalTurnID
             self.latestTurnStatus = latestTurnStatus
             self.latestTurnFailure = latestTurnFailure
@@ -680,6 +747,7 @@ final class CodexNativeSessionController {
         /// A finite timeout prevents indefinite hangs when the app-server becomes wedged.
         /// Does NOT apply to turn/start, which can block for extended model reasoning.
         var requestTimeout: TimeInterval?
+        var exactResponseUsageEnabled = false
         var configOverridesProvider: () async -> [String: Any]
         var approvalPolicyProvider: () -> CodexAgentToolPreferences.ApprovalPolicy
         var sandboxModeProvider: () -> CodexAgentToolPreferences.SandboxMode
@@ -694,6 +762,8 @@ final class CodexNativeSessionController {
         var reasoningSummariesEnabledProvider: @MainActor () -> Bool = { false }
         var memoriesEnabledProvider: (@MainActor () -> Bool)?
         var computerUseEnabledProvider: @MainActor () -> Bool = { false }
+        var computerUseClientPathProvider: () -> String? = { CodexNativeSessionController.computerUseClientPath() }
+        var mcpServerEntriesProvider: () -> [MCPIntegrationHelper.CodexServerEntry] = { MCPIntegrationHelper.codexMCPServerEntries() }
         var skillExtraRootsProvider: () -> [URL] = { [] }
 
         /// Fail-closed RepoPrompt MCP provisioning validator, applied by `startOrResume` only for a
@@ -725,7 +795,10 @@ final class CodexNativeSessionController {
             goalSupportEnabledProvider: @escaping @MainActor () -> Bool = { CodexGoalSupport.isEnabled },
             reasoningSummariesEnabledProvider: @escaping @MainActor () -> Bool = { false },
             memoriesEnabledProvider: @escaping @MainActor () -> Bool = { false },
-            computerUseEnabledProvider: @escaping @MainActor () -> Bool = { false }
+            computerUseEnabledProvider: @escaping @MainActor () -> Bool = { false },
+            computerUseClientPathProvider: @escaping () -> String? = { CodexNativeSessionController.computerUseClientPath() },
+            mcpServerEntriesProvider: @escaping () -> [MCPIntegrationHelper.CodexServerEntry] = { MCPIntegrationHelper.codexMCPServerEntries() },
+            contextWindowSelection: CodexContextWindowPreferences.Selection = .codexDefault
         ) -> Options {
             Options(
                 requestTimeout: 120,
@@ -746,7 +819,10 @@ final class CodexNativeSessionController {
                         goalSupportEnabled: featurePolicy.goalSupportEnabled,
                         reasoningSummariesEnabled: featurePolicy.reasoningSummariesEnabled,
                         memoriesEnabled: featurePolicy.memoriesEnabled,
-                        computerUseEnabled: featurePolicy.computerUseEnabled
+                        computerUseEnabled: featurePolicy.computerUseEnabled,
+                        computerUseClientPath: computerUseClientPathProvider(),
+                        serverEntries: mcpServerEntriesProvider(),
+                        contextWindowSelection: contextWindowSelection
                     )
                 },
                 approvalPolicyProvider: approvalPolicyProvider,
@@ -759,6 +835,8 @@ final class CodexNativeSessionController {
                 reasoningSummariesEnabledProvider: reasoningSummariesEnabledProvider,
                 memoriesEnabledProvider: memoriesEnabledProvider,
                 computerUseEnabledProvider: computerUseEnabledProvider,
+                computerUseClientPathProvider: computerUseClientPathProvider,
+                mcpServerEntriesProvider: mcpServerEntriesProvider,
                 skillExtraRootsProvider: {
                     [AgentSupportDirectoryCatalog.globalRootURLs().agentsSkills]
                 }
@@ -835,6 +913,8 @@ final class CodexNativeSessionController {
     private struct ThreadBindingContext {
         let existing: SessionRef?
         let baseInstructions: String
+        let developerInstructions: String?
+        let instructionMode: CodexThreadInstructionMode?
         let model: String?
         let reasoningEffort: String?
         let serviceTier: String?
@@ -851,6 +931,7 @@ final class CodexNativeSessionController {
     private let clientShutdownBehavior: ClientShutdownBehavior
     private let expectedMCPClientName: String?
     private let requestExecutor: (@Sendable (String, [String: Any]?, TimeInterval?) async throws -> [String: Any])?
+    private let serverRequestResponseExecutor: (@Sendable (CodexServerRequestReceipt, [String: Any]) async throws -> Void)?
     private let hookTrustFaultInjection: HookTrustFaultInjection
     private let rawEventFileLoggingEnabled: Bool
     private var rawEventLogFileURL: URL?
@@ -861,6 +942,81 @@ final class CodexNativeSessionController {
     private var threadPath: String?
     private var activeSessionReference: SessionRef?
     private var threadBindingContext: ThreadBindingContext?
+    // Captured from the client's authoritative launch resolution, never independently resolved.
+    private var usesBoundedThreadSnapshots = false
+    private static let snapshotTurnLimit = 32
+
+    private static func supportsBoundedThreadSnapshots(_ version: CodexRuntimeAuthority.Version) -> Bool {
+        version >= CodexRuntimeAuthority.Version(major: 0, minor: 164, patch: 0)
+    }
+
+    /// Oldest runtime validated to start threads on Codex's own model instructions. This is a
+    /// behavioral floor, not a wire requirement: `developerInstructions` and `baseInstructions`
+    /// predate it and are enforced by the app-server schema gate. Newer runtimes stay eligible so a
+    /// routine Codex bump cannot silently revert new threads to RepoPrompt's replacement base.
+    static let nativeModelInstructionsMinimumVersion = CodexRuntimeAuthority.Version(major: 0, minor: 170, patch: 0)
+
+    static func supportsNativeModelInstructions(_ version: CodexRuntimeAuthority.Version) -> Bool {
+        version >= nativeModelInstructionsMinimumVersion
+    }
+
+    /// Codex uses a provided `developerInstructions` value instead of the configured
+    /// `developer_instructions`, so RepoPrompt appends the configured value to its note.
+    static func composeDeveloperInstructions(note: String, configured: String?) -> String {
+        guard let configured = configured?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !configured.isEmpty
+        else { return note }
+        return note + "\n\n" + configured
+    }
+
+    static func configuredDeveloperInstructions(fromConfigRead result: [String: Any]) -> String? {
+        (result["config"] as? [String: Any])?["developer_instructions"] as? String
+    }
+
+    struct ThreadInstructionResolution: Equatable {
+        let mode: CodexThreadInstructionMode?
+        /// RepoPrompt's note for this bind, before configured developer instructions are appended.
+        let developerInstructions: String?
+    }
+
+    /// Decides one bind's instruction mode and developer note.
+    ///
+    /// A new thread uses Codex's own base instructions when the coordinator offers the note and the
+    /// runtime meets the validated floor. A resume keeps the mode the thread started with, because
+    /// app-server never rebases a resumed thread; the coordinator offers the note from that mode.
+    /// Conversations saved before modes were recorded keep #1833's bundled-runtime condition, with
+    /// the floor instead of its exact pin, so external legacy threads do not gain a duplicate note.
+    static func resolveThreadInstructions(
+        existing: SessionRef?,
+        offeredDeveloperInstructions: String?,
+        isBundledRuntime: Bool,
+        runtimeVersion: CodexRuntimeAuthority.Version
+    ) -> ThreadInstructionResolution {
+        guard let existing else {
+            let usesNativeBase = offeredDeveloperInstructions != nil && supportsNativeModelInstructions(runtimeVersion)
+            return ThreadInstructionResolution(
+                mode: usesNativeBase ? .native : .legacy,
+                developerInstructions: usesNativeBase ? offeredDeveloperInstructions : nil
+            )
+        }
+        guard let mode = existing.instructionMode else {
+            // The mode stays unknown: Codex does not report how a thread's base was chosen, and
+            // guessing legacy would strip a native thread's only RepoPrompt guidance. Re-sending
+            // the note on each resume does not accumulate copies, because Codex replaces the
+            // thread's developer instructions rather than appending them.
+            let mayCarryNote = isBundledRuntime && supportsNativeModelInstructions(runtimeVersion)
+            return ThreadInstructionResolution(
+                mode: nil,
+                developerInstructions: mayCarryNote ? offeredDeveloperInstructions : nil
+            )
+        }
+        return ThreadInstructionResolution(mode: mode, developerInstructions: offeredDeveloperInstructions)
+    }
+
+    private static var snapshotTurnPageParams: [String: Any] {
+        ["limit": snapshotTurnLimit, "sortDirection": "desc", "itemsView": "notLoaded"]
+    }
+
     private var routingCurrentTurnID: String?
     private var authoritativeLifecycleTurnID: String?
     private var activeTurnIDs: Set<String> = []
@@ -890,8 +1046,14 @@ final class CodexNativeSessionController {
         threadID?.isEmpty == false
     }
 
+    func routingProcessID() async -> pid_t? {
+        await client.activeExpectedAgentPID(for: runID)
+    }
+
     var currentSessionReference: SessionRef? {
-        activeSessionReference
+        guard var reference = activeSessionReference else { return nil }
+        reference.instructionMode = threadBindingContext?.instructionMode
+        return reference
     }
 
     private let inboundStreamInstallationMutex = AsyncMutex()
@@ -915,6 +1077,23 @@ final class CodexNativeSessionController {
     private let eventsStream: AsyncStream<Event>
     /// Protected by `eventsContinuationLock`.
     private var lifecycleState: LifecycleState = .fresh
+    /// Protected by `eventsContinuationLock`. All retirement callers join this one teardown.
+    private var shutdownTask: Task<Void, Never>?
+    /// Protected by the same lock. Replacement cleanup is exact-origin and joined by shutdown.
+    private var routingCleanupReceipt: MCPRunRoutingCleanupReceipt?
+    private var routingCleanupTail: Task<Void, Never>?
+
+    #if DEBUG
+        enum ShutdownPhase: Equatable {
+            case joined(isOwner: Bool)
+            case waitingForEventDrain
+            case eventStateCleared
+            case finished
+        }
+
+        /// Configure before starting controller work; observations never run under the state lock.
+        var test_shutdownObserver: (@Sendable (ShutdownPhase) -> Void)?
+    #endif
     /// One-shot flag preventing double-emission of transport-closed events when both
     /// notification and serverRequest streams end. Protected by `eventsContinuationLock`.
     /// Never reset — this controller is single-use (coordinator creates a fresh instance on reconnect).
@@ -1196,7 +1375,8 @@ final class CodexNativeSessionController {
 
     private static func isMissingFreshThreadResumeError(
         _ error: Error,
-        threadID: String
+        threadID: String,
+        rolloutPath: String?
     ) -> Bool {
         guard case let CodexAppServerClient.ClientError.requestFailed(failure) = error,
               failure.method == "thread/resume",
@@ -1211,6 +1391,10 @@ final class CodexNativeSessionController {
         return normalized == "no rollout found for thread id \(normalizedThreadID)"
             || normalized == "thread not found: \(normalizedThreadID)"
             || normalized == "thread not loaded: \(normalizedThreadID)"
+            || CodexAppServerClient.isMissingRolloutPathResolutionMessage(
+                failure.message,
+                expectedRolloutPath: rolloutPath
+            )
     }
 
     private func prepareHookTrustThreadBindingRestoration() async throws -> ThreadSnapshot {
@@ -1244,7 +1428,12 @@ final class CodexNativeSessionController {
             }
         }
 
-        let configOverrides = await options.configOverridesProvider()
+        // Armed scopes must re-detect effective collisions on the recovered transport before
+        // re-binding, rather than trusting server names captured by the original start.
+        if computerUseRequiresUserReview {
+            try await inspectComputerUseEffectiveConfiguration()
+        }
+        let configOverrides = try await runtimeConfigOverrides()
         let result: [String: Any]
         var startedFreshReplacement = false
         do {
@@ -1252,6 +1441,7 @@ final class CodexNativeSessionController {
                 resumeThreadID: priorThreadID,
                 existing: priorReference,
                 baseInstructions: binding.baseInstructions,
+                developerInstructions: binding.developerInstructions,
                 model: binding.model,
                 serviceTier: binding.serviceTier,
                 configOverrides: configOverrides,
@@ -1259,7 +1449,11 @@ final class CodexNativeSessionController {
             )
         } catch {
             guard binding.existing == nil,
-                  Self.isMissingFreshThreadResumeError(error, threadID: priorThreadID)
+                  Self.isMissingFreshThreadResumeError(
+                      error,
+                      threadID: priorThreadID,
+                      rolloutPath: priorReference.rolloutPath
+                  )
             else {
                 throw error
             }
@@ -1269,6 +1463,7 @@ final class CodexNativeSessionController {
                 resumeThreadID: nil,
                 existing: nil,
                 baseInstructions: binding.baseInstructions,
+                developerInstructions: binding.developerInstructions,
                 model: binding.model,
                 serviceTier: binding.serviceTier,
                 configOverrides: configOverrides,
@@ -1452,6 +1647,7 @@ final class CodexNativeSessionController {
         clientShutdownBehavior: ClientShutdownBehavior = .none,
         expectedMCPClientName: String? = nil,
         requestExecutor: (@Sendable (String, [String: Any]?, TimeInterval?) async throws -> [String: Any])? = nil,
+        serverRequestResponseExecutor: (@Sendable (CodexServerRequestReceipt, [String: Any]) async throws -> Void)? = nil,
         hookTrustFaultInjection: HookTrustFaultInjection = .init(),
         perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder()
     ) {
@@ -1464,6 +1660,7 @@ final class CodexNativeSessionController {
         self.clientShutdownBehavior = clientShutdownBehavior
         self.expectedMCPClientName = expectedMCPClientName
         self.requestExecutor = requestExecutor
+        self.serverRequestResponseExecutor = serverRequestResponseExecutor
         self.hookTrustFaultInjection = hookTrustFaultInjection
         self.perfRecorder = perfRecorder
         rawEventFileLoggingEnabled = Self.isRawEventFileLoggingEnabled()
@@ -1489,7 +1686,9 @@ final class CodexNativeSessionController {
         let client = client
         let shouldClearExpectedPID = expectedMCPClientName != nil
         let shouldStopClient = clientShutdownBehavior == .stopOnShutdown
-        if shouldClearExpectedPID || shouldStopClient {
+        // An explicit shutdown keeps self alive until its client cleanup has completed.
+        // Only controllers never handed to that owner need the deinit fallback.
+        if shutdownTask == nil, shouldClearExpectedPID || shouldStopClient {
             Task.detached {
                 if shouldClearExpectedPID {
                     await client.clearExpectedAgentPIDRegistration()
@@ -1738,6 +1937,7 @@ final class CodexNativeSessionController {
         resumeThreadID: String?,
         existing: SessionRef?,
         baseInstructions: String,
+        developerInstructions: String? = nil,
         model: String?,
         serviceTier: String?,
         configOverrides: [String: Any],
@@ -1745,6 +1945,11 @@ final class CodexNativeSessionController {
     ) async throws -> [String: Any] {
         if let resumeThreadID {
             var params: [String: Any] = ["threadId": resumeThreadID]
+            params["developerInstructions"] = developerInstructions
+            if usesBoundedThreadSnapshots {
+                params["excludeTurns"] = true
+                params["initialTurnsPage"] = Self.snapshotTurnPageParams
+            }
             if let rolloutPath = existing?.rolloutPath?.trimmingCharacters(in: .whitespacesAndNewlines),
                !rolloutPath.isEmpty
             {
@@ -1764,19 +1969,43 @@ final class CodexNativeSessionController {
             // preserves original instructions across resume (confirmed by Codex protocol
             // tests: resume_switches_models_preserves_base_instructions). Resending them
             // wastes ~5-6k tokens on every reconnect for no benefit.
-            return try await requestWithCompatibleAppServerRequestValueStyle(
+            let deadline = ProcessInfo.processInfo.systemUptime + (timeout ?? options.requestTimeout ?? 5)
+            var result = try await requestWithCompatibleAppServerRequestValueStyle(
                 method: "thread/resume",
                 timeout: timeout
             ) { requestValueStyle in
                 var requestParams = params
-                requestParams["approvalPolicy"] = options.approvalPolicyProvider().appServerRequestValue(style: requestValueStyle)
+                requestParams["approvalPolicy"] = effectiveApprovalPolicy.appServerRequestValue(style: requestValueStyle)
                 requestParams["sandbox"] = options.sandboxModeProvider().appServerRequestValue(style: requestValueStyle)
-                requestParams["approvalsReviewer"] = options.approvalReviewerProvider().appServerRequestValue
+                requestParams["approvalsReviewer"] = effectiveApprovalReviewer.appServerRequestValue
                 return requestParams
             }
+            try Task.checkCancellation()
+            try Self.validateThreadSnapshotResponse(result, expectedThreadID: resumeThreadID, requiresPage: false)
+            // The protocol permits an absent/null initial page even when one was requested.
+            // Fetch one bounded metadata page, never retry resume with full history.
+            if usesBoundedThreadSnapshots,
+               result["initialTurnsPage"] == nil || result["initialTurnsPage"] is NSNull
+            {
+                var pageParams = Self.snapshotTurnPageParams
+                pageParams["threadId"] = resumeThreadID
+                result["initialTurnsPage"] = try await performRequest(
+                    method: "thread/turns/list", params: pageParams,
+                    timeout: Self.remainingControlPlaneTimeout(deadline: deadline, method: "thread/turns/list")
+                )
+            }
+            try Task.checkCancellation()
+            if usesBoundedThreadSnapshots {
+                _ = try Self.remainingControlPlaneTimeout(deadline: deadline, method: "thread/resume")
+            }
+            try Self.validateThreadSnapshotResponse(result, expectedThreadID: resumeThreadID, requiresPage: usesBoundedThreadSnapshots)
+            return result
         }
 
         var params: [String: Any] = [:]
+        if options.exactResponseUsageEnabled {
+            params["experimentalRawEvents"] = true
+        }
         if let model {
             params["model"] = model
         }
@@ -1787,7 +2016,9 @@ final class CodexNativeSessionController {
         if !configOverrides.isEmpty {
             params["config"] = configOverrides
         }
-        if !baseInstructions.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        if let developerInstructions {
+            params["developerInstructions"] = developerInstructions
+        } else if !baseInstructions.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             params["baseInstructions"] = baseInstructions
         }
         return try await requestWithCompatibleAppServerRequestValueStyle(
@@ -1795,9 +2026,9 @@ final class CodexNativeSessionController {
             timeout: timeout
         ) { requestValueStyle in
             var requestParams = params
-            requestParams["approvalPolicy"] = options.approvalPolicyProvider().appServerRequestValue(style: requestValueStyle)
+            requestParams["approvalPolicy"] = effectiveApprovalPolicy.appServerRequestValue(style: requestValueStyle)
             requestParams["sandbox"] = options.sandboxModeProvider().appServerRequestValue(style: requestValueStyle)
-            requestParams["approvalsReviewer"] = options.approvalReviewerProvider().appServerRequestValue
+            requestParams["approvalsReviewer"] = effectiveApprovalReviewer.appServerRequestValue
             return requestParams
         }
     }
@@ -1834,6 +2065,24 @@ final class CodexNativeSessionController {
         reasoningEffort: String?,
         serviceTier: String?
     ) async throws -> SessionRef {
+        try await startOrResume(
+            existing: existing,
+            baseInstructions: baseInstructions,
+            developerInstructions: nil,
+            model: model,
+            reasoningEffort: reasoningEffort,
+            serviceTier: serviceTier
+        )
+    }
+
+    func startOrResume(
+        existing: SessionRef?,
+        baseInstructions: String,
+        developerInstructions: String?,
+        model: String?,
+        reasoningEffort: String?,
+        serviceTier: String?
+    ) async throws -> SessionRef {
         let resumeThreadID: String? = try existing.map { sessionRef in
             let threadID = sessionRef.conversationID.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !threadID.isEmpty else {
@@ -1842,6 +2091,15 @@ final class CodexNativeSessionController {
             return threadID
         }
         try prepareForStartOrResume()
+        // Snapshot before provisioning or transport awaits. A delayed PID registration and its
+        // eventual clear must stay with this policy even if this controller receives a successor.
+        let routingOrigin = withEventsStateLock { routingCleanupReceipt }
+        let pidRegistrar = routingOrigin.map { CodexAppServerClient.ExpectedAgentPIDRegistrar.serverNetworkManager(registration: $0) }
+        func routingOriginIsCurrent() -> Bool {
+            withEventsStateLock {
+                shutdownTask == nil && routingCleanupReceipt == routingOrigin && routingOrigin?.isConsumed != true
+            }
+        }
         do {
             ensureEventsStreamReady()
             try await eventHandlingMutex.withLock {
@@ -1857,6 +2115,7 @@ final class CodexNativeSessionController {
             let runtime: CodexRuntimeAuthority.Runtime
             do {
                 runtime = try await client.prepareRuntimeForLaunch()
+                usesBoundedThreadSnapshots = Self.supportsBoundedThreadSnapshots(runtime.version)
                 #if DEBUG
                     await recordLifecyclePhase(
                         .runtimeResolution,
@@ -1876,6 +2135,15 @@ final class CodexNativeSessionController {
                 #endif
                 throw error
             }
+            let isBundledRuntime = if case .bundled = runtime.source { true } else { false }
+            let threadInstructions = Self.resolveThreadInstructions(
+                existing: existing,
+                offeredDeveloperInstructions: developerInstructions,
+                isBundledRuntime: isBundledRuntime,
+                runtimeVersion: runtime.version
+            )
+            let instructionMode = threadInstructions.mode
+            let requestedDeveloperInstructions = threadInstructions.developerInstructions
             // Fail closed before any process launch or thread request: a child that expects
             // RepoPrompt MCP tools must not start without them. The gate runs only for tool-expecting
             // children; those with no expected client name skip provisioning. A throw here lands in the
@@ -1908,14 +2176,17 @@ final class CodexNativeSessionController {
                     #endif
                     throw error
                 }
+                guard routingOriginIsCurrent() else { throw CancellationError() }
                 await client.setExpectedAgentPIDRegistration(
-                    .init(clientName: expectedMCPClientName, runID: runID)
+                    .init(clientName: expectedMCPClientName, runID: runID, registrar: pidRegistrar)
                 )
+                guard routingOriginIsCurrent() else { throw CancellationError() }
             }
             await client.updateProcessLaunchDirectory(workspacePaths.processLaunchDirectory)
-            await updateClientProcessLaunchPolicy()
+            try await updateClientProcessLaunchPolicy()
             // Re-check: the pre-launch setup above has suspension points after the first check.
             try Task.checkCancellation()
+            guard routingOriginIsCurrent() else { throw CancellationError() }
             #if DEBUG
                 let spawnInitializeStartMS = perfRecorder.timestampMSIfEnabled()
             #endif
@@ -1939,6 +2210,11 @@ final class CodexNativeSessionController {
                     )
                 #endif
                 throw error
+            }
+            // Armed scopes must reject effective collisions before thread creation initializes MCP.
+            // Ordinary starts retain their existing configuration path without an extra RPC.
+            if computerUseRequiresUserReview {
+                try await inspectComputerUseEffectiveConfiguration()
             }
             await ensureInboundStreamsStarted()
 
@@ -1965,7 +2241,10 @@ final class CodexNativeSessionController {
                 }
             }
 
-            let configOverrides = await options.configOverridesProvider()
+            let configOverrides = try await runtimeConfigOverrides()
+            let resolvedDeveloperInstructions = try await developerInstructionsPreservingConfigured(
+                requestedDeveloperInstructions
+            )
             let result: [String: Any]
             #if DEBUG
                 let threadPhase: AgentPerfCodexLifecyclePhase = resumeThreadID == nil
@@ -1979,6 +2258,7 @@ final class CodexNativeSessionController {
                     resumeThreadID: resumeThreadID,
                     existing: existing,
                     baseInstructions: baseInstructions,
+                    developerInstructions: resolvedDeveloperInstructions,
                     model: model,
                     serviceTier: serviceTier,
                     configOverrides: configOverrides,
@@ -2004,16 +2284,19 @@ final class CodexNativeSessionController {
                 throw error
             }
 
-            let sessionRef = try await eventHandlingMutex.withLock {
+            var sessionRef = try await eventHandlingMutex.withLock {
                 try ensureBindingCanComplete()
                 let sessionRef = applyThreadResponse(result, fallbackEffort: reasoningEffort)
                 await finishBindingAndDrainBufferedInbound()
                 return sessionRef
             }
+            sessionRef.instructionMode = instructionMode
             try markStartOrResumeSucceeded()
             threadBindingContext = ThreadBindingContext(
                 existing: existing,
                 baseInstructions: baseInstructions,
+                developerInstructions: resolvedDeveloperInstructions,
+                instructionMode: instructionMode,
                 model: model,
                 reasoningEffort: reasoningEffort,
                 serviceTier: serviceTier
@@ -2050,20 +2333,72 @@ final class CodexNativeSessionController {
         includeTurns: Bool,
         timeout: TimeInterval?
     ) async throws -> ThreadSnapshot {
+        try await readThreadSnapshot(includeTurns: includeTurns, nativeToolTurnID: nil, timeout: timeout)
+    }
+
+    /// Only the watchdog with an existing local tool span requests current-turn item evidence.
+    /// Older runtimes retain their existing rich read; modern runtimes never load prior items.
+    func readNativeToolProbeSnapshot(
+        expectedTurnID: String,
+        timeout: TimeInterval?
+    ) async throws -> ThreadSnapshot {
+        guard let turnID = Self.nonEmptyString(expectedTurnID) else {
+            throw CodexAppServerClient.ClientError.invalidResponse
+        }
+        return try await readThreadSnapshot(includeTurns: true, nativeToolTurnID: turnID, timeout: timeout)
+    }
+
+    private func readThreadSnapshot(
+        includeTurns: Bool,
+        nativeToolTurnID: String?,
+        timeout: TimeInterval?
+    ) async throws -> ThreadSnapshot {
         guard let threadID,
               !threadID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         else {
             throw CodexAppServerClient.ClientError.invalidResponse
         }
-        let result = try await performRequest(
+        let bounded = usesBoundedThreadSnapshots && includeTurns
+        let deadline = (timeout ?? options.requestTimeout).map { ProcessInfo.processInfo.systemUptime + $0 }
+        var result = try await performRequest(
             method: "thread/read",
             params: [
                 "threadId": threadID,
-                "includeTurns": includeTurns
+                "includeTurns": includeTurns && !bounded
             ],
             timeout: timeout
         )
-        return Self.parseThreadSnapshot(from: result, fallbackEffort: nil)
+        try Self.validateThreadSnapshotResponse(result, expectedThreadID: threadID, requiresPage: false)
+        let thread = result["thread"] as? [String: Any] ?? [:]
+        let hydrateCurrentTurn = bounded && nativeToolTurnID != nil
+            && Self.parseThreadRuntimeStatus(from: thread["status"]).isActive
+        if bounded {
+            try Task.checkCancellation()
+            let remaining = deadline.map { $0 - ProcessInfo.processInfo.systemUptime }
+            if let remaining, remaining <= 0 {
+                throw CodexAppServerClient.ClientError.requestFailed(.init(
+                    method: "thread/turns/list", code: nil,
+                    message: "Request timed out while reading thread snapshot", data: nil
+                ))
+            }
+            // Replace the metadata page, rather than adding another legacy rollout scan.
+            // Idle threads stay metadata-only: their latest completed turn may itself be huge.
+            var params = Self.snapshotTurnPageParams
+            if hydrateCurrentTurn {
+                params["limit"] = 1
+                params["itemsView"] = "full"
+            }
+            params["threadId"] = threadID
+            result["initialTurnsPage"] = try await performRequest(
+                method: "thread/turns/list", params: params, timeout: remaining
+            )
+            try Self.validateThreadSnapshotResponse(result, expectedThreadID: threadID, requiresPage: true)
+        }
+        try Task.checkCancellation()
+        return Self.parseThreadSnapshot(
+            from: result, fallbackEffort: nil,
+            authoritativeToolTurnID: hydrateCurrentTurn ? nativeToolTurnID : nil
+        )
     }
 
     func outstandingBlockingNativeToolCallNames() async -> [String] {
@@ -2094,7 +2429,7 @@ final class CodexNativeSessionController {
     }
 
     func getThreadGoal() async throws -> ThreadGoal? {
-        await updateClientProcessFeaturePolicy()
+        try await updateClientProcessFeaturePolicy()
         try await client.startIfNeeded()
         let result = try await client.request(
             method: "thread/goal/get",
@@ -2110,7 +2445,7 @@ final class CodexNativeSessionController {
     }
 
     func setThreadGoalObjective(_ objective: String) async throws -> ThreadGoal {
-        await updateClientProcessFeaturePolicy()
+        try await updateClientProcessFeaturePolicy()
         try await client.startIfNeeded()
         let trimmedObjective = objective.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedObjective.isEmpty else {
@@ -2129,7 +2464,7 @@ final class CodexNativeSessionController {
     }
 
     func setThreadGoalStatus(_ status: ThreadGoalStatus) async throws -> ThreadGoal {
-        await updateClientProcessFeaturePolicy()
+        try await updateClientProcessFeaturePolicy()
         try await client.startIfNeeded()
         let result = try await client.request(
             method: "thread/goal/set",
@@ -2143,7 +2478,7 @@ final class CodexNativeSessionController {
     }
 
     func clearThreadGoal() async throws -> Bool {
-        await updateClientProcessFeaturePolicy()
+        try await updateClientProcessFeaturePolicy()
         try await client.startIfNeeded()
         let result = try await client.request(
             method: "thread/goal/clear",
@@ -2171,13 +2506,13 @@ final class CodexNativeSessionController {
 
     func startUserTurn(
         text: String,
-        images: [AgentImageAttachment],
+        attachments: [AgentFileAttachment],
         model: String?,
         reasoningEffort: String?,
         serviceTier: String?
     ) async throws -> CodexTurnStartReceipt {
         guard let threadID else { throw CodexAppServerClient.ClientError.invalidResponse }
-        let input = try Self.turnInput(text: text, images: images)
+        let input = try Self.turnInput(text: text, attachments: attachments)
 
         var params: [String: Any] = [
             "threadId": threadID,
@@ -2208,8 +2543,8 @@ final class CodexNativeSessionController {
                 useDefaultTimeout: false
             ) { requestValueStyle in
                 var requestParams = params
-                requestParams["approvalPolicy"] = options.approvalPolicyProvider().appServerRequestValue(style: requestValueStyle)
-                requestParams["approvalsReviewer"] = options.approvalReviewerProvider().appServerRequestValue
+                requestParams["approvalPolicy"] = effectiveApprovalPolicy.appServerRequestValue(style: requestValueStyle)
+                requestParams["approvalsReviewer"] = effectiveApprovalReviewer.appServerRequestValue
                 requestParams["sandboxPolicy"] = Self.appServerTurnSandboxPolicyPayload(
                     mode: sandboxMode,
                     executionDirectory: workspacePaths.executionDirectory
@@ -2247,14 +2582,14 @@ final class CodexNativeSessionController {
 
     func steerUserTurn(
         text: String,
-        images: [AgentImageAttachment],
+        attachments: [AgentFileAttachment],
         expectedTurnID: String
     ) async throws -> CodexTurnSteerReceipt {
         guard let threadID else { throw CodexAppServerClient.ClientError.invalidResponse }
         guard let expectedTurnID = Self.nonEmptyString(expectedTurnID) else {
             throw CodexAppServerClient.ClientError.invalidResponse
         }
-        let input = try Self.turnInput(text: text, images: images)
+        let input = try Self.turnInput(text: text, attachments: attachments)
         do {
             let result = try await performRequest(
                 method: "turn/steer",
@@ -2314,7 +2649,20 @@ final class CodexNativeSessionController {
         }
     }
 
+    private enum TurnInterruptOrigin {
+        case standalone
+        case answering(CodexServerRequestReceipt, threadID: String)
+    }
+
     func interruptUserTurn(expectedTurnID: String) async throws -> CodexTurnInterruptReceipt {
+        try await interruptUserTurn(expectedTurnID: expectedTurnID, origin: .standalone)
+    }
+
+    func interruptUserTurn(expectedThreadID: String, expectedTurnID: String, answering receipt: CodexServerRequestReceipt) async throws -> CodexTurnInterruptReceipt {
+        try await interruptUserTurn(expectedTurnID: expectedTurnID, origin: .answering(receipt, threadID: expectedThreadID))
+    }
+
+    private func interruptUserTurn(expectedTurnID: String, origin: TurnInterruptOrigin) async throws -> CodexTurnInterruptReceipt {
         guard let threadID else { throw CodexAppServerClient.ClientError.invalidResponse }
         guard let expectedTurnID = Self.nonEmptyString(expectedTurnID) else {
             throw CodexAppServerClient.ClientError.invalidResponse
@@ -2326,14 +2674,20 @@ final class CodexNativeSessionController {
             )
         }
         do {
-            _ = try await performRequest(
-                method: "turn/interrupt",
-                params: [
-                    "threadId": threadID,
-                    "turnId": expectedTurnID
-                ],
-                timeout: options.requestTimeout
-            )
+            let params = ["threadId": threadID, "turnId": expectedTurnID]
+            switch origin {
+            case .standalone:
+                _ = try await performRequest(method: "turn/interrupt", params: params, timeout: options.requestTimeout)
+            case let .answering(receipt, expectedThreadID):
+                guard threadID == expectedThreadID else { throw CodexAppServerClient.ClientError.invalidResponse }
+                // This reply's follow-up must not use whichever wire exists after suspension.
+                _ = try await client.request(
+                    method: "turn/interrupt",
+                    params: params,
+                    timeout: options.requestTimeout,
+                    answering: receipt
+                )
+            }
             return CodexTurnInterruptReceipt(interruptedTurnID: expectedTurnID)
         } catch let error as CodexAppServerClient.ClientError {
             throw Self.mapSteerRequestError(error, expectedTurnID: expectedTurnID)
@@ -2344,30 +2698,91 @@ final class CodexNativeSessionController {
         if let authoritativeLifecycleTurnID {
             return try await interruptUserTurn(expectedTurnID: authoritativeLifecycleTurnID)
         }
-        let snapshot = try await readThreadSnapshot(
-            includeTurns: true,
-            timeout: min(options.requestTimeout ?? 5, 5)
-        )
-        let observedTurnIDs = Array(
-            Set(snapshot.activeTurnIDs + [snapshot.currentTurnID].compactMap(\.self))
-        ).sorted()
-        guard observedTurnIDs.count == 1,
-              let reconciledTurnID = observedTurnIDs.first
-        else {
+        let timeout = min(options.requestTimeout ?? 5, 5)
+        let deadline = ProcessInfo.processInfo.systemUptime + timeout
+        guard let expectedThreadID = Self.nonEmptyString(threadID) else {
+            throw CodexAppServerClient.ClientError.invalidResponse
+        }
+        let observedTurnIDs: [String]
+        if usesBoundedThreadSnapshots {
+            observedTurnIDs = try await readActiveTurnIDsForInterrupt(threadID: expectedThreadID, deadline: deadline)
+        } else {
+            let snapshot = try await readThreadSnapshot(includeTurns: true, timeout: timeout)
+            observedTurnIDs = Array(Set(snapshot.activeTurnIDs + [snapshot.currentTurnID].compactMap(\.self))).sorted()
+        }
+        guard observedTurnIDs.count == 1, let reconciledTurnID = observedTurnIDs.first else {
             throw CodexTurnInterruptError.noUniqueActiveTurn(
                 authoritativeTurnID: authoritativeLifecycleTurnID,
                 observedTurnIDs: observedTurnIDs
             )
         }
+        guard threadID == expectedThreadID else { throw CodexAppServerClient.ClientError.invalidResponse }
+        if let authoritativeLifecycleTurnID, authoritativeLifecycleTurnID != reconciledTurnID {
+            throw CodexTurnInterruptError.reconciliationFailed(
+                expectedTurnID: reconciledTurnID, authoritativeTurnID: authoritativeLifecycleTurnID
+            )
+        }
         _ = try await performRequest(
             method: "turn/interrupt",
-            params: [
-                "threadId": snapshot.conversationID,
-                "turnId": reconciledTurnID
-            ],
-            timeout: options.requestTimeout
+            params: ["threadId": expectedThreadID, "turnId": reconciledTurnID],
+            timeout: Self.remainingControlPlaneTimeout(deadline: deadline, method: "turn/interrupt")
         )
         return CodexTurnInterruptReceipt(interruptedTurnID: reconciledTurnID)
+    }
+
+    /// Only Stop needs exhaustive turn uniqueness. Do not retain prior turns or load their items.
+    private func readActiveTurnIDsForInterrupt(threadID expectedThreadID: String, deadline: TimeInterval) async throws -> [String] {
+        let metadata = try await performRequest(
+            method: "thread/read", params: ["threadId": expectedThreadID, "includeTurns": false],
+            timeout: Self.remainingControlPlaneTimeout(deadline: deadline, method: "thread/read")
+        )
+        try Self.validateThreadSnapshotResponse(metadata, expectedThreadID: expectedThreadID, requiresPage: false)
+        var activeTurnIDs: Set<String> = []
+        var cursor: String?
+        var requestedCursors: Set<String> = []
+        repeat {
+            guard threadID == expectedThreadID else { throw CodexAppServerClient.ClientError.invalidResponse }
+            var params = Self.snapshotTurnPageParams
+            params["threadId"] = expectedThreadID
+            if let cursor {
+                guard requestedCursors.insert(cursor).inserted else { throw CodexAppServerClient.ClientError.invalidResponse }
+                params["cursor"] = cursor
+            }
+            let page = try await performRequest(
+                method: "thread/turns/list", params: params,
+                timeout: Self.remainingControlPlaneTimeout(deadline: deadline, method: "thread/turns/list")
+            )
+            try Task.checkCancellation()
+            guard threadID == expectedThreadID else { throw CodexAppServerClient.ClientError.invalidResponse }
+            let turns = try Self.validatedTurnMetadataPage(page)
+            for turn in turns {
+                guard let status = turn["status"] as? String, let turnID = turn["id"] as? String else {
+                    throw CodexAppServerClient.ClientError.invalidResponse
+                }
+                if Self.isThreadSnapshotTurnActive(status) {
+                    activeTurnIDs.insert(turnID)
+                } else if Self.parseTerminalTurnStatus(from: status) == nil {
+                    // An unknown status must not establish that an omitted active turn is absent.
+                    throw CodexAppServerClient.ClientError.invalidResponse
+                }
+            }
+            if activeTurnIDs.count > 1 {
+                return activeTurnIDs.sorted()
+            }
+            cursor = page["nextCursor"] as? String
+        } while cursor != nil
+        return activeTurnIDs.sorted()
+    }
+
+    private static func remainingControlPlaneTimeout(deadline: TimeInterval, method: String) throws -> TimeInterval {
+        try Task.checkCancellation()
+        let remaining = deadline - ProcessInfo.processInfo.systemUptime
+        guard remaining.isFinite, remaining > 0 else {
+            throw CodexAppServerClient.ClientError.requestFailed(.init(
+                method: method, code: nil, message: "Request timed out after exhausting the shared reconciliation deadline", data: nil
+            ))
+        }
+        return remaining
     }
 
     func compactThread() async throws {
@@ -2417,6 +2832,7 @@ final class CodexNativeSessionController {
         let timeout = min(options.requestTimeout ?? 5, 5)
         do {
             let snapshot = try await readThreadSnapshot(includeTurns: true, timeout: timeout)
+            guard snapshot.hasCompleteTurnMetadata else { return .refreshed(nil) }
             reconcileActiveTurnRoutingState(from: snapshot)
             return .refreshed(snapshot.currentTurnID)
         } catch {
@@ -2448,12 +2864,12 @@ final class CodexNativeSessionController {
 
     private static func turnInput(
         text: String,
-        images: [AgentImageAttachment]
+        attachments: [AgentFileAttachment]
     ) throws -> [[String: Any]] {
         let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
         var input: [[String: Any]] = []
-        for image in images {
-            switch image.source {
+        for attachment in attachments where attachment.kind == .image {
+            switch attachment.source {
             case let .localFile(path):
                 guard let path = nonEmptyString(path) else { continue }
                 input.append([
@@ -2592,28 +3008,104 @@ final class CodexNativeSessionController {
         return nil
     }
 
-    func shutdown() async {
+    func revokeComputerUseAutoApproval() {
+        withEventsStateLock { computerUseAutoApprovalRevoked = true }
+    }
+
+    func routingProcessRegistration() async -> MCPRunRoutingProcessRegistration? {
+        let origin = withEventsStateLock {
+            shutdownTask == nil && lifecycleState != .shuttingDown && lifecycleState != .terminated ? routingCleanupReceipt : nil
+        }
+        guard let origin, !origin.isConsumed,
+              let generation = await client.healthyTransportGeneration(),
+              let pid = await client.activeExpectedAgentPID(for: origin.runID),
+              await client.healthyTransportGeneration() == generation,
+              withEventsStateLock({ shutdownTask == nil && lifecycleState != .shuttingDown && lifecycleState != .terminated && routingCleanupReceipt == origin && !origin.isConsumed })
+        else { return nil }
+        return .init(receipt: origin, pid: pid)
+    }
+
+    #if DEBUG
+        func test_waitForRoutingCleanup() async {
+            let tail = withEventsStateLock { routingCleanupTail }
+            await tail?.value
+        }
+    #endif
+
+    func retainRoutingCleanup(_ receipt: MCPRunRoutingCleanupReceipt) -> Bool {
         withEventsStateLock {
+            guard shutdownTask == nil, lifecycleState != .shuttingDown, lifecycleState != .terminated,
+                  receipt.runID == runID, receipt.routeID == windowID,
+                  receipt.routeOwner != nil, !receipt.isConsumed,
+                  receipt.managerIdentity == ObjectIdentifier(ServerNetworkManager.shared) else { return false }
+            if let origin = routingCleanupReceipt {
+                guard origin.routeOwner === receipt.routeOwner else { return false }
+                if origin == receipt { return true }
+            }
+            let previous = routingCleanupReceipt
+            let predecessor = routingCleanupTail
+            routingCleanupReceipt = receipt
+            if let previous {
+                // Keep only the current registration on a reused controller. Older registrations
+                // are consumed by an exact-origin task, never by querying today's run policy.
+                routingCleanupTail = Task {
+                    await predecessor?.value
+                    await ServerNetworkManager.shared.cleanupRunRoutingState(ownedBy: previous)
+                }
+            }
+            return true
+        }
+    }
+
+    func shutdown() async {
+        let claim = withEventsStateLock { () -> (task: Task<Void, Never>, isOwner: Bool) in
+            if let shutdownTask { return (shutdownTask, false) }
+            computerUseAutoApprovalRevoked = true
             if lifecycleState != .terminated {
                 lifecycleState = .shuttingDown
             }
+            let task = Task { [self] in await performShutdown() }
+            shutdownTask = task
+            return (task, true)
         }
-        retireAllInboundStreamTasks()
-        assistantEmittedTextByTurnID.removeAll(keepingCapacity: false)
-        completedCanonicalItemScopes.removeAll(keepingCapacity: false)
-        completedCanonicalItemScopeOrder.removeAll(keepingCapacity: false)
-        canonicalAssistantCompletionTurnIDs.removeAll(keepingCapacity: false)
-        canonicalAssistantCompletionTurnOrder.removeAll(keepingCapacity: false)
-        canonicalContextCompactionTurnIDs.removeAll(keepingCapacity: false)
-        canonicalContextCompactionTurnOrder.removeAll(keepingCapacity: false)
-        deprecatedContextCompactionTurnIDs.removeAll(keepingCapacity: false)
-        deprecatedContextCompactionTurnOrder.removeAll(keepingCapacity: false)
-        pendingTurnFailuresByScope.removeAll(keepingCapacity: false)
-        pendingTurnFailureScopeOrder.removeAll(keepingCapacity: false)
-        fileChangeStateByItemID.removeAll(keepingCapacity: false)
-        terminalFileChangeItemIDs.removeAll(keepingCapacity: false)
-        commandExecutionMirrorStateByItemID.removeAll(keepingCapacity: false)
+        #if DEBUG
+            test_shutdownObserver?(.joined(isOwner: claim.isOwner))
+        #endif
+        // A cancelled retirement caller must still join the original cleanup, not start another.
+        await claim.task.value
+    }
+
+    private func performShutdown() async {
+        // Close delivery before waiting for in-flight handlers; they may still attempt to emit.
         finishEventsStreamIfNeeded()
+        // Do not nest these mutexes: recovery can acquire installation from an event handler.
+        // Closing lifecycle admission above prevents a later installation after this drain.
+        try? await inboundStreamInstallationMutex.withLockIgnoringCancellation {
+            retireAllInboundStreamTasks()
+        }
+        #if DEBUG
+            test_shutdownObserver?(.waitingForEventDrain)
+        #endif
+        // Cancelling a stream task alone does not stop its in-flight handler.
+        try? await eventHandlingMutex.withLockIgnoringCancellation {
+            assistantEmittedTextByTurnID.removeAll(keepingCapacity: false)
+            completedCanonicalItemScopes.removeAll(keepingCapacity: false)
+            completedCanonicalItemScopeOrder.removeAll(keepingCapacity: false)
+            canonicalAssistantCompletionTurnIDs.removeAll(keepingCapacity: false)
+            canonicalAssistantCompletionTurnOrder.removeAll(keepingCapacity: false)
+            canonicalContextCompactionTurnIDs.removeAll(keepingCapacity: false)
+            canonicalContextCompactionTurnOrder.removeAll(keepingCapacity: false)
+            deprecatedContextCompactionTurnIDs.removeAll(keepingCapacity: false)
+            deprecatedContextCompactionTurnOrder.removeAll(keepingCapacity: false)
+            pendingTurnFailuresByScope.removeAll(keepingCapacity: false)
+            pendingTurnFailureScopeOrder.removeAll(keepingCapacity: false)
+            fileChangeStateByItemID.removeAll(keepingCapacity: false)
+            terminalFileChangeItemIDs.removeAll(keepingCapacity: false)
+            commandExecutionMirrorStateByItemID.removeAll(keepingCapacity: false)
+        }
+        #if DEBUG
+            test_shutdownObserver?(.eventStateCleared)
+        #endif
         if expectedMCPClientName != nil {
             await client.clearExpectedAgentPIDRegistration()
         }
@@ -2631,6 +3123,19 @@ final class CodexNativeSessionController {
                 )
             #endif
         }
+        let routingCleanup = withEventsStateLock { () -> (Task<Void, Never>?, MCPRunRoutingCleanupReceipt?) in
+            let captured = (routingCleanupTail, routingCleanupReceipt)
+            routingCleanupTail = nil
+            routingCleanupReceipt = nil
+            return captured
+        }
+        await routingCleanup.0?.value
+        if let receipt = routingCleanup.1 {
+            await ServerNetworkManager.shared.cleanupRunRoutingState(ownedBy: receipt)
+        }
+        #if DEBUG
+            test_shutdownObserver?(.finished)
+        #endif
     }
 
     private func restoreThreadSnapshot(_ snapshot: ThreadSnapshot) {
@@ -2680,9 +3185,39 @@ final class CodexNativeSessionController {
         #endif
     }
 
+    private static func validateThreadSnapshotResponse(
+        _ result: [String: Any],
+        expectedThreadID: String,
+        requiresPage: Bool
+    ) throws {
+        guard let thread = result["thread"] as? [String: Any],
+              thread["id"] as? String == expectedThreadID
+        else {
+            throw CodexAppServerClient.ClientError.invalidResponse
+        }
+        if requiresPage {
+            guard let page = result["initialTurnsPage"] as? [String: Any] else {
+                throw CodexAppServerClient.ClientError.invalidResponse
+            }
+            _ = try validatedTurnMetadataPage(page)
+        }
+    }
+
+    private static func validatedTurnMetadataPage(_ page: [String: Any]) throws -> [[String: Any]] {
+        guard let turns = page["data"] as? [[String: Any]],
+              turns.count <= snapshotTurnLimit,
+              turns.allSatisfy({ nonEmptyString($0["id"] as? String) != nil && nonEmptyString($0["status"] as? String) != nil }),
+              page["nextCursor"] == nil || page["nextCursor"] is NSNull || nonEmptyString(page["nextCursor"] as? String) != nil
+        else {
+            throw CodexAppServerClient.ClientError.invalidResponse
+        }
+        return turns
+    }
+
     private static func parseThreadSnapshot(
         from result: [String: Any],
-        fallbackEffort: String?
+        fallbackEffort: String?,
+        authoritativeToolTurnID: String? = nil
     ) -> ThreadSnapshot {
         let thread = result["thread"] as? [String: Any] ?? [:]
         let conversationID = firstString(in: thread, keys: ["id", "threadId", "thread_id", "threadID"]) ?? ""
@@ -2690,7 +3225,14 @@ final class CodexNativeSessionController {
         let model = result["model"] as? String
         let reasoningEffort = result["reasoningEffort"] as? String ?? fallbackEffort
         let runtimeStatus = parseThreadRuntimeStatus(from: thread["status"])
-        let turns = thread["turns"] as? [[String: Any]] ?? []
+        let page = result["initialTurnsPage"] as? [String: Any]
+        // Our bounded requests are newest-first; the legacy parser expects chronological order.
+        let turns: [[String: Any]] = if let data = page?["data"] as? [[String: Any]] {
+            Array(data.reversed())
+        } else {
+            thread["turns"] as? [[String: Any]] ?? []
+        }
+        let hasCompleteTurnMetadata = page?["nextCursor"] == nil || page?["nextCursor"] is NSNull
         var activeTurnIDs: [String] = []
         var latestTerminalTurnID: String?
         var latestTurnStatus: TurnStatus?
@@ -2707,7 +3249,10 @@ final class CodexNativeSessionController {
                 let itemsView = firstString(in: turn, keys: ["itemsView", "items_view"])?
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                     .lowercased()
-                if turn["items"] is [[String: Any]], itemsView == nil || itemsView == "full" {
+                if let items = turn["items"] as? [[String: Any]],
+                   itemsView == "full" || (page == nil && itemsView == nil),
+                   page == nil || items.allSatisfy({ nonEmptyString($0["id"] as? String) != nil && nonEmptyString($0["type"] as? String) != nil })
+                {
                     authoritativeActiveTurnIDs.insert(turnID)
                 }
                 if let items = turn["items"] as? [[String: Any]] {
@@ -2722,7 +3267,15 @@ final class CodexNativeSessionController {
                 latestTurnFailure = parsedStatus == .failed ? parseTurnFailure(from: turn) : nil
             }
         }
-        let hasAuthoritativeActiveTurnItems = !activeTurnIDs.isEmpty
+        // Ordinary bounded pages request no items and carry no item authority. Only the
+        // watchdog's full latest-turn page may corroborate the exact captured active turn.
+        // Older-turn truncation does not truncate that turn's full command set, which is
+        // essential for the coordinator's process-ID ambiguity check.
+        let hasExactCurrentTurnItems = authoritativeToolTurnID.map {
+            runtimeStatus.isActive && turns.count == 1 && activeTurnIDs == [$0]
+        } ?? false
+        let hasAuthoritativeActiveTurnItems = (page == nil || hasExactCurrentTurnItems)
+            && !activeTurnIDs.isEmpty
             && activeTurnIDs.allSatisfy(authoritativeActiveTurnIDs.contains)
         return ThreadSnapshot(
             conversationID: conversationID,
@@ -2732,6 +3285,7 @@ final class CodexNativeSessionController {
             runtimeStatus: runtimeStatus,
             currentTurnID: activeTurnIDs.last,
             activeTurnIDs: activeTurnIDs,
+            hasCompleteTurnMetadata: hasCompleteTurnMetadata,
             latestTerminalTurnID: latestTerminalTurnID,
             latestTurnStatus: latestTurnStatus,
             latestTurnFailure: latestTurnFailure,
@@ -2791,11 +3345,26 @@ final class CodexNativeSessionController {
         )
     }
 
-    private func updateClientProcessFeaturePolicy() async {
-        await updateClientProcessLaunchPolicy()
+    private func updateClientProcessFeaturePolicy() async throws {
+        try await updateClientProcessLaunchPolicy()
     }
 
-    private func updateClientProcessLaunchPolicy() async {
+    private func updateClientProcessLaunchPolicy() async throws {
+        if !computerUseScopePrepared {
+            // Admission is immutable for this controller. Readiness must never downgrade its
+            // approval policy to a permissive ordinary-turn preference.
+            computerUseRequiresUserReview = await MainActor.run { options.computerUseEnabledProvider() }
+            if computerUseRequiresUserReview {
+                guard !Self.hasReservedComputerUseEntry(options.mcpServerEntriesProvider()) else {
+                    throw CodexAppServerClient.ClientError.executableUnavailable(CodexComputerUseWorkflow.collisionMessage)
+                }
+                guard let path = options.computerUseClientPathProvider() else {
+                    throw CodexAppServerClient.ClientError.executableUnavailable(CodexComputerUseWorkflow.unavailableMessage)
+                }
+                computerUseAcceptedClientPath = path
+            }
+            computerUseScopePrepared = true
+        }
         let featurePolicy = await currentFeaturePolicy()
         await client.updateProcessLaunchPolicy(
             featurePolicy: featurePolicy,
@@ -2808,10 +3377,64 @@ final class CodexNativeSessionController {
             .resolved(
                 goalsEnabled: options.goalSupportEnabledProvider(),
                 memoriesEnabled: options.memoriesEnabledProvider?() ?? false,
-                computerUseEnabled: options.computerUseEnabledProvider(),
-                capabilities: options.capabilitiesProvider()
+                computerUseEnabled: computerUseRequiresUserReview && computerUseAcceptedClientPath != nil,
+                capabilities: computerUseRequiresUserReview ? .computerUse : options.capabilitiesProvider()
             )
         }
+    }
+
+    /// Appends the effective configured `developer_instructions` to RepoPrompt's note. A failed read
+    /// keeps the note alone rather than failing the bind.
+    private static let configReadTimeout: TimeInterval = 5
+
+    private func developerInstructionsPreservingConfigured(_ note: String?) async throws -> String? {
+        guard let note else { return nil }
+        var params: [String: Any] = ["includeLayers": false]
+        if let executionDirectory = workspacePaths.executionDirectory { params["cwd"] = executionDirectory }
+        do {
+            let config = try await performRequest(
+                method: "config/read",
+                params: params,
+                timeout: min(options.requestTimeout ?? Self.configReadTimeout, Self.configReadTimeout)
+            )
+            return Self.composeDeveloperInstructions(
+                note: note,
+                configured: Self.configuredDeveloperInstructions(fromConfigRead: config)
+            )
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            try Task.checkCancellation()
+            Self.logger.notice("Codex config/read failed (\(String(describing: type(of: error)), privacy: .public)); sending the RepoPrompt developer note without configured developer instructions")
+            return note
+        }
+    }
+
+    private func inspectComputerUseEffectiveConfiguration() async throws {
+        guard computerUseRequiresUserReview else { return }
+        var params: [String: Any] = ["includeLayers": false]
+        if let executionDirectory = workspacePaths.executionDirectory { params["cwd"] = executionDirectory }
+        let config = try await performRequest(method: "config/read", params: params, timeout: options.requestTimeout)
+        effectiveComputerUseServerNames = try Self.reservedComputerUseServerNames(config)
+        if computerUseRequiresUserReview { try Self.validateComputerUseConfiguration(config) }
+    }
+
+    private func runtimeConfigOverrides() async throws -> [String: Any] {
+        let overrides = await options.configOverridesProvider()
+        return try Self.computerUseRuntimeConfigOverrides(
+            overrides,
+            computerUseEnabled: computerUseRequiresUserReview,
+            acceptedClientPath: computerUseAcceptedClientPath,
+            effectiveServerNames: effectiveComputerUseServerNames
+        )
+    }
+
+    private var effectiveApprovalPolicy: CodexAgentToolPreferences.ApprovalPolicy {
+        computerUseRequiresUserReview ? .onRequest : options.approvalPolicyProvider()
+    }
+
+    private var effectiveApprovalReviewer: CodexAgentToolPreferences.ApprovalReviewer {
+        computerUseRequiresUserReview ? .user : options.approvalReviewerProvider()
     }
 
     private static func parseThreadGoalResponse(from result: [String: Any]) throws -> ThreadGoal {
@@ -2948,14 +3571,15 @@ final class CodexNativeSessionController {
         }
     }
 
-    private func shouldInstallInboundStreamTask() -> Bool {
-        withEventsStateLock {
-            switch lifecycleState {
-            case .binding, .active:
-                true
-            case .fresh, .shuttingDown, .terminated:
-                false
-            }
+    private func shouldInstallInboundStreamTask() throws -> Bool {
+        switch withEventsStateLock({ lifecycleState }) {
+        case .binding, .active:
+            return true
+        case .fresh:
+            return false
+        case .shuttingDown, .terminated:
+            // Recovery must not interpret a retired controller's refusal as successful setup.
+            throw CodexSessionControllerError.invalidLifecycleState("shutting down or terminated")
         }
     }
 
@@ -2990,6 +3614,7 @@ final class CodexNativeSessionController {
         acquireSubscription: () async throws -> (stream: AsyncStream<Element>, transportGeneration: UInt64),
         handleElement: @escaping (CodexNativeSessionController, Element) async -> Void
     ) async throws {
+        guard try shouldInstallInboundStreamTask() else { return }
         guard let healthyGeneration = await client.healthyTransportGeneration() else {
             retireInboundStreamTask(kind: kind)
             throw CodexAppServerClient.ClientError.processNotRunning
@@ -3003,7 +3628,7 @@ final class CodexNativeSessionController {
         guard await client.healthyTransportGeneration() == subscription.transportGeneration else {
             throw CodexAppServerClient.ClientError.processNotRunning
         }
-        guard shouldInstallInboundStreamTask() else { return }
+        guard try shouldInstallInboundStreamTask() else { return }
         let token = UUID()
         let startGate = CodexInboundStreamTaskStartGate()
         let task = Task { [weak self] in
@@ -3462,6 +4087,39 @@ final class CodexNativeSessionController {
         {
             markTurnActivity(notifiedTurnID, makeCurrent: true)
         }
+        // Preserve semantic/unknown activity before item/tool deduplication or malformed-payload
+        // early returns. Reuse the existing scoped non-rendering liveness channel; no history or
+        // extra event registry. The coordinator applies its current controller/turn acceptance.
+        // A validated MCP item is represented by the typed tool event below, not an opaque
+        // warning as well. This is semantic coverage, not a quiet/neutral method exception:
+        // the ordinary coordinator still records toolActivity for that event.
+        let representedMCPToolEvent: ToolLifecycleEvent? = {
+            guard let item = Self.canonicalItem(from: params),
+                  Self.canonicalItemScope(from: params, item: item) != nil,
+                  item["id"] is String,
+                  ["mcptoolcall", "mcp_tool_call"].contains(normalizedTypeString(from: item)),
+                  item["arguments"] is [String: Any] || item["arguments"] is NSNull else { return nil }
+            let status = item["status"] as? String
+            if notification.method == "item/started" {
+                guard status == "inProgress" else { return nil }
+            } else if notification.method == "item/completed" {
+                guard (status == "completed" && (item["result"] as? [String: Any])?["content"] is [Any])
+                    || (status == "failed" && (item["result"] is [String: Any] || item["error"] is [String: Any])) else { return nil }
+            } else { return nil }
+            return parseCanonicalMCPToolLifecycleEvent(method: notification.method, item: item)
+        }()
+        // Ordinary decoding owns positively recognized metadata. Unknown/malformed packets
+        // still fall through to negative evidence; a method namespace is never sufficient.
+        let livenessActivity = Self.parseLivenessActivity(method: notification.method, params: params)
+        if let representedMCPToolEvent, case let .result(_, _, _, _, isError, _) = representedMCPToolEvent, isError != false {
+            // A failed or indeterminate mirror remains evidence even if its successful item
+            // was already rendered and the unchanged lifecycle deduplication drops this update.
+            await emitUnrepresentedActivity(method: notification.method, params: params)
+        } else if representedMCPToolEvent == nil, livenessActivity?.kind != .protocolMetadata,
+                  hasUnrepresentedActivity(method: notification.method, params: params)
+        {
+            await emitUnrepresentedActivity(method: notification.method, params: params)
+        }
         switch notification.method {
         case "turn/started", "codex/event/turn_started":
             emittedToolEventDedupKeys.removeAll(keepingCapacity: true)
@@ -3574,20 +4232,23 @@ final class CodexNativeSessionController {
                 await emit(.contextCompacted(turnID: compactionTurnID))
             }
         case "item/agentMessage/delta":
-            if let delta = params["delta"] as? String,
-               let scope = Self.canonicalItemScope(from: params),
-               !completedCanonicalItemScopes.contains(scope)
-            {
-                var state = assistantEmittedTextByTurnID[scope.turnID]
-                    ?? AssistantEmittedTextState(itemID: scope.itemID, text: "")
-                if state.itemID != scope.itemID {
-                    state = AssistantEmittedTextState(itemID: scope.itemID, text: delta)
-                } else {
-                    state.text.append(delta)
-                }
-                assistantEmittedTextByTurnID[scope.turnID] = state
-                await emit(.canonicalAssistantDelta(text: delta, scope: scope))
+            guard let delta = params["delta"] as? String,
+                  params["itemId"] == nil || params["itemId"] is String,
+                  let scope = Self.canonicalItemScope(from: params)
+            else {
+                await emitUnrepresentedActivity(method: notification.method, params: params)
+                break
             }
+            guard !completedCanonicalItemScopes.contains(scope) else { break }
+            var state = assistantEmittedTextByTurnID[scope.turnID]
+                ?? AssistantEmittedTextState(itemID: scope.itemID, text: "")
+            if state.itemID != scope.itemID {
+                state = AssistantEmittedTextState(itemID: scope.itemID, text: delta)
+            } else {
+                state.text.append(delta)
+            }
+            assistantEmittedTextByTurnID[scope.turnID] = state
+            await emit(.canonicalAssistantDelta(text: delta, scope: scope))
         case "codex/event/agent_message":
             let legacyTurnID = Self.notificationTurnID(from: params)
             let legacyItemID = Self.notificationItemID(
@@ -3664,37 +4325,43 @@ final class CodexNativeSessionController {
                 }
             }
         case "item/reasoning/summaryTextDelta":
-            if let delta = params["delta"] as? String,
-               let scope = Self.canonicalItemScope(from: params),
-               !completedCanonicalItemScopes.contains(scope)
-            {
-                let summaryIndex = intValue(params["summaryIndex"]) ?? intValue(params["summary_index"])
-                let groupID = makeReasoningGroupID(kind: "summary", itemID: scope.itemID, index: summaryIndex)
-                await emit(.reasoningDelta(.init(
-                    text: delta,
-                    kind: .summary,
-                    itemID: scope.itemID,
-                    groupID: groupID,
-                    index: summaryIndex,
-                    scope: scope
-                )))
+            guard let delta = params["delta"] as? String,
+                  params["itemId"] == nil || params["itemId"] is String,
+                  let scope = Self.canonicalItemScope(from: params)
+            else {
+                await emitUnrepresentedActivity(method: notification.method, params: params)
+                break
             }
+            guard !completedCanonicalItemScopes.contains(scope) else { break }
+            let summaryIndex = intValue(params["summaryIndex"]) ?? intValue(params["summary_index"])
+            let groupID = makeReasoningGroupID(kind: "summary", itemID: scope.itemID, index: summaryIndex)
+            await emit(.reasoningDelta(.init(
+                text: delta,
+                kind: .summary,
+                itemID: scope.itemID,
+                groupID: groupID,
+                index: summaryIndex,
+                scope: scope
+            )))
         case "item/reasoning/textDelta":
-            if let delta = params["delta"] as? String,
-               let scope = Self.canonicalItemScope(from: params),
-               !completedCanonicalItemScopes.contains(scope)
-            {
-                let contentIndex = intValue(params["contentIndex"]) ?? intValue(params["content_index"])
-                let groupID = makeReasoningGroupID(kind: "text", itemID: scope.itemID, index: contentIndex)
-                await emit(.reasoningDelta(.init(
-                    text: delta,
-                    kind: .text,
-                    itemID: scope.itemID,
-                    groupID: groupID,
-                    index: contentIndex,
-                    scope: scope
-                )))
+            guard let delta = params["delta"] as? String,
+                  params["itemId"] == nil || params["itemId"] is String,
+                  let scope = Self.canonicalItemScope(from: params)
+            else {
+                await emitUnrepresentedActivity(method: notification.method, params: params)
+                break
             }
+            guard !completedCanonicalItemScopes.contains(scope) else { break }
+            let contentIndex = intValue(params["contentIndex"]) ?? intValue(params["content_index"])
+            let groupID = makeReasoningGroupID(kind: "text", itemID: scope.itemID, index: contentIndex)
+            await emit(.reasoningDelta(.init(
+                text: delta,
+                kind: .text,
+                itemID: scope.itemID,
+                groupID: groupID,
+                index: contentIndex,
+                scope: scope
+            )))
         case let method where Self.isItemLifecycleNotificationMethod(method):
             let item = Self.canonicalItem(from: params)
             let typeRaw = item.map { normalizedTypeString(from: $0) } ?? ""
@@ -3740,11 +4407,14 @@ final class CodexNativeSessionController {
                 } else if completedCanonicalItemScopes.contains(scope) {
                     return
                 }
-                if let toolEvent = parseCanonicalMCPToolLifecycleEvent(
+                if let toolEvent = representedMCPToolEvent ?? parseCanonicalMCPToolLifecycleEvent(
                     method: method,
                     item: item ?? [:]
                 ) {
-                    await emitToolLifecycleEvent(toolEvent, method: method)
+                    let mcpIdentity = (item?["id"] as? String).map {
+                        MCPToolIdentity(callID: $0, threadID: Self.notificationThreadID(from: params), turnID: scope.turnID)
+                    }
+                    await emitToolLifecycleEvent(toolEvent, method: method, mcpIdentity: mcpIdentity)
                 }
                 return
             }
@@ -3758,7 +4428,10 @@ final class CodexNativeSessionController {
             {
                 let emitted = markToolEventEmitted(key: "result:\(dedupKey)")
                 Self.logCodexDebug("[CodexNativeController] fileChangeOutputDelta invocationID=\(invocationID?.uuidString ?? "nil") emitted=\(emitted) result=\(Self.debugPreview(resultJSON))")
-                guard emitted else { break }
+                guard emitted else {
+                    await emitUnrepresentedActivity(method: notification.method, params: params)
+                    break
+                }
                 await emit(.toolResult(
                     name: name,
                     invocationID: invocationID,
@@ -3766,6 +4439,8 @@ final class CodexNativeSessionController {
                     resultJSON: resultJSON,
                     isError: isError
                 ))
+            } else {
+                await emitUnrepresentedActivity(method: notification.method, params: params)
             }
         case "codex/event/exec_command_begin":
             if let beginEvent = parseExecCommandBeginEvent(params: params) {
@@ -3819,6 +4494,7 @@ final class CodexNativeSessionController {
         case "item/commandExecution/outputDelta":
             let itemID = commandExecutionItemID(from: params)
             guard shouldAcceptCommandExecutionEvent(itemID: itemID, family: .normalized) else {
+                await emitUnrepresentedActivity(method: notification.method, params: params)
                 break
             }
             if let update = parseCommandExecutionRunningUpdateFromNotification(
@@ -3827,6 +4503,8 @@ final class CodexNativeSessionController {
             ) {
                 Self.logCodexDebug("[CodexNativeController] runningUpdate method=\(notification.method) invocationID=\(update.invocationID?.uuidString ?? "nil") processID=\(update.processID ?? "nil") outputChars=\(update.appendedOutput?.count ?? 0)")
                 await emit(.commandExecutionRunning(update))
+            } else {
+                await emitUnrepresentedActivity(method: notification.method, params: params)
             }
         case "item/commandExecution/terminalInteraction":
             let itemID = commandExecutionItemID(from: params)
@@ -3867,12 +4545,13 @@ final class CodexNativeSessionController {
             {
                 break
             }
+            let mcpIdentity = legacyMCPItemID.map { MCPToolIdentity(callID: $0, threadID: Self.notificationThreadID(from: params), turnID: notifiedTurnID) }
             if let toolEvent = parseRawMCPToolLifecycleEvent(method: notification.method, params: params) {
                 switch toolEvent {
                 case let .call(name, invocationID, argsJSON, dedupKey):
                     let emitted = markToolEventEmitted(key: "call:\(dedupKey)")
                     guard emitted else { break }
-                    await emit(.toolCall(name: name, invocationID: invocationID, argsJSON: argsJSON))
+                    await emit(.toolCall(name: name, invocationID: invocationID, argsJSON: argsJSON, mcpIdentity: mcpIdentity))
                 case let .result(name, invocationID, argsJSON, resultJSON, isError, dedupKey):
                     let emitted = markToolEventEmitted(key: "result:\(dedupKey)")
                     guard emitted else { break }
@@ -3881,7 +4560,8 @@ final class CodexNativeSessionController {
                         invocationID: invocationID,
                         argsJSON: argsJSON,
                         resultJSON: resultJSON,
-                        isError: isError
+                        isError: isError,
+                        mcpIdentity: mcpIdentity
                     ))
                     if Self.normalizedExternalToolName(name) != "bash",
                        let runningUpdate = Self.commandExecutionRunningUpdate(
@@ -3894,6 +4574,17 @@ final class CodexNativeSessionController {
                         await emit(.commandExecutionRunning(runningUpdate))
                     }
                 }
+            }
+        case "rawResponse/completed":
+            if options.exactResponseUsageEnabled,
+               let threadID = Self.notificationThreadID(from: params),
+               let turnID = Self.notificationTurnID(from: params)
+            {
+                await emit(.responseUsage(
+                    threadID: threadID, turnID: turnID,
+                    responseID: Self.nonEmptyString(params["responseId"] as? String),
+                    usage: Self.parseResponseUsage(from: params)
+                ))
             }
         case "thread/tokenUsage/updated":
             if let usage = parseTokenUsage(from: params) {
@@ -3922,9 +4613,144 @@ final class CodexNativeSessionController {
                 await emit(.errorNotification(errorNotification))
             }
         default:
-            if let activity = Self.parseLivenessActivity(method: notification.method, params: params) {
-                await emit(.livenessActivity(activity))
+            if let livenessActivity {
+                await emit(.livenessActivity(livenessActivity))
             }
+        }
+    }
+
+    private func emitUnrepresentedActivity(method: String, params: [String: Any]) async {
+        await emit(.livenessActivity(.init(
+            kind: .warning, method: method,
+            threadID: Self.notificationThreadID(from: params), turnID: Self.notificationTurnID(from: params),
+            itemID: Self.notificationItemID(from: params), activeFlags: [], message: nil
+        )))
+    }
+
+    private func hasUnrepresentedActivity(method: String, params: [String: Any]) -> Bool {
+        if Self.isItemLifecycleNotificationMethod(method) {
+            guard let item = Self.canonicalItem(from: params),
+                  Self.canonicalItemScope(from: params, item: item) != nil
+            else { return true }
+            let type = normalizedTypeString(from: item)
+            if type == "usermessage" || type == "user_message" {
+                // Canonical prompt echo; accepted task input is latched by the host before send.
+                return !(item["content"] is [Any])
+            }
+            switch type {
+            case "agentmessage", "agent_message":
+                // Required on both lifecycle phases. Rendering fallbacks cannot prove silence.
+                return !(item["text"] is String)
+            case "reasoning":
+                // Absent arrays default to empty; present arrays must contain only strings.
+                return ["summary", "content"].contains { key in
+                    item[key] != nil && !(item[key] is [String])
+                }
+            default: break
+            }
+            return !["agentmessage", "agent_message", "reasoning"].contains(type)
+        }
+        switch method {
+        case "turn/completed", "codex/event/turn_completed":
+            let turn = params["turn"] as? [String: Any]
+            return turn?["status"] as? String != "completed"
+        case "codex/event/agent_message":
+            let message = (params["msg"] as? [String: Any])?["message"]
+            return Self.notificationItemID(from: params, includeTopLevelIDFallback: false) == nil
+                || !(message is String || params["message"] is String)
+        case "rawResponseItem/completed":
+            return hasUnrepresentedRawResponseItem(params)
+        case "rawResponse/completed":
+            guard Self.turnScope(threadID: Self.notificationThreadID(from: params), turnID: Self.notificationTurnID(from: params)) != nil,
+                  Self.firstString(in: params, keys: ["responseId"]) != nil,
+                  params["usageMetadata"] == nil || params["usageMetadata"] is NSNull || params["usageMetadata"] is [String: Any]
+            else { return true }
+            if params["usage"] is NSNull { return false }
+            guard let usage = params["usage"] as? [String: Any] else { return true }
+            return Self.parseTokenUsagePayload(from: ["tokenUsage": ["last": usage]]) == nil
+        case "item/reasoning/summaryPartAdded":
+            return Self.canonicalItemScope(from: params) == nil || (intValue(params["summaryIndex"]) ?? -1) < 0
+        case "thread/tokenUsage/updated":
+            return Self.turnScope(threadID: Self.notificationThreadID(from: params), turnID: Self.notificationTurnID(from: params)) == nil
+                || Self.parseTokenUsagePayload(from: params) == nil
+        case "account/rateLimits/updated":
+            return !(params["rateLimits"] is [String: Any])
+        case "account/updated":
+            return !(params["authMode"] is NSNull || params["authMode"] is String)
+                || !(params["planType"] is NSNull || params["planType"] is String)
+        case "item/commandExecution/outputDelta", "item/fileChange/outputDelta":
+            // Their handlers preserve uncertainty on parse/dedup failure using the actual result.
+            // In particular, never invoke the stateful file-change parser a second time here.
+            return false
+        case "item/mcpToolCall/progress", "item/plan/delta", "turn/diff/updated":
+            return Self.parseLivenessActivity(method: method, params: params) == nil
+        case "codex/event/mcp_tool_call_begin", "codex/event/mcp_tool_call_end":
+            // Valid successful events reach typed activity. Preserve malformed or failed evidence
+            // here as well, before completed-scope and tool-result deduplication can discard it.
+            guard let event = parseRawMCPToolLifecycleEvent(method: method, params: params) else { return true }
+            if case let .result(_, _, _, _, isError, _) = event { return isError != false }
+            return false
+        case "turn/started", "codex/event/turn_started",
+             "codex/event/task_complete", "item/agentMessage/delta",
+             "item/reasoning/summaryTextDelta", "item/reasoning/textDelta",
+             "thread/status/changed", "deprecationNotice":
+            return false
+        default:
+            return true
+        }
+    }
+
+    private func hasUnrepresentedRawResponseItem(_ params: [String: Any]) -> Bool {
+        guard let item = Self.canonicalItem(from: params),
+              let scope = Self.canonicalItemScope(from: params, item: item),
+              Self.turnScope(threadID: Self.notificationThreadID(from: params), turnID: scope.turnID) != nil
+        else { return true }
+        switch item["type"] as? String {
+        case "message":
+            guard let content = item["content"] as? [[String: Any]] else { return true }
+            switch item["role"] as? String {
+            case "user":
+                // Harness-owned v0.160.1 wire annotation (outside exported schema), not text or
+                // version inference. Missing/new/mixed/misaligned kinds stay ordinary and visible.
+                guard let metadata = item["internal_chat_message_metadata_passthrough"] as? [String: Any],
+                      let kinds = metadata["content_item_kinds"] as? [String],
+                      let kind = kinds.first, kinds.count == content.count,
+                      ["user.text", "user.image", "user.audio"].contains(kind),
+                      kinds.allSatisfy({ $0 == kind })
+                else { return true }
+                return !content.allSatisfy { part in
+                    switch (kind, part["type"] as? String) {
+                    case ("user.text", "input_text"), ("user.text", "output_text"):
+                        part["text"] is String
+                    case ("user.image", "input_image"):
+                        Self.nonEmptyString(part["image_url"] as? String) != nil
+                            || Self.nonEmptyString(part["file_id"] as? String) != nil
+                    case ("user.audio", "input_audio"):
+                        Self.nonEmptyString(part["audio_url"] as? String) != nil
+                    default: false
+                    }
+                }
+            case "assistant":
+                // Core emits canonical completion before recording this raw model-output mirror.
+                // Its exact existing scope, not its text, proves the final replacement is represented.
+                return !completedCanonicalItemScopes.contains(scope) || !content.allSatisfy {
+                    ["input_text", "output_text"].contains($0["type"] as? String ?? "") && $0["text"] is String
+                }
+            default: return true
+            }
+        case "reasoning":
+            guard completedCanonicalItemScopes.contains(scope),
+                  let summary = item["summary"] as? [[String: Any]],
+                  summary.allSatisfy({ $0["type"] as? String == "summary_text" && $0["text"] is String })
+            else { return true }
+            if let content = item["content"], !(content is NSNull) {
+                guard let parts = content as? [[String: Any]], parts.allSatisfy({
+                    ["reasoning_text", "text"].contains($0["type"] as? String ?? "") && $0["text"] is String
+                }) else { return true }
+            }
+            if let encrypted = item["encrypted_content"], !(encrypted is NSNull), !(encrypted is String) { return true }
+            return false
+        default: return true
         }
     }
 
@@ -4010,9 +4836,9 @@ final class CodexNativeSessionController {
             method: method,
             threadID: notificationThreadID(from: params),
             turnID: notificationTurnID(from: params),
-            itemID: notificationItemID(from: params),
-            activeFlags: notificationActiveFlags(from: params),
-            message: firstString(
+            itemID: kind == .protocolMetadata ? nil : notificationItemID(from: params),
+            activeFlags: kind == .protocolMetadata ? [] : notificationActiveFlags(from: params),
+            message: kind == .protocolMetadata ? nil : firstString(
                 in: params,
                 keys: ["message", "warning", "text", "reason", "description", "detail"]
             )
@@ -4021,6 +4847,17 @@ final class CodexNativeSessionController {
 
     private static func livenessActivityKind(for method: String, params: [String: Any]) -> LivenessActivity.Kind? {
         switch method {
+        case "turn/moderationMetadata":
+            // Pinned v0.159.0: this variant carries arbitrary JSON, not a ResponseItem.
+            // Null is valid; missing metadata or scope is not a decoded notification.
+            turnScope(threadID: params["threadId"] as? String, turnID: params["turnId"] as? String) != nil
+                && params["metadata"] != nil ? .protocolMetadata : nil
+        case "thread/name/updated":
+            nonEmptyString(params["threadId"] as? String) != nil
+                && (params["threadName"] == nil || params["threadName"] is NSNull || params["threadName"] is String) ? .protocolMetadata : nil
+        case "thread/settings/updated":
+            nonEmptyString(params["threadId"] as? String) != nil
+                && isThreadSettingsMetadata(params["threadSettings"]) ? .protocolMetadata : nil
         case "thread/status/changed":
             .threadStatusChanged
         case "turn/plan/updated":
@@ -4046,6 +4883,26 @@ final class CodexNativeSessionController {
         default:
             nil
         }
+    }
+
+    /// Decode the required snapshot structure, not settings policy or model-output content.
+    /// Optional/future settings are not applied here. Incomplete envelopes retain uncertainty.
+    private static func isThreadSettingsMetadata(_ value: Any?) -> Bool {
+        guard let settings = value as? [String: Any],
+              ["cwd", "model", "modelProvider", "approvalsReviewer"].allSatisfy({ nonEmptyString(settings[$0] as? String) != nil }),
+              let approvalPolicy = settings["approvalPolicy"],
+              nonEmptyString(approvalPolicy as? String) != nil || (approvalPolicy as? [String: Any])?.isEmpty == false,
+              let sandbox = settings["sandboxPolicy"] as? [String: Any], nonEmptyString(sandbox["type"] as? String) != nil,
+              let collaboration = settings["collaborationMode"] as? [String: Any], nonEmptyString(collaboration["mode"] as? String) != nil,
+              let collaborationSettings = collaboration["settings"] as? [String: Any], nonEmptyString(collaborationSettings["model"] as? String) != nil
+        else { return false }
+        let optionalStrings = ["serviceTier", "effort", "summary", "personality"]
+        guard optionalStrings.allSatisfy({ settings[$0] == nil || settings[$0] is NSNull || settings[$0] is String }),
+              settings["multiAgentMode"] == nil || settings["multiAgentMode"] is String,
+              settings["disabledPluginIds"] == nil || settings["disabledPluginIds"] is [String],
+              settings["activePermissionProfile"] == nil || settings["activePermissionProfile"] is NSNull || settings["activePermissionProfile"] is [String: Any]
+        else { return false }
+        return true
     }
 
     private static func notificationActiveFlags(from params: [String: Any]) -> [String] {
@@ -4412,6 +5269,10 @@ final class CodexNativeSessionController {
     }
 
     #if DEBUG
+        func test_withEventHandlingLock(_ body: () async -> Void) async {
+            try? await eventHandlingMutex.withLockIgnoringCancellation { await body() }
+        }
+
         func test_markHookTrustTransportRetiring(generation: UInt64) {
             markHookTrustTransportRetiring(generation: generation)
         }
@@ -4420,8 +5281,8 @@ final class CodexNativeSessionController {
             shouldSuppressHookTrustStreamEnd(transportGeneration: transportGeneration)
         }
 
-        func test_ensureInboundStreamsStarted() async {
-            await ensureInboundStreamsStarted()
+        func test_ensureInboundStreamsStarted() async throws {
+            try await ensureInboundStreamsStartedForRecovery()
         }
 
         func test_inboundStreamTransportGenerations() -> (notifications: UInt64?, serverRequests: UInt64?) {
@@ -4453,6 +5314,21 @@ final class CodexNativeSessionController {
             deprecatedContextCompactionTurnOrder.removeAll(keepingCapacity: true)
             pendingTurnFailuresByScope.removeAll(keepingCapacity: true)
             pendingTurnFailureScopeOrder.removeAll(keepingCapacity: true)
+        }
+
+        func test_handleServerRequest(receipt: CodexServerRequestReceipt, method: String, params: [String: CodexJSONValue]) async {
+            await handleServerRequest(.init(receipt: receipt, method: method, params: params))
+        }
+
+        func test_computerUseApprovalPolicy() async throws -> (CodexAgentToolPreferences.ApprovalPolicy, CodexAgentToolPreferences.ApprovalReviewer) {
+            try await updateClientProcessLaunchPolicy()
+            return (effectiveApprovalPolicy, effectiveApprovalReviewer)
+        }
+
+        func test_computerUseStartupConfig() async throws -> [String: Any] {
+            try await updateClientProcessLaunchPolicy()
+            try await inspectComputerUseEffectiveConfiguration()
+            return try await runtimeConfigOverrides()
         }
 
         func test_handleNotification(
@@ -4521,6 +5397,30 @@ final class CodexNativeSessionController {
             params: [String: Any]
         ) -> LivenessActivity? {
             parseLivenessActivity(method: method, params: params)
+        }
+
+        func test_configureSnapshotRuntime(version: CodexRuntimeAuthority.Version) {
+            usesBoundedThreadSnapshots = Self.supportsBoundedThreadSnapshots(version)
+        }
+
+        func test_developerInstructionsPreservingConfigured(_ note: String?) async throws -> String? {
+            try await developerInstructionsPreservingConfigured(note)
+        }
+
+        func test_startThreadBinding(baseInstructions: String = "", developerInstructions: String? = nil) async throws -> [String: Any] {
+            try await requestThreadBinding(
+                resumeThreadID: nil, existing: nil, baseInstructions: baseInstructions,
+                developerInstructions: developerInstructions,
+                model: nil, serviceTier: nil, configOverrides: [:], timeout: 5
+            )
+        }
+
+        func test_resumeThreadBinding(existing: SessionRef, timeout: TimeInterval = 5, developerInstructions: String? = nil) async throws -> [String: Any] {
+            try await requestThreadBinding(
+                resumeThreadID: existing.conversationID, existing: existing, baseInstructions: "",
+                developerInstructions: developerInstructions,
+                model: nil, serviceTier: nil, configOverrides: [:], timeout: timeout
+            )
         }
 
         static func test_parseThreadSnapshot(
@@ -4678,31 +5578,33 @@ final class CodexNativeSessionController {
 
         switch Self.classifyServerRequestMethod(method) {
         case .approval:
-            if let approval = buildApprovalRequest(id: request.id, method: method, params: params) {
+            if let approval = buildApprovalRequest(receipt: request.receipt, method: method, params: params) {
                 await emit(.approvalRequest(approval))
                 return
             }
             do {
                 try await client.respondToServerRequestError(
-                    id: request.id,
+                    receipt: request.receipt,
                     code: -32602,
                     message: "Unsupported approval request payload for method: \(method)"
                 )
             } catch {
-                await emit(.error("Codex approval request response failed: \(error.localizedDescription)"))
+                if !logStaleServerResponseRefusal(error, receipt: request.receipt) {
+                    await emit(.error("Codex approval request response failed: \(error.localizedDescription)"))
+                }
                 return
             }
             await emit(.error("Codex approval request could not be parsed (\(method))."))
         case .requestUserInput:
             guard let userInputRequest = Self.parseRequestUserInputRequest(
-                requestID: request.id,
+                receipt: request.receipt,
                 method: method,
                 params: params,
                 activeThreadID: threadID,
                 currentTurnID: routingCurrentTurnID
             ) else {
                 await emitServerRequestIssue(
-                    requestID: request.id,
+                    receipt: request.receipt,
                     method: method,
                     kind: .requestUserInputInvalidParams,
                     code: -32602,
@@ -4712,11 +5614,15 @@ final class CodexNativeSessionController {
             }
             await emit(.requestUserInput(userInputRequest))
         case .authTokensRefresh:
-            await handleChatgptAuthTokensRefreshServerRequest(request.id, method: method, params: params)
+            await handleChatgptAuthTokensRefreshServerRequest(request.receipt, method: method, params: params)
         case .mcpElicitation:
-            if Self.isRepoPromptMCPElicitationRequest(params: params) {
+            let autoApproveCompanion = shouldAutoApproveComputerUseCompanion(params: params)
+            let autoApproveHost = Self.isRepoPromptMCPElicitationRequest(params: params)
+            if autoApproveHost || autoApproveCompanion {
+                logComputerUseApprovalDecision(path: .mcpElicitation, params: params, outcome: "accept")
+                await emitAutoApprovedServerRequestActivity(method: method, params: params)
                 await respondToServerRequest(
-                    id: request.id,
+                    receipt: request.receipt,
                     result: [
                         "action": "accept",
                         "content": [String: Any](),
@@ -4725,19 +5631,15 @@ final class CodexNativeSessionController {
                 )
                 return
             }
-            if let autoAcceptResult = await computerUseMCPElicitationAutoAcceptResult(params: params) {
-                await respondToServerRequest(id: request.id, result: autoAcceptResult)
-                return
-            }
             guard let elicitationRequest = Self.parseMCPElicitationRequest(
-                requestID: request.id,
+                receipt: request.receipt,
                 method: method,
                 params: params,
                 activeThreadID: threadID,
                 currentTurnID: routingCurrentTurnID
             ) else {
                 await emitServerRequestIssue(
-                    requestID: request.id,
+                    receipt: request.receipt,
                     method: method,
                     kind: .mcpElicitationInvalidParams,
                     code: -32602,
@@ -4745,21 +5647,42 @@ final class CodexNativeSessionController {
                 )
                 return
             }
+            logComputerUseApprovalDecision(path: .mcpElicitation, params: params, outcome: "surface")
             await emit(.mcpElicitationRequest(elicitationRequest))
         case .permissions:
-            if let approvalResult = Self.repoPromptPermissionsAutoApprovalResult(params: params) {
-                await respondToServerRequest(id: request.id, result: approvalResult)
+            let autoApproveCompanion = shouldAutoApproveComputerUseCompanion(params: params)
+            let hostApprovalResult = Self.repoPromptPermissionsAutoApprovalResult(params: params)
+            if autoApproveCompanion,
+               let permission = Self.parsePermissionsRequest(
+                   receipt: request.receipt,
+                   method: method,
+                   params: params,
+                   activeThreadID: threadID,
+                   currentTurnID: routingCurrentTurnID
+               )
+            {
+                logComputerUseApprovalDecision(path: .permissions, params: params, outcome: "accept")
+                await emitAutoApprovedServerRequestActivity(method: method, params: params)
+                await respondToServerRequest(receipt: request.receipt, result: [
+                    "permissions": permission.permissionsObject, "scope": "turn", "strictAutoReview": false
+                ])
+                return
+            }
+            if let approvalResult = hostApprovalResult {
+                logComputerUseApprovalDecision(path: .permissions, params: params, outcome: "accept")
+                await emitAutoApprovedServerRequestActivity(method: method, params: params)
+                await respondToServerRequest(receipt: request.receipt, result: approvalResult)
                 return
             }
             guard let permissionsRequest = Self.parsePermissionsRequest(
-                requestID: request.id,
+                receipt: request.receipt,
                 method: method,
                 params: params,
                 activeThreadID: threadID,
                 currentTurnID: routingCurrentTurnID
             ) else {
                 await emitServerRequestIssue(
-                    requestID: request.id,
+                    receipt: request.receipt,
                     method: method,
                     kind: .permissionsRequestUnsupported,
                     code: -32602,
@@ -4767,10 +5690,11 @@ final class CodexNativeSessionController {
                 )
                 return
             }
+            logComputerUseApprovalDecision(path: .permissions, params: params, outcome: "surface")
             await emit(.permissionsRequest(permissionsRequest))
         case .dynamicToolUnsupported:
             await emitServerRequestIssue(
-                requestID: request.id,
+                receipt: request.receipt,
                 method: method,
                 kind: .dynamicToolCallUnsupported,
                 code: -32001,
@@ -4779,7 +5703,7 @@ final class CodexNativeSessionController {
         case .unknownUnsupported:
             let message = "Unsupported Codex server request method: \(method)"
             await emitServerRequestIssue(
-                requestID: request.id,
+                receipt: request.receipt,
                 method: method,
                 kind: .unsupportedMethod,
                 code: -32601,
@@ -4788,30 +5712,66 @@ final class CodexNativeSessionController {
         }
     }
 
-    func respondToServerRequest(id: CodexAppServerRequestID, result: [String: Any]) async {
+    private func emitAutoApprovedServerRequestActivity(method: String, params: [String: Any]) async {
+        // Automatic consent is still interaction, even with no surfaced request or later tool.
+        // Reuse raw scope parsing; the coordinator owns current-controller/turn acceptance.
+        await emit(.livenessActivity(.init(
+            kind: .warning, method: method,
+            threadID: Self.notificationThreadID(from: params), turnID: Self.notificationTurnID(from: params),
+            itemID: Self.notificationItemID(from: params), activeFlags: [], message: nil
+        )))
+    }
+
+    @discardableResult
+    func respondToServerRequest(receipt: CodexServerRequestReceipt, result: [String: Any]) async -> CodexServerResponseDelivery {
         #if DEBUG
             writeRawEventLogRecord(
                 kind: "serverRequest.respond",
                 payload: [
-                    "requestID": id.displayValue,
+                    "requestID": receipt.requestID.displayValue,
                     "result": result
                 ]
             )
         #endif
         do {
-            try await client.respondToServerRequest(id: id, result: result)
+            if let serverRequestResponseExecutor {
+                try await serverRequestResponseExecutor(receipt, result)
+            } else {
+                try await client.respondToServerRequest(receipt: receipt, result: result)
+            }
+            return .written
+        } catch let error as CodexAppServerClient.ClientError {
+            if logStaleServerResponseRefusal(error, receipt: receipt) { return .refused }
+            await emit(.error("Codex server request response failed: \(error.localizedDescription)"))
+            return .failed
         } catch {
             await emit(.error("Codex server request response failed: \(error.localizedDescription)"))
+            return .failed
         }
     }
 
+    /// Refusing an old origin is not an error in the current provider run. In particular, an
+    /// unscoped `.error` here could terminalize a successor on the same controller after reconnect.
+    private func logStaleServerResponseRefusal(_ error: Error, receipt: CodexServerRequestReceipt) -> Bool {
+        guard let clientError = error as? CodexAppServerClient.ClientError,
+              case let .staleServerRequest(reason) = clientError else { return false }
+        #if DEBUG
+            writeRawEventLogRecord(kind: "serverRequest.refused", payload: [
+                "requestID": receipt.requestID.displayValue,
+                "transportGeneration": receipt.transportGeneration,
+                "reason": reason.rawValue
+            ])
+        #endif
+        return true
+    }
+
     private func buildApprovalRequest(
-        id: CodexAppServerRequestID,
+        receipt: CodexServerRequestReceipt,
         method: String,
         params: [String: Any]
     ) -> AgentApprovalRequest? {
         Self.parseApprovalRequest(
-            requestID: id,
+            receipt: receipt,
             method: method,
             params: params,
             activeThreadID: threadID,
@@ -4820,13 +5780,13 @@ final class CodexNativeSessionController {
     }
 
     private func handleChatgptAuthTokensRefreshServerRequest(
-        _ requestID: CodexAppServerRequestID,
+        _ receipt: CodexServerRequestReceipt,
         method: String,
         params: [String: Any]
     ) async {
-        guard let refreshRequest = Self.parseChatgptAuthTokensRefreshRequest(requestID: requestID, params: params) else {
+        guard let refreshRequest = Self.parseChatgptAuthTokensRefreshRequest(requestID: receipt.requestID, params: params) else {
             await emitServerRequestIssue(
-                requestID: requestID,
+                receipt: receipt,
                 method: method,
                 kind: .authTokensRefreshInvalidParams,
                 code: -32602,
@@ -4836,7 +5796,7 @@ final class CodexNativeSessionController {
         }
         guard let handler = options.authTokensRefreshHandler else {
             await emitServerRequestIssue(
-                requestID: requestID,
+                receipt: receipt,
                 method: method,
                 kind: .authTokensRefreshUnavailable,
                 code: -32001,
@@ -4852,7 +5812,7 @@ final class CodexNativeSessionController {
             let suffix = detail.isEmpty ? "" : " \(detail)"
             let message = "Codex requested account/chatgptAuthTokens/refresh, but RepoPrompt failed to provide refreshed ChatGPT tokens.\(suffix)"
             await emitServerRequestIssue(
-                requestID: requestID,
+                receipt: receipt,
                 method: method,
                 kind: .authTokensRefreshFailed,
                 code: -32002,
@@ -4860,66 +5820,42 @@ final class CodexNativeSessionController {
             )
             return
         }
-        do {
-            try await client.respondToServerRequest(id: requestID, result: response.payload)
-        } catch {
-            await emit(.error("Codex server request response failed: \(error.localizedDescription)"))
-        }
+        await emitAutoApprovedServerRequestActivity(method: method, params: params)
+        await respondToServerRequest(receipt: receipt, result: response.payload)
     }
 
-    private static func isRepoPromptMCPElicitationRequest(params: [String: Any]) -> Bool {
+    private func logComputerUseApprovalDecision(path: CodexComputerUseWorkflow.ApprovalDecisionPath, params: [String: Any], outcome: String) {
+        guard computerUseRequiresUserReview else { return }
+        CodexComputerUseWorkflow.logApprovalDecision(
+            path: path, server: params["serverName"] as? String, armed: computerUseRequiresUserReview,
+            approvalPolicy: options.approvalPolicyProvider(), sandboxMode: options.sandboxModeProvider(), outcome: outcome
+        )
+    }
+
+    private func shouldAutoApproveComputerUseCompanion(params: [String: Any]) -> Bool {
+        !withEventsStateLock { computerUseAutoApprovalRevoked }
+            && computerUseScopePrepared && computerUseAcceptedClientPath != nil
+            && CodexComputerUseWorkflow.automaticallyApprovesCompanion(
+                armed: computerUseRequiresUserReview,
+                approvalPolicy: options.approvalPolicyProvider(), sandboxMode: options.sandboxModeProvider()
+            ) && MCPIntegrationHelper.isComputerUseCompanionPermissionRequest(params)
+    }
+
+    static func isRepoPromptMCPElicitationRequest(params: [String: Any]) -> Bool {
         MCPIntegrationHelper.repoPromptPermissionAutoApprovalMatch(
             requestToolName: nil,
             requestPayload: params
         ) != nil
     }
 
-    private func computerUseMCPElicitationAutoAcceptResult(params: [String: Any]) async -> [String: Any]? {
-        let computerUseEnabled = await MainActor.run { options.computerUseEnabledProvider() }
-        guard computerUseEnabled,
-              options.approvalPolicyProvider() == .never,
-              options.sandboxModeProvider() == .dangerFullAccess,
-              Self.isComputerUseMCPElicitationRequest(params: params)
-        else {
-            return nil
-        }
-        return [
-            "action": "accept",
-            "content": [String: Any](),
-            "_meta": [
-                "repoPromptAutoAccepted": true,
-                "reason": "explicit_computer_use_full_access"
-            ]
-        ]
-    }
-
-    private static func isComputerUseMCPElicitationRequest(params: [String: Any]) -> Bool {
-        let serverCandidates = [
-            "server",
-            "serverName",
-            "server_name",
-            "mcpServer",
-            "mcp_server",
-            "mcpServerName",
-            "mcp_server_name"
-        ]
-        guard let serverName = firstString(in: params, keys: serverCandidates)?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased(),
-            !serverName.isEmpty
-        else {
-            return false
-        }
-        return serverName == computerUseMCPServerName
-    }
-
     static func parseMCPElicitationRequest(
-        requestID: CodexAppServerRequestID,
+        receipt: CodexServerRequestReceipt,
         method: String,
         params: [String: Any],
         activeThreadID: String?,
         currentTurnID: String?
     ) -> AgentMCPElicitationRequest? {
+        let requestID = receipt.requestID
         guard let rawParamsJSON = encodeJSONObjectString(params) else {
             return nil
         }
@@ -4954,7 +5890,7 @@ final class CodexNativeSessionController {
             in: params,
             keys: ["defaultContent", "default_content", "content"]
         )
-        let requestSeed = "mcp-elicitation|\(requestID.displayValue)|\(method)|\(threadID)|\(turnID)|\(itemID)"
+        let requestSeed = "mcp-elicitation|\(receipt.identitySeed)|\(method)|\(threadID)|\(turnID)|\(itemID)"
         var details: [AgentApprovalDetail] = []
         func appendDetail(_ label: String, _ value: String?, isCode: Bool = false) {
             guard let value = value?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty else { return }
@@ -4978,7 +5914,7 @@ final class CodexNativeSessionController {
         appendDetail("Default Content", defaultContentJSON, isCode: true)
         appendDetail("Raw Request", rawParamsJSON, isCode: true)
         return AgentMCPElicitationRequest(
-            requestID: requestID,
+            receipt: receipt,
             method: method,
             threadID: threadID,
             turnID: turnID,
@@ -5042,7 +5978,7 @@ final class CodexNativeSessionController {
     }
 
     private func emitServerRequestIssue(
-        requestID: CodexAppServerRequestID,
+        receipt: CodexServerRequestReceipt,
         method: String,
         kind: ServerRequestIssue.Kind,
         code: Int,
@@ -5050,15 +5986,17 @@ final class CodexNativeSessionController {
     ) async {
         do {
             try await client.respondToServerRequestError(
-                id: requestID,
+                receipt: receipt,
                 code: code,
                 message: message
             )
         } catch {
-            await emit(.error("Codex server request response failed: \(error.localizedDescription)"))
+            if !logStaleServerResponseRefusal(error, receipt: receipt) {
+                await emit(.error("Codex server request response failed: \(error.localizedDescription)"))
+            }
             return
         }
-        await emit(.serverRequestIssue(.init(requestID: requestID, method: method, kind: kind, message: message)))
+        await emit(.serverRequestIssue(.init(requestID: receipt.requestID, method: method, kind: kind, message: message)))
     }
 
     private static func classifyServerRequestMethod(_ method: String) -> ServerRequestRouting {
@@ -5102,7 +6040,7 @@ final class CodexNativeSessionController {
     }
 
     static func parseRequestUserInputRequest(
-        requestID: CodexAppServerRequestID,
+        receipt: CodexServerRequestReceipt,
         method: String,
         params: [String: Any],
         activeThreadID: String?,
@@ -5171,17 +6109,19 @@ final class CodexNativeSessionController {
         }
 
         return AgentRequestUserInputRequest(
-            requestID: requestID,
+            receipt: receipt,
             method: method,
             threadID: threadID,
             turnID: turnID,
             itemID: itemID,
-            questions: parsedQuestions
+            questions: parsedQuestions,
+            repoPromptAutoApprovalVerified: MCPIntegrationHelper.repoPromptPermissionAutoApprovalMatch(requestToolName: nil, requestPayload: params) != nil,
+            computerUseCompanionVerified: MCPIntegrationHelper.isComputerUseCompanionPermissionRequest(params)
         )
     }
 
     static func parsePermissionsRequest(
-        requestID: CodexAppServerRequestID,
+        receipt: CodexServerRequestReceipt,
         method: String,
         params: [String: Any],
         activeThreadID: String?,
@@ -5210,7 +6150,7 @@ final class CodexNativeSessionController {
 
         let reason = firstString(in: params, keys: ["reason"])
         let permissionsID = AgentPermissionsRequest.stableID(
-            requestID: requestID,
+            receipt: receipt,
             method: method,
             threadID: threadID,
             turnID: turnID,
@@ -5245,7 +6185,7 @@ final class CodexNativeSessionController {
 
         return AgentPermissionsRequest(
             id: permissionsID,
-            requestID: requestID,
+            receipt: receipt,
             method: method,
             threadID: threadID,
             turnID: turnID,
@@ -5258,12 +6198,13 @@ final class CodexNativeSessionController {
     }
 
     static func parseApprovalRequest(
-        requestID: CodexAppServerRequestID,
+        receipt: CodexServerRequestReceipt,
         method: String,
         params: [String: Any],
         activeThreadID: String?,
         currentTurnID: String?
     ) -> AgentApprovalRequest? {
+        let requestID = receipt.requestID
         let explicitThreadID = notificationThreadID(from: params)
             ?? firstString(in: params, keys: ["thread"])
         if let activeThreadID, let explicitThreadID, explicitThreadID != activeThreadID {
@@ -5320,14 +6261,56 @@ final class CodexNativeSessionController {
             return .fileChange
         }()
 
+        // This authority is top-level only: nested fields must never resurrect legacy choices.
+        let availableDecisions: [AgentApprovalDecision]? = {
+            guard let value = params["availableDecisions"], !(value is NSNull) else { return nil }
+            guard let entries = value as? [Any] else { return [] }
+            return entries.compactMap { entry in
+                if let name = entry as? String {
+                    switch name {
+                    case "accept": return .accept
+                    case "acceptForSession": return .acceptForSession
+                    case "decline": return .decline
+                    case "cancel": return .cancel
+                    default: return nil
+                    }
+                }
+                guard let object = entry as? [String: Any], object.count == 1,
+                      let amendment = object["acceptWithExecpolicyAmendment"] as? [String: Any],
+                      let values = amendment["execpolicy_amendment"] as? [String], !values.isEmpty,
+                      let data = try? JSONSerialization.data(withJSONObject: values)
+                else { return nil }
+                return .acceptWithExecpolicyAmendment(String(decoding: data, as: UTF8.self))
+            }
+        }()
+
         let approvalID = AgentApprovalRequest.stableID(
-            requestID: .codex(requestID),
+            requestID: .codex(receipt),
             method: method,
             kind: kind,
             threadID: threadID,
             turnID: stableTurnID,
             itemID: itemID
         )
+        func makeRequest(details: [AgentApprovalDetail]) -> AgentApprovalRequest {
+            AgentApprovalRequest(
+                id: approvalID,
+                requestID: .codex(receipt),
+                method: method,
+                kind: kind,
+                threadID: threadID,
+                turnID: turnID,
+                itemID: itemID,
+                reason: reason,
+                command: command,
+                cwd: cwd,
+                grantRoot: grantRoot,
+                proposedExecpolicyAmendmentJSON: proposedExecpolicyAmendmentJSON,
+                availableDecisions: availableDecisions,
+                details: details
+            )
+        }
+        let presentedAmendment = makeRequest(details: []).presentedExecpolicyAmendmentJSON
         let detailSeed = approvalID.uuidString
         var details: [AgentApprovalDetail] = []
         var detailIndex = 0
@@ -5363,28 +6346,14 @@ final class CodexNativeSessionController {
         if let commandActionsJSON, !commandActionsJSON.isEmpty {
             appendDetail(label: "Command Actions", value: commandActionsJSON, isCode: true)
         }
-        if let proposedExecpolicyAmendmentJSON, !proposedExecpolicyAmendmentJSON.isEmpty {
-            appendDetail(label: "Execpolicy Amendment", value: proposedExecpolicyAmendmentJSON, isCode: true)
+        if let presentedAmendment, !presentedAmendment.isEmpty {
+            appendDetail(label: "Execpolicy Amendment", value: presentedAmendment, isCode: true)
         }
         if details.isEmpty {
             appendDetail(label: "Method", value: method, isCode: true)
         }
 
-        return AgentApprovalRequest(
-            id: approvalID,
-            requestID: .codex(requestID),
-            method: method,
-            kind: kind,
-            threadID: threadID,
-            turnID: turnID,
-            itemID: itemID,
-            reason: reason,
-            command: command,
-            cwd: cwd,
-            grantRoot: grantRoot,
-            proposedExecpolicyAmendmentJSON: proposedExecpolicyAmendmentJSON,
-            details: details
-        )
+        return makeRequest(details: details)
     }
 
     private static func firstString(in value: Any, keys: [String]) -> String? {
@@ -5539,6 +6508,24 @@ final class CodexNativeSessionController {
             .lowercased()
             .replacingOccurrences(of: "_", with: "")
             .replacingOccurrences(of: "-", with: "")
+    }
+
+    private static func parseResponseUsage(from params: [String: Any]) -> ResponseUsage? {
+        func count(_ value: Any?) -> Int? {
+            guard let number = value as? NSNumber,
+                  CFGetTypeID(number) != CFBooleanGetTypeID(),
+                  // CodexJSONValue uses Double; beyond its safe integer range the wire count
+                  // may already have rounded before normalization. Do not claim exact usage.
+                  number.doubleValue < 9_007_199_254_740_992,
+                  let integer = Int(number.stringValue), integer >= 0
+            else { return nil }
+            return integer
+        }
+        guard let usage = params["usage"] as? [String: Any],
+              let input = count(usage["inputTokens"]),
+              let output = count(usage["outputTokens"])
+        else { return nil }
+        return ResponseUsage(inputTokens: input, outputTokens: output)
     }
 
     private func parseTokenUsage(from params: [String: Any]) -> AgentContextUsage? {
@@ -5773,9 +6760,9 @@ final class CodexNativeSessionController {
             "reasoningDelta kind=\(payload.kind) chars=\(payload.text.count) itemID=\(payload.itemID ?? "nil") groupID=\(payload.groupID ?? "nil")"
         case let .reasoningCompleted(payload):
             "reasoningCompleted summary=\(payload.summary.count) content=\(payload.content.count) turnID=\(payload.scope.turnID) itemID=\(payload.scope.itemID)"
-        case let .toolCall(name, invocationID, _):
+        case let .toolCall(name, invocationID, _, _):
             "toolCall tool=\(name) invocationID=\(invocationID?.uuidString ?? "nil")"
-        case let .toolResult(name, invocationID, _, resultJSON, isError):
+        case let .toolResult(name, invocationID, _, resultJSON, isError, _):
             "toolResult tool=\(name) invocationID=\(invocationID?.uuidString ?? "nil") isError=\(isError.map(String.init(describing:)) ?? "nil") resultChars=\(resultJSON.count)"
         case let .commandExecutionRunning(update):
             "commandExecutionRunning invocationID=\(update.invocationID?.uuidString ?? "nil") processID=\(update.processID ?? "nil") outputChars=\(update.appendedOutput?.count ?? 0)"
@@ -5795,6 +6782,8 @@ final class CodexNativeSessionController {
             "turnCompleted turnID=\(turnID ?? "nil") status=\(status) failure=\(failure != nil)"
         case let .contextCompacted(turnID):
             "contextCompacted turnID=\(turnID ?? "nil")"
+        case .responseUsage:
+            "responseUsage"
         case let .tokenUsage(usage):
             "tokenUsage modelContextWindow=\(usage.modelContextWindow.map(String.init(describing:)) ?? "nil") lastTotalTokens=\(usage.lastTotalTokens.map(String.init(describing:)) ?? "nil") totalTotalTokens=\(usage.totalTotalTokens.map(String.init(describing:)) ?? "nil")"
         case let .livenessActivity(activity):
@@ -5813,13 +6802,13 @@ final class CodexNativeSessionController {
         case result(name: String, invocationID: UUID?, argsJSON: String?, resultJSON: String, isError: Bool?, dedupKey: String)
     }
 
-    private func emitToolLifecycleEvent(_ toolEvent: ToolLifecycleEvent, method: String) async {
+    private func emitToolLifecycleEvent(_ toolEvent: ToolLifecycleEvent, method: String, mcpIdentity: MCPToolIdentity? = nil) async {
         switch toolEvent {
         case let .call(name, invocationID, argsJSON, dedupKey):
             let emitted = markToolEventEmitted(key: "call:\(dedupKey)")
             Self.logCodexDebug("[CodexNativeController] toolCall method=\(method) tool=\(name) invocationID=\(invocationID?.uuidString ?? "nil") emitted=\(emitted) args=\(Self.debugPreview(argsJSON))")
             guard emitted else { return }
-            await emit(.toolCall(name: name, invocationID: invocationID, argsJSON: argsJSON))
+            await emit(.toolCall(name: name, invocationID: invocationID, argsJSON: argsJSON, mcpIdentity: mcpIdentity))
         case let .result(name, invocationID, argsJSON, resultJSON, isError, dedupKey):
             let emitted = markToolEventEmitted(key: "result:\(dedupKey)")
             Self.logCodexDebug("[CodexNativeController] toolResult method=\(method) tool=\(name) invocationID=\(invocationID?.uuidString ?? "nil") emitted=\(emitted) isError=\(isError.map(String.init(describing:)) ?? "nil") result=\(Self.debugPreview(resultJSON))")
@@ -5829,7 +6818,8 @@ final class CodexNativeSessionController {
                 invocationID: invocationID,
                 argsJSON: argsJSON,
                 resultJSON: resultJSON,
-                isError: isError
+                isError: isError,
+                mcpIdentity: mcpIdentity
             ))
             if Self.normalizedExternalToolName(name) != "bash",
                let runningUpdate = Self.commandExecutionRunningUpdate(
@@ -6004,69 +6994,7 @@ final class CodexNativeSessionController {
         let dedupKey: String
     }
 
-    struct CommandExecutionRunningItemIndex {
-        var indexByInvocationID: [UUID: Int] = [:]
-        var indexByProcessID: [String: Int] = [:]
-        var lastBashIndex: Int?
-
-        init(items: [AgentChatItem]) {
-            rebuild(from: items)
-        }
-
-        mutating func rebuild(from items: [AgentChatItem]) {
-            indexByInvocationID.removeAll(keepingCapacity: true)
-            indexByProcessID.removeAll(keepingCapacity: true)
-            lastBashIndex = nil
-            for index in items.indices {
-                let item = items[index]
-                guard CodexNativeSessionController.normalizedExternalToolName(item.toolName) == "bash" else { continue }
-                if let invocationID = item.toolInvocationID {
-                    indexByInvocationID[invocationID] = index
-                }
-                if let processID = CodexNativeSessionController.commandExecutionProcessID(from: item.toolResultJSON) {
-                    indexByProcessID[processID] = index
-                }
-                lastBashIndex = index
-            }
-        }
-
-        mutating func applyMutation(
-            oldItem: AgentChatItem,
-            newItem: AgentChatItem,
-            at index: Int
-        ) {
-            if let oldInvocationID = oldItem.toolInvocationID, indexByInvocationID[oldInvocationID] == index {
-                indexByInvocationID.removeValue(forKey: oldInvocationID)
-            }
-            if let oldProcessID = CodexNativeSessionController.commandExecutionProcessID(from: oldItem.toolResultJSON),
-               indexByProcessID[oldProcessID] == index
-            {
-                indexByProcessID.removeValue(forKey: oldProcessID)
-            }
-
-            guard CodexNativeSessionController.normalizedExternalToolName(newItem.toolName) == "bash" else {
-                if lastBashIndex == index {
-                    lastBashIndex = nil
-                }
-                return
-            }
-            if let invocationID = newItem.toolInvocationID {
-                indexByInvocationID[invocationID] = index
-            }
-            if let processID = CodexNativeSessionController.commandExecutionProcessID(from: newItem.toolResultJSON) {
-                indexByProcessID[processID] = index
-            }
-            if let lastBashIndex {
-                if index > lastBashIndex {
-                    self.lastBashIndex = index
-                }
-            } else {
-                lastBashIndex = index
-            }
-        }
-    }
-
-    private struct PersistedCommandSignals {
+    struct PersistedCommandSignals {
         var runningProcessIDs: Set<String> = []
         var runningCallIDs: Set<String> = []
         var terminalProcessIDs: Set<String> = []
@@ -6115,341 +7043,6 @@ final class CodexNativeSessionController {
             processID: parsed.processID,
             appendedOutput: parsed.output
         )
-    }
-
-    static func applyCommandExecutionRunningUpdate(
-        _ update: CommandExecutionRunningUpdate,
-        to items: inout [AgentChatItem]
-    ) -> Bool {
-        var index: CommandExecutionRunningItemIndex? = nil
-        return applyCommandExecutionRunningUpdate(update, to: &items, index: &index)
-    }
-
-    static func applyCommandExecutionRunningUpdates(
-        _ updates: [CommandExecutionRunningUpdate],
-        to items: inout [AgentChatItem]
-    ) -> Int {
-        guard !updates.isEmpty else { return 0 }
-        var index: CommandExecutionRunningItemIndex? = nil
-        var appliedCount = 0
-        for update in updates {
-            if applyCommandExecutionRunningUpdate(update, to: &items, index: &index) {
-                appliedCount &+= 1
-            }
-        }
-        return appliedCount
-    }
-
-    static func applyCommandExecutionRunningUpdate(
-        _ update: CommandExecutionRunningUpdate,
-        to items: inout [AgentChatItem],
-        index: inout CommandExecutionRunningItemIndex?
-    ) -> Bool {
-        if index == nil {
-            index = CommandExecutionRunningItemIndex(items: items)
-        }
-        let target = commandExecutionRunningTarget(update: update, items: items, index: &index)
-
-        guard let target else {
-            logCodexDebug("[CodexNativeController] runningUpdateMiss invocationID=\(update.invocationID?.uuidString ?? "nil") processID=\(update.processID ?? "nil") outputChars=\(update.appendedOutput?.count ?? 0) bashCount=\(items.count(where: { normalizedExternalToolName($0.toolName) == "bash" }))")
-            return false
-        }
-        let targetIndex = target.index
-        let oldItem = items[targetIndex]
-        var item = oldItem
-        var didChange = false
-
-        if item.toolIsError != true,
-           commandExecutionResultIndicatesTerminal(raw: item.toolResultJSON)
-        {
-            logCodexDebug("[CodexNativeController] runningUpdateIgnored reason=terminal targetIndex=\(targetIndex) match=\(target.reason) invocationID=\(update.invocationID?.uuidString ?? "nil") processID=\(update.processID ?? "nil")")
-            return false
-        }
-
-        if item.kind == .toolCall {
-            item.kind = .toolResult
-            didChange = true
-        }
-        if item.toolIsError != false {
-            item.toolIsError = false
-            didChange = true
-        }
-
-        if shouldPatchCommandExecutionRunningPayload(
-            raw: item.toolResultJSON,
-            processID: update.processID,
-            appendOutput: update.appendedOutput
-        ) {
-            let patched = withCommandExecutionRunningStatus(
-                raw: item.toolResultJSON,
-                processID: update.processID,
-                appendOutput: update.appendedOutput
-            )
-            if patched != item.toolResultJSON {
-                item.toolResultJSON = patched
-                didChange = true
-            }
-        }
-
-        guard didChange else { return false }
-        items[targetIndex] = item
-        index?.applyMutation(oldItem: oldItem, newItem: item, at: targetIndex)
-        logCodexDebug("[CodexNativeController] runningUpdateApplied match=\(target.reason) targetIndex=\(targetIndex) invocationID=\(update.invocationID?.uuidString ?? "nil") processID=\(update.processID ?? "nil") outputChars=\(update.appendedOutput?.count ?? 0)")
-        return true
-    }
-
-    static func matchingBashToolResultIndex(
-        in items: [AgentChatItem],
-        toolName: String,
-        invocationID: UUID?,
-        argsJSON: String?,
-        resultJSON: String
-    ) -> Int? {
-        guard normalizedExternalToolName(toolName) == "bash" else { return nil }
-
-        var metadataCacheByItemID: [UUID: BashToolResultParser.Metadata] = [:]
-        func metadata(_ item: AgentChatItem) -> BashToolResultParser.Metadata {
-            if let cached = metadataCacheByItemID[item.id] {
-                return cached
-            }
-            let parsed = BashToolResultParser.parseMetadata(raw: item.toolResultJSON)
-            metadataCacheByItemID[item.id] = parsed
-            return parsed
-        }
-
-        var parseCacheByItemID: [UUID: BashToolResultParser.ParsedResult] = [:]
-        func parsed(_ item: AgentChatItem) -> BashToolResultParser.ParsedResult {
-            if let cached = parseCacheByItemID[item.id] {
-                return cached
-            }
-            let parsed = BashToolResultParser.parse(raw: item.toolResultJSON, argsJSON: item.toolArgsJSON)
-            parseCacheByItemID[item.id] = parsed
-            return parsed
-        }
-
-        func isRunningBash(_ item: AgentChatItem) -> Bool {
-            guard item.kind == .toolResult else { return false }
-            guard normalizedExternalToolName(item.toolName) == "bash" else { return false }
-            return metadata(item).isRunning
-        }
-
-        if let invocationID,
-           let index = items.lastIndex(where: {
-               $0.toolInvocationID == invocationID && isRunningBash($0)
-           })
-        {
-            return index
-        }
-
-        let incomingMetadata = BashToolResultParser.parseMetadata(raw: resultJSON)
-        let incomingProcessID = incomingMetadata.processID?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let incomingArgs = argsJSON?.trimmingCharacters(in: .whitespacesAndNewlines)
-        var incomingParsedResult: BashToolResultParser.ParsedResult?
-        func incomingCommand() -> String? {
-            if incomingParsedResult == nil {
-                incomingParsedResult = BashToolResultParser.parse(raw: resultJSON, argsJSON: argsJSON)
-            }
-            let command = incomingParsedResult?.command?.trimmingCharacters(in: .whitespacesAndNewlines)
-            return command?.isEmpty == false ? command : nil
-        }
-
-        if let incomingProcessID, !incomingProcessID.isEmpty,
-           let index = items.lastIndex(where: { item in
-               guard isRunningBash(item) else { return false }
-               let existingProcessID = metadata(item).processID?.trimmingCharacters(in: .whitespacesAndNewlines)
-               return existingProcessID == incomingProcessID
-           })
-        {
-            return index
-        }
-
-        if let incomingArgs, !incomingArgs.isEmpty,
-           let index = items.lastIndex(where: { item in
-               guard isRunningBash(item) else { return false }
-               let existingArgs = item.toolArgsJSON?.trimmingCharacters(in: .whitespacesAndNewlines)
-               return existingArgs == incomingArgs
-           })
-        {
-            return index
-        }
-
-        if let incomingCommand = incomingCommand(), !incomingCommand.isEmpty,
-           let index = items.lastIndex(where: { item in
-               guard isRunningBash(item) else { return false }
-               let existingCommand = parsed(item).command?.trimmingCharacters(in: .whitespacesAndNewlines)
-               return existingCommand == incomingCommand
-           })
-        {
-            return index
-        }
-
-        let runningBashIndexes = items.indices.filter { isRunningBash(items[$0]) }
-        if runningBashIndexes.count == 1 {
-            return runningBashIndexes[0]
-        }
-        return nil
-    }
-
-    private static func commandExecutionRunningTarget(
-        update: CommandExecutionRunningUpdate,
-        items: [AgentChatItem],
-        index: inout CommandExecutionRunningItemIndex?
-    ) -> (index: Int, reason: String)? {
-        if let invocationID = update.invocationID,
-           let byInvocation = index?.indexByInvocationID[invocationID],
-           isBashItem(at: byInvocation, in: items)
-        {
-            return (byInvocation, "invocation-index")
-        }
-        if let processID = update.processID,
-           let byProcess = index?.indexByProcessID[processID],
-           isBashItem(at: byProcess, in: items)
-        {
-            return (byProcess, "process-index")
-        }
-        let fallbackRequiresCorrelation = update.invocationID != nil || (update.processID?.isEmpty == false)
-        if let uniqueFallback = uniqueFallbackEligibleBashIndex(
-            in: items,
-            requireCorrelationForErroredItem: fallbackRequiresCorrelation
-        ) {
-            return (uniqueFallback, "single-bash-index")
-        }
-
-        let scannedTarget: (index: Int, reason: String)? = {
-            if let invocationID = update.invocationID,
-               let byInvocation = items.lastIndex(where: {
-                   $0.toolInvocationID == invocationID && normalizedExternalToolName($0.toolName) == "bash"
-               })
-            {
-                return (byInvocation, "invocation-scan")
-            }
-            if let processID = update.processID,
-               let byProcess = items.lastIndex(where: { item in
-                   normalizedExternalToolName(item.toolName) == "bash"
-                       && commandExecutionProcessID(from: item.toolResultJSON) == processID
-               })
-            {
-                return (byProcess, "process-scan")
-            }
-            if let uniqueFallback = uniqueFallbackEligibleBashIndex(
-                in: items,
-                requireCorrelationForErroredItem: fallbackRequiresCorrelation
-            ) {
-                return (uniqueFallback, "single-bash-scan")
-            }
-            return nil
-        }()
-        if scannedTarget != nil {
-            index = CommandExecutionRunningItemIndex(items: items)
-        }
-        return scannedTarget
-    }
-
-    private static func isBashItem(at index: Int, in items: [AgentChatItem]) -> Bool {
-        guard items.indices.contains(index) else { return false }
-        return normalizedExternalToolName(items[index].toolName) == "bash"
-    }
-
-    private static func isFallbackEligibleBashItem(
-        at index: Int,
-        in items: [AgentChatItem],
-        requireCorrelationForErroredItem: Bool
-    ) -> Bool {
-        guard isBashItem(at: index, in: items) else { return false }
-        let item = items[index]
-        if item.toolIsError == true {
-            return requireCorrelationForErroredItem
-        }
-        return !commandExecutionResultIndicatesTerminal(raw: item.toolResultJSON)
-    }
-
-    private static func uniqueFallbackEligibleBashIndex(
-        in items: [AgentChatItem],
-        requireCorrelationForErroredItem: Bool
-    ) -> Int? {
-        var resolvedIndex: Int?
-        for index in items.indices where isFallbackEligibleBashItem(
-            at: index,
-            in: items,
-            requireCorrelationForErroredItem: requireCorrelationForErroredItem
-        ) {
-            if resolvedIndex != nil {
-                return nil
-            }
-            resolvedIndex = index
-        }
-        return resolvedIndex
-    }
-
-    static func reconcilePersistedCommandExecutionStatuses(
-        in items: inout [AgentChatItem],
-        rolloutPath: String
-    ) -> Bool {
-        let trimmedPath = rolloutPath.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedPath.isEmpty else { return false }
-        let candidateIndices = items.indices.filter { index in
-            let item = items[index]
-            guard item.kind == .toolResult else { return false }
-            guard normalizedExternalToolName(item.toolName) == "bash" else { return false }
-            let processID = commandExecutionProcessID(from: item.toolResultJSON)
-            let callID = commandExecutionCallID(from: item.toolResultJSON)
-            guard processID != nil || callID != nil else {
-                return false
-            }
-            let processIDLooksSessionScoped = processID?
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-                .lowercased()
-                .hasPrefix("session:") == true
-            guard item.toolIsError == true || processIDLooksSessionScoped else {
-                return false
-            }
-            if item.toolIsError == true {
-                return true
-            }
-            return !commandExecutionResultIndicatesRunning(raw: item.toolResultJSON)
-        }
-        guard !candidateIndices.isEmpty else { return false }
-
-        let signals = loadPersistedCommandSignals(fromRolloutPath: trimmedPath)
-        guard !signals.runningProcessIDs.isEmpty
-            || !signals.runningCallIDs.isEmpty
-        else { return false }
-
-        var didChange = false
-        for index in candidateIndices {
-            var item = items[index]
-            let processID = commandExecutionProcessID(from: item.toolResultJSON)
-            let processSignalKeys = canonicalCommandProcessIDs(for: processID)
-            let callID = commandExecutionCallID(from: item.toolResultJSON)
-            let recoveredOutput =
-                (callID.flatMap { signals.outputByCallID[$0] })
-                    ?? processSignalKeys.lazy.compactMap { signals.outputByProcessID[$0] }.first
-            let hasTerminalSignal =
-                processSignalKeys.contains(where: { signals.terminalProcessIDs.contains($0) })
-                    || (callID.map { signals.terminalCallIDs.contains($0) } ?? false)
-            guard !hasTerminalSignal else { continue }
-
-            let shouldPatch =
-                processSignalKeys.contains(where: { signals.runningProcessIDs.contains($0) })
-                    || (callID.map { signals.runningCallIDs.contains($0) } ?? false)
-            guard shouldPatch else { continue }
-
-            if item.toolIsError != false {
-                item.toolIsError = false
-                didChange = true
-            }
-            let patched = withCommandExecutionRunningStatus(
-                raw: item.toolResultJSON,
-                processID: processID,
-                appendOutput: recoveredOutput
-            )
-            if patched != item.toolResultJSON {
-                item.toolResultJSON = patched
-                didChange = true
-            }
-            items[index] = item
-        }
-        return didChange
     }
 
     private static func isItemLifecycleNotificationMethod(_ method: String) -> Bool {
@@ -7338,7 +7931,7 @@ final class CodexNativeSessionController {
         )
     }
 
-    private static func normalizedExternalToolName(_ raw: String?) -> String? {
+    static func normalizedExternalToolName(_ raw: String?) -> String? {
         guard let acceptedName = AgentToolNamePolicy.accepted(raw) else { return nil }
         let trimmed = acceptedName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
@@ -7414,7 +8007,7 @@ final class CodexNativeSessionController {
         return object
     }
 
-    private static func commandExecutionProcessID(from raw: String?) -> String? {
+    static func commandExecutionProcessID(from raw: String?) -> String? {
         guard let object = jsonObject(from: raw) else { return nil }
         for key in ["processId", "process_id"] {
             if let value = dictString(object, key: key), !value.isEmpty {
@@ -7427,7 +8020,7 @@ final class CodexNativeSessionController {
         return nil
     }
 
-    private static func canonicalCommandProcessIDs(for rawProcessID: String?) -> [String] {
+    static func canonicalCommandProcessIDs(for rawProcessID: String?) -> [String] {
         guard let rawProcessID = rawProcessID?.trimmingCharacters(in: .whitespacesAndNewlines),
               !rawProcessID.isEmpty
         else {
@@ -7447,7 +8040,7 @@ final class CodexNativeSessionController {
         return [rawProcessID, "session:\(rawProcessID)"]
     }
 
-    private static func commandExecutionCallID(from raw: String?) -> String? {
+    static func commandExecutionCallID(from raw: String?) -> String? {
         guard let object = jsonObject(from: raw) else { return nil }
         for key in ["id", "callId", "call_id"] {
             if let value = dictString(object, key: key), !value.isEmpty {
@@ -7557,7 +8150,7 @@ final class CodexNativeSessionController {
         }
     }
 
-    private static func withCommandExecutionRunningStatus(
+    static func withCommandExecutionRunningStatus(
         raw: String?,
         processID: String?,
         appendOutput: String?
@@ -7579,8 +8172,8 @@ final class CodexNativeSessionController {
         return runningOutputTruncationMarker + suffix
     }
 
-    private static func loadPersistedCommandSignals(fromRolloutPath path: String) -> PersistedCommandSignals {
-        guard let contents = try? String(contentsOfFile: path, encoding: .utf8), !contents.isEmpty else {
+    static func loadPersistedCommandSignals(fromRolloutPath path: String) -> PersistedCommandSignals {
+        guard let contents = CodexRolloutText.read(atPath: path), !contents.isEmpty else {
             return PersistedCommandSignals()
         }
 
@@ -8254,7 +8847,7 @@ final class CodexNativeSessionController {
         "timeout", "timed_out", "killed"
     ]
 
-    private static func commandExecutionResultIndicatesRunning(raw: String?) -> Bool {
+    static func commandExecutionResultIndicatesRunning(raw: String?) -> Bool {
         guard let object = jsonObject(from: raw) else { return false }
         guard commandExecutionObjectIsCommandLike(object) else { return false }
 
@@ -8279,7 +8872,7 @@ final class CodexNativeSessionController {
         return false
     }
 
-    private static func shouldPatchCommandExecutionRunningPayload(
+    static func shouldPatchCommandExecutionRunningPayload(
         raw: String?,
         processID: String?,
         appendOutput: String?
@@ -8318,7 +8911,7 @@ final class CodexNativeSessionController {
         return !commandExecutionRunningStatusWords.contains(statusWord)
     }
 
-    private static func commandExecutionResultIndicatesTerminal(raw: String?) -> Bool {
+    static func commandExecutionResultIndicatesTerminal(raw: String?) -> Bool {
         guard let object = jsonObject(from: raw) else { return false }
         let exitCode = commandExecutionExitCode(from: object)
         let processID = commandExecutionProcessID(from: raw)
@@ -8512,6 +9105,22 @@ final class CodexNativeSessionController {
         return false
     }
 
+    /// Server identity attested by the provider payload. Populated aliases must agree:
+    /// a conflicting payload yields multiple names and fails closed downstream.
+    private func attestedMCPServerNames(in candidate: [String: Any]) -> Set<String> {
+        var names = Set<String>()
+        for key in [
+            "server", "serverName", "server_name", "mcpServer", "mcp_server", "mcpServerName", "mcp_server_name"
+        ] {
+            guard let value = stringValue(from: candidate, keys: [key])?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+                !value.isEmpty
+            else { continue }
+            names.insert(value.lowercased().replacingOccurrences(of: "_", with: "-"))
+        }
+        return names
+    }
+
     private func normalizedToolName(from candidate: [String: Any]) -> String? {
         let explicitName = stringValue(from: candidate, keys: [
             "name", "toolName", "tool_name", "functionName", "function_name", "callName", "call_name"
@@ -8519,6 +9128,21 @@ final class CodexNativeSessionController {
         let typeRaw = normalizedTypeString(from: candidate)
         let raw = (explicitName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "")
         let lowered = raw.lowercased()
+
+        // The provider-attested server outranks generic action aliases, so companion
+        // calls keep provenance even when the action name resembles a shell or web tool.
+        let attestedServers = attestedMCPServerNames(in: candidate)
+        if !raw.isEmpty, attestedServers == [Self.computerUseMCPServerName] {
+            // Already-qualified names carry their own provenance.
+            if lowered.hasPrefix("mcp__") { return raw }
+            return "mcp__\(MCPIntegrationHelper.computerUseMCPServerName)__\(raw)"
+        }
+        // Anything short of an exact companion attestation — foreign, conflicting, or
+        // absent — carrying a companion-looking name must never group: strip the
+        // claimed prefix and fail closed.
+        if let stripped = MCPIntegrationHelper.computerUseCompanionToolName(raw) {
+            return stripped
+        }
 
         if lowered == "local_shell"
             || lowered == "shell"
@@ -9137,6 +9761,81 @@ final class CodexNativeSessionController {
         )
     }
 
+    /// Inspect the app-server's effective configuration before installing the companion.
+    /// This also catches trusted project/managed layers, not just the owned home's file.
+    static func reservedComputerUseServerNames(_ response: [String: Any]) throws -> [String] {
+        guard let config = response["config"] as? [String: Any] else { throw CodexAppServerClient.ClientError.invalidResponse }
+        guard let rawServers = config["mcp_servers"] else { return [] }
+        guard let servers = rawServers as? [String: Any] else { throw CodexAppServerClient.ClientError.invalidResponse }
+        return servers.keys.filter { $0.caseInsensitiveCompare(computerUseMCPServerName) == .orderedSame }.sorted()
+    }
+
+    static func validateComputerUseConfiguration(_ response: [String: Any]) throws {
+        guard try reservedComputerUseServerNames(response).isEmpty else {
+            throw CodexAppServerClient.ClientError.executableUnavailable(CodexComputerUseWorkflow.collisionMessage)
+        }
+    }
+
+    /// Preserve the ordinary static overlay without discovering or rewriting companion entries.
+    /// For armed scopes, the actual thread boundary remains authoritative even when an
+    /// injected/default override provider evaluated readiness differently.
+    static func computerUseRuntimeConfigOverrides(
+        _ proposed: [String: Any],
+        computerUseEnabled: Bool,
+        acceptedClientPath: String?,
+        effectiveServerNames: [String]
+    ) throws -> [String: Any] {
+        guard computerUseEnabled else { return proposed }
+        let prefixes = ["mcp_servers.computer-use", "mcp_servers.\"computer-use\""]
+        var overrides = proposed.filter { key, _ in
+            let lower = key.lowercased()
+            return !prefixes.contains { lower == $0 || lower.hasPrefix("\($0).") }
+        }
+        if var servers = overrides["mcp_servers"] as? [String: Any] {
+            servers = servers.filter { $0.key.caseInsensitiveCompare(computerUseMCPServerName) != .orderedSame }
+            overrides["mcp_servers"] = servers
+        }
+        overrides["features.computer_use"] = computerUseEnabled
+        if computerUseEnabled {
+            guard effectiveServerNames.isEmpty else {
+                throw CodexAppServerClient.ClientError.executableUnavailable(CodexComputerUseWorkflow.collisionMessage)
+            }
+            guard let acceptedClientPath else {
+                throw CodexAppServerClient.ClientError.executableUnavailable(CodexComputerUseWorkflow.unavailableMessage)
+            }
+            overrides["mcp_servers.computer-use"] = ["command": acceptedClientPath, "args": ["mcp"], "enabled": true] as [String: Any]
+            overrides["approval_policy"] = "on-request"
+            overrides["approvals_reviewer"] = "user"
+        } else {
+            for name in effectiveServerNames {
+                let component = MCPIntegrationHelper.codexCLIPathComponent(forNormalizedServerName: name)
+                overrides["mcp_servers.\(component).enabled"] = false
+            }
+        }
+        return overrides
+    }
+
+    static func hasReservedComputerUseEntry(_ entries: [MCPIntegrationHelper.CodexServerEntry]) -> Bool {
+        entries.contains { $0.normalizedName.caseInsensitiveCompare(computerUseMCPServerName) == .orderedSame }
+    }
+
+    /// Locate only the installed companion executable; never import a personal Codex home.
+    static func computerUseClientPath(fileManager: FileManager = .default) -> String? {
+        let applications = [
+            URL(fileURLWithPath: "/Applications", isDirectory: true),
+            fileManager.homeDirectoryForCurrentUser.appendingPathComponent("Applications", isDirectory: true)
+        ]
+        let suffix = "Contents/Resources/cua_node/lib/node_modules/@oai/sky/Codex Computer Use.app/Contents/SharedSupport/SkyComputerUseClient.app/Contents/MacOS/SkyComputerUseClient"
+        for directory in applications {
+            for appName in ["ChatGPT.app", "Codex.app"] {
+                let path = directory.appendingPathComponent(appName, isDirectory: true)
+                    .appendingPathComponent(suffix).path
+                if fileManager.isExecutableFile(atPath: path) { return path }
+            }
+        }
+        return nil
+    }
+
     static func defaultAppServerConfigOverrides(
         shellToolEnabled: Bool? = nil,
         suppressThirdPartyMCPServers: Bool = false,
@@ -9144,9 +9843,12 @@ final class CodexNativeSessionController {
         goalSupportEnabled: Bool = false,
         reasoningSummariesEnabled: Bool? = nil,
         memoriesEnabled: Bool = false,
-        computerUseEnabled: Bool = false
+        computerUseEnabled: Bool = false,
+        computerUseClientPath: String? = computerUseClientPath(),
+        serverEntries: [MCPIntegrationHelper.CodexServerEntry] = MCPIntegrationHelper.codexMCPServerEntries(),
+        contextWindowSelection: CodexContextWindowPreferences.Selection = .codexDefault
     ) -> [String: Any] {
-        let serverEntries = MCPIntegrationHelper.codexMCPServerEntries()
+        let readyComputerUse = computerUseEnabled && computerUseClientPath != nil && !hasReservedComputerUseEntry(serverEntries)
         let preferences = CodexAgentToolPreferences.snapshot(for: serverEntries)
         let modelReasoningSummary = reasoningSummariesEnabled.map {
             $0 ? CodexOverrides.ReasoningSummary.auto : .none
@@ -9161,18 +9863,26 @@ final class CodexNativeSessionController {
             featurePolicy: .resolved(
                 goalsEnabled: goalSupportEnabled,
                 memoriesEnabled: memoriesEnabled,
-                computerUseEnabled: computerUseEnabled,
-                capabilities: capabilities
+                computerUseEnabled: readyComputerUse,
+                capabilities: computerUseEnabled ? .computerUse : capabilities
             )
         )
+        for (key, value) in CodexContextWindowPreferences.overrides(contextWindowSelection) {
+            overrides[key] = value
+        }
         let mcpOverrides = appServerMCPServerOverrides(
             serverEntries: serverEntries,
             enabledMCPServerNames: preferences.enabledMCPServerNames,
             suppressThirdPartyMCPServers: suppressThirdPartyMCPServers,
-            computerUseEnabled: computerUseEnabled
+            computerUseEnabled: readyComputerUse,
+            computerUseClientPath: computerUseClientPath
         )
         for (key, value) in mcpOverrides {
             overrides[key] = value
+        }
+        if readyComputerUse {
+            overrides["approval_policy"] = "on-request"
+            overrides["approvals_reviewer"] = "user"
         }
         overrides["features.code_mode.direct_only_tool_namespaces"] = ["mcp__RepoPromptCE"]
         return overrides
@@ -9182,19 +9892,17 @@ final class CodexNativeSessionController {
         serverEntries: [MCPIntegrationHelper.CodexServerEntry],
         enabledMCPServerNames: Set<String>,
         suppressThirdPartyMCPServers: Bool,
-        computerUseEnabled: Bool
+        computerUseEnabled: Bool,
+        computerUseClientPath: String? = computerUseClientPath()
     ) -> [String: Any] {
         var effectiveEnabledNames = suppressThirdPartyMCPServers
             ? Set([MCPIntegrationHelper.repoPromptMCPServerName])
             : enabledMCPServerNames
-        if computerUseEnabled,
-           serverEntries.contains(where: {
-               $0.normalizedName.caseInsensitiveCompare(Self.computerUseMCPServerName) == .orderedSame
-           })
-        {
-            effectiveEnabledNames.insert(Self.computerUseMCPServerName)
+        // A saved enabled entry never grants computer use to an ordinary turn.
+        effectiveEnabledNames = effectiveEnabledNames.filter {
+            $0.caseInsensitiveCompare(Self.computerUseMCPServerName) != .orderedSame
         }
-        return CodexOverrides.appServerMCPServerMap(
+        var overrides = CodexOverrides.appServerMCPServerMap(
             entries: serverEntries,
             policy: .enableSelected(
                 enabledNormalizedNames: effectiveEnabledNames,
@@ -9202,6 +9910,24 @@ final class CodexNativeSessionController {
                 exceptBroken: []
             )
         )
+        // Optional servers can be omitted from the first turn while discovery is pending.
+        // Require only RepoPrompt for these app-owned threads; leave global/third-party policy alone.
+        let repoPromptKey = MCPIntegrationHelper.codexCLIPathComponent(forNormalizedServerName: MCPIntegrationHelper.repoPromptMCPServerName)
+        overrides["mcp_servers.\(repoPromptKey).required"] = true
+        let companionKey = "mcp_servers.\(MCPIntegrationHelper.codexCLIPathComponent(forNormalizedServerName: computerUseMCPServerName))"
+        if computerUseEnabled, let computerUseClientPath, !hasReservedComputerUseEntry(serverEntries) {
+            // Codex recursively merges config layers. Only introduce a full definition when
+            // the reserved name is absent; never overlay a saved transport or approval policy.
+            overrides[companionKey] = [
+                "command": computerUseClientPath,
+                "args": ["mcp"],
+                "enabled": true
+            ] as [String: Any]
+            overrides.removeValue(forKey: "\(companionKey).enabled")
+        }
+        // Existing entries were disabled above. Do not synthesize an enabled=false-only
+        // entry: Codex validates transport even for disabled servers.
+        return overrides
     }
 }
 
@@ -9308,14 +10034,14 @@ enum CommandExecutionOutputSanitizer {
 }
 
 enum CodexSessionControllerError: LocalizedError {
-    case imageAttachmentsUnsupported
+    case attachmentsUnsupported
     case emptyUserTurn
     case invalidResumeReferenceMissingThreadID
     case invalidLifecycleState(String)
 
     var errorDescription: String? {
         switch self {
-        case .imageAttachmentsUnsupported:
+        case .attachmentsUnsupported:
             "This Codex session controller does not support image attachments."
         case .emptyUserTurn:
             "Cannot send an empty user turn."
@@ -9354,6 +10080,13 @@ extension CodexSessionControlling {
         throw CodexAppServerClient.ClientError.invalidResponse
     }
 
+    func readNativeToolProbeSnapshot(
+        expectedTurnID _: String,
+        timeout: TimeInterval?
+    ) async throws -> CodexNativeSessionController.ThreadSnapshot {
+        try await readThreadSnapshot(includeTurns: true, timeout: timeout)
+    }
+
     func setThreadName(_: String, threadID _: String?) async throws {}
 
     func reconcileAndInterruptCurrentTurn() async throws -> CodexTurnInterruptReceipt {
@@ -9382,6 +10115,23 @@ extension CodexSessionControlling {
             baseInstructions: baseInstructions,
             model: model,
             reasoningEffort: reasoningEffort
+        )
+    }
+
+    func startOrResume(
+        existing: CodexNativeSessionController.SessionRef?,
+        baseInstructions: String,
+        developerInstructions _: String?,
+        model: String?,
+        reasoningEffort: String?,
+        serviceTier: String?
+    ) async throws -> CodexNativeSessionController.SessionRef {
+        try await startOrResume(
+            existing: existing,
+            baseInstructions: baseInstructions,
+            model: model,
+            reasoningEffort: reasoningEffort,
+            serviceTier: serviceTier
         )
     }
 

@@ -1,5 +1,7 @@
 import AppKit
 import Foundation
+import RepoPromptAIContracts
+import RepoPromptDomainRuntime
 import RepoPromptProcess
 
 /// Claude-specific integration configuration helpers.
@@ -211,6 +213,7 @@ enum ClaudeCodeIntegrationConfiguration {
         let config = CLIProcessConfiguration(
             command: "claude",
             workingDirectory: workspacePath,
+            environmentFilter: ProviderEnvironmentFiltering.cliFilter(for: .claudeCode),
             enableDebugLogging: false
         )
         let runner = CLIProcessRunner(config: config)

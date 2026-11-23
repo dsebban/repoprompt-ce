@@ -10,7 +10,7 @@ import SystemPackage
 // MARK: - Version Constants
 
 /// Update this when releasing new versions
-let CLI_VERSION = "1.5.0"
+let CLI_VERSION = "1.10.0"
 
 /// CLI verbose mode - controls debug output (enabled by --verbose flag)
 var cliVerboseMode = false
@@ -255,6 +255,7 @@ enum CLIEventLogger {
                      let .bindFailed(errno),
                      let .listenFailed(errno),
                      let .acceptFailed(errno),
+                     let .appUnavailable(errno),
                      let .writeFailed(errno),
                      let .readFailed(errno),
                      let .pollFailed(errno):
@@ -416,6 +417,7 @@ enum SocketProxyError: Swift.Error, LocalizedError {
     case bootstrapResponseTimeout
     case connectionReset
     case connectionRefused // App busy or not accepting connections
+    case appUnavailable(errno: Int32)
     case writeFailed(errno: Int32)
     case readFailed(errno: Int32)
     case pollFailed(errno: Int32)
@@ -429,6 +431,9 @@ enum SocketProxyError: Swift.Error, LocalizedError {
     case handshakeRejected(errorCode: String?, reason: String?)
     case protocolVersionMismatch
     case hostDisconnected // Host process closed stdin or stdout pipe broken
+    /// The host wrote a frame the newline-delimited stdio transport cannot carry (for example
+    /// LSP-style `Content-Length` headers). Permanent: the host must change its framing.
+    case unsupportedClientFraming(detail: String)
 
     var errorDescription: String? {
         switch self {
@@ -465,6 +470,9 @@ enum SocketProxyError: Swift.Error, LocalizedError {
             return "Connection reset"
         case .connectionRefused:
             return "Connection refused. RepoPrompt may be busy or restarting; try again."
+        case let .appUnavailable(errno):
+            let cause = String(cString: strerror(errno))
+            return "RepoPrompt CE's MCP socket is unavailable (\(cause)). Launch RepoPrompt CE, enable its MCP server, and reconnect your MCP client."
         case let .writeFailed(errno):
             return "Write failed: \(errno)"
         case let .readFailed(errno):
@@ -493,6 +501,8 @@ enum SocketProxyError: Swift.Error, LocalizedError {
             return "Protocol version mismatch. Update the CLI or RepoPrompt app."
         case .hostDisconnected:
             return "Host disconnected"
+        case let .unsupportedClientFraming(detail):
+            return "Unsupported stdio framing: \(detail)"
         }
     }
 }
@@ -514,6 +524,29 @@ func validateCLIHostInputReadResult(
 }
 
 enum CLIProxyRuntimePolicy {
+    static let initialBootstrapUnavailableAttemptLimit = 5
+
+    /// Bound repeated missing/refused sockets before any MCP traffic has reached the
+    /// bridge. Once the session has traffic, replay safety controls reconnects.
+    static func initialBootstrapUnavailableErrno(
+        for error: CLIRuntimeError,
+        hasForwardedProtocolFrame: Bool
+    ) -> Int32? {
+        guard !hasForwardedProtocolFrame,
+              case let .connectionFailed(underlying) = error,
+              let socketError = underlying as? SocketProxyError
+        else { return nil }
+
+        switch socketError {
+        case .connectionRefused:
+            return ECONNREFUSED
+        case let .connectFailed(errno) where errno == ENOENT || errno == ECONNREFUSED:
+            return errno
+        default:
+            return nil
+        }
+    }
+
     static func shouldRetry(after error: CLIRuntimeError) -> Bool {
         switch error {
         case .approvalDenied,
@@ -532,6 +565,7 @@ enum CLIProxyRuntimePolicy {
             }
             switch socketError {
             case .approvalDenied,
+                 .appUnavailable,
                  .handshakeFailed,
                  .protocolVersionMismatch,
                  .socketCreationFailed,
@@ -542,7 +576,8 @@ enum CLIProxyRuntimePolicy {
                  .acceptFailed,
                  .stdoutWriteTimeout,
                  .stdoutBrokenPipe,
-                 .hostDisconnected:
+                 .hostDisconnected,
+                 .unsupportedClientFraming:
                 return false
 
             case let .handshakeRejected(errorCode, _):
@@ -603,6 +638,7 @@ enum CLIProxyRuntimePolicy {
                 case .bootstrapResponseTimeout: return "bootstrap_response_timeout"
                 case .connectionReset: return "app_socket_reset"
                 case .connectionRefused: return "app_socket_connection_refused"
+                case .appUnavailable: return "app_unavailable"
                 case .writeFailed: return "socket_write_failed"
                 case .readFailed: return "socket_read_failed"
                 case .pollFailed: return "socket_poll_failed"
@@ -616,6 +652,7 @@ enum CLIProxyRuntimePolicy {
                 case .handshakeRejected: return "handshake_rejected"
                 case .protocolVersionMismatch: return "protocol_version_mismatch"
                 case .hostDisconnected: return "host_disconnected"
+                case .unsupportedClientFraming: return "unsupported_stdio_framing"
                 }
             }
             return "transport_failure"
@@ -748,6 +785,7 @@ enum CLIProxyRuntimePolicy {
              let .listenFailed(errno),
              let .acceptFailed(errno),
              let .connectFailed(errno),
+             let .appUnavailable(errno),
              let .writeFailed(errno),
              let .readFailed(errno),
              let .pollFailed(errno):
@@ -851,6 +889,7 @@ actor BootstrapSocketProxy {
     private var socketFD: Int32 = -1
 
     init(
+        socketURL: URL,
         sessionToken: String,
         clientName: String?,
         identityCache: ClientIdentityCache,
@@ -860,7 +899,7 @@ actor BootstrapSocketProxy {
         bridgeLedger: JSONRPCBridgeLedger,
         faultRule: JSONRPCBridgeFaultRule?
     ) {
-        socketURL = MCPFilesystemConstants.bootstrapSocketURL()
+        self.socketURL = socketURL
         self.sessionToken = sessionToken
         self.clientName = clientName
         self.identityCache = identityCache
@@ -945,6 +984,13 @@ actor BootstrapSocketProxy {
     // MARK: - Socket Connection
 
     private func connectToSocket() throws {
+        let directory: MCPBootstrapDirectory
+        do {
+            directory = try MCPBootstrapDirectory.open(at: socketURL.deletingLastPathComponent())
+            try directory.validateSocket(at: socketURL)
+        } catch let error as MCPBootstrapDirectory.DirectoryError where error.isMissing {
+            throw SocketProxyError.connectFailed(errno: ENOENT)
+        }
         // Create socket
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else {
@@ -1005,6 +1051,12 @@ actor BootstrapSocketProxy {
             _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
         }
 
+        do {
+            try directory.validateSocket(at: socketURL)
+        } catch {
+            Darwin.close(fd)
+            throw error
+        }
         socketFD = fd
         log.debug("BootstrapSocketProxy: Connected to \(socketURL.path)")
     }
@@ -1296,6 +1348,9 @@ extension BootstrapSocketProxy {
         onStdinClosed: @escaping @Sendable () async -> Void = {},
         initialSocketBytes: Data = Data()
     ) async throws {
+        // Capture once for this physical socket before either pump starts. All
+        // frames, including terminal controls, must belong to this generation.
+        let backendGeneration = await bridgeLedger.snapshot().connectionGeneration
         let drainState = BridgeDrainState(clock: drainClock)
         try await withThrowingTaskGroup(of: BridgeTaskExit.self) { group in
             group.addTask {
@@ -1317,6 +1372,7 @@ extension BootstrapSocketProxy {
                     socketFD: socketFD,
                     stdoutFD: stdoutFD,
                     drainState: drainState,
+                    backendGeneration: backendGeneration,
                     initializeReplayState: initializeReplayState,
                     outstandingRequestReplayState: outstandingRequestReplayState,
                     bridgeLedger: bridgeLedger,
@@ -1517,6 +1573,13 @@ extension BootstrapSocketProxy {
                 let message = pending[..<newline]
                 pending = Data(pending[(newline + 1)...])
 
+                // Fail fast on framing this transport cannot carry instead of forwarding an
+                // unparseable frame whose eventual failure looks like an internal ledger error.
+                if let framingDetail = MCPStdioClientFraming.unsupportedFramingDetail(for: Data(message)) {
+                    debugLog("BootstrapSocketProxy: rejecting unsupported client framing")
+                    throw SocketProxyError.unsupportedClientFraming(detail: framingDetail)
+                }
+
                 // Parse MCP initialize to extract clientInfo.name (best-effort, once only)
                 if !hasCachedIdentity, let name = extractMCPClientName(from: Data(message)) {
                     hasCachedIdentity = true
@@ -1647,6 +1710,7 @@ extension BootstrapSocketProxy {
         socketFD: Int32,
         stdoutFD: Int32 = STDOUT_FILENO,
         drainState: BridgeDrainState,
+        backendGeneration: UInt64,
         initializeReplayState: MCPInitializeReplayState?,
         outstandingRequestReplayState: MCPOutstandingRequestReplayState?,
         bridgeLedger: JSONRPCBridgeLedger,
@@ -1680,8 +1744,12 @@ extension BootstrapSocketProxy {
                 pending = Data(pending[(newline + 1)...])
                 debugLog("BootstrapSocketProxy: ← stdout bytes=\(data.count) sha256=\(MCPResponseDeliveryTracer.sha256Hex(data))")
 
+                try await bridgeLedger.validateConnectionGeneration(backendGeneration)
                 if let termination = Self.extractTerminateParams(from: data) {
-                    let terminalReason = await bridgeLedger.terminalizeConnection(reason: termination.reason.rawValue)
+                    let terminalReason = try await bridgeLedger.terminalizeConnection(
+                        reason: termination.reason.rawValue,
+                        expectedConnectionGeneration: backendGeneration
+                    )
                     throw SocketProxyError.terminatedByServer(
                         reason: TerminationReason(rawValue: terminalReason) ?? termination.reason,
                         message: termination.message
@@ -1692,7 +1760,8 @@ extension BootstrapSocketProxy {
                     frame: data,
                     direction: .serverToClient,
                     ledger: bridgeLedger,
-                    faultRule: faultRule
+                    faultRule: faultRule,
+                    expectedConnectionGeneration: backendGeneration
                 ) { framed in
                     // Progress notifications are an intentional stderr-only control surface.
                     // Delivery is best-effort: if the host closed stderr, drop the progress
@@ -2344,12 +2413,12 @@ package actor MCPService: Service {
     /// Runs the MCP transport with reconnection on transient failures.
     /// Exits on approvalDenied, terminatedByServer, hostDisconnected, or fatal transport errors.
     ///
-    /// Retry strategy:
-    /// - First 60 seconds: aggressive retries every 0.5s (app might just be restarting)
-    /// - After 60 seconds: exponential backoff from 1s up to 30s
-    private func runTransport() async throws {
+    /// A missing or refused bootstrap socket gets a short startup grace period.
+    /// Other transient failures and established sessions use the reconnect backoff.
+    func runTransport(socketURL: URL = MCPFilesystemConstants.bootstrapSocketURL()) async throws {
         var attempt = 0
         var firstFailureTime: Date?
+        var initialBootstrapUnavailableAttempts = 0
 
         // Phase 1: Aggressive retries (first 60 seconds)
         let aggressiveDelay = 0.5
@@ -2361,7 +2430,7 @@ package actor MCPService: Service {
 
         while !Task.isCancelled {
             do {
-                try await runSocketLoop()
+                try await runSocketLoop(socketURL: socketURL)
                 // If runSocketLoop() returns without throwing, treat as clean exit
                 return
             } catch let err as CLIRuntimeError {
@@ -2374,6 +2443,19 @@ package actor MCPService: Service {
                 )
                 guard !protocolActiveFailure, shouldRetry(after: err) else {
                     throw err
+                }
+                guard !Task.isCancelled else {
+                    throw CLIRuntimeError.hostDisconnected(.taskCancelled)
+                }
+
+                let hasForwardedProtocolFrame = await bridgeLedger.snapshot().hasForwardedProtocolFrame
+                if let errno = CLIProxyRuntimePolicy.initialBootstrapUnavailableErrno(
+                    for: err, hasForwardedProtocolFrame: hasForwardedProtocolFrame
+                ) {
+                    initialBootstrapUnavailableAttempts += 1
+                    if initialBootstrapUnavailableAttempts >= CLIProxyRuntimePolicy.initialBootstrapUnavailableAttemptLimit {
+                        throw CLIRuntimeError.connectionFailed(underlying: SocketProxyError.appUnavailable(errno: errno))
+                    }
                 }
 
                 attempt += 1
@@ -2416,7 +2498,7 @@ package actor MCPService: Service {
     }
 
     /// Single connection attempt to the bootstrap socket.
-    private func runSocketLoop() async throws {
+    private func runSocketLoop(socketURL: URL) async throws {
         let snapshotBeforeReconnect = await bridgeLedger.snapshot()
         let replayInitialization = snapshotBeforeReconnect.hasForwardedProtocolFrame
         if replayInitialization {
@@ -2444,6 +2526,7 @@ package actor MCPService: Service {
 
         // Use bootstrap socket proxy (CLI connects to app's socket server)
         let proxy = BootstrapSocketProxy(
+            socketURL: socketURL,
             sessionToken: sessionToken,
             clientName: displayName,
             identityCache: identityCache,
@@ -2527,8 +2610,9 @@ package func handleRuntimeError(_ err: CLIRuntimeError) -> Never {
 
     switch err {
     case let .connectionFailed(underlying):
-        log.error("Connection failed: \(underlying)")
-        fputs("RepoPrompt MCP: connection failed – \(underlying)\n", stderr)
+        let detail = (underlying as? LocalizedError)?.errorDescription ?? String(describing: underlying)
+        log.error("Connection failed: \(detail)")
+        fputs("RepoPrompt MCP: connection failed – \(detail)\n", stderr)
         exit(exitCode.rawValue)
     case .approvalDenied:
         fputs("RepoPrompt MCP: connection closed immediately. Approval was likely denied or the server is disabled. Check the RepoPrompt approval dialog or MCP settings.\n", stderr)
@@ -2958,7 +3042,7 @@ func printUsage() {
     USAGE:
         __RPCE_CLI__ -e '<command>'           Run a command
         __RPCE_CLI__ -e '<cmd1> && <cmd2>'    Chain commands
-        __RPCE_CLI__ -w <id> -e '<command>'   Target specific window
+        __RPCE_CLI__ -w <id> -e '<command>'   Bind window's active tab, then run
         __RPCE_CLI__ -w <id> -t <tab> -e ...  Target window and tab
 
     EXAMPLES:
@@ -3093,7 +3177,7 @@ func printUsage() {
           windows                                      List windows, tabs, and context_id values
           bind_context op=status                       Show current binding
           bind_context op=bind context_id=<uuid>       Bind a specific compose context
-          bind_context op=bind window_id=<id>          Bind a window without pinning a tab
+          bind_context op=bind window_id=<id>          Bind the window's active tab (sticky; later tab switches don't move it)
 
         manage_workspaces (workspace, ws) - Manage workspaces/tab lifecycle
           workspace list                               List visible workspaces
@@ -3163,7 +3247,8 @@ func printUsage() {
 
     OPTIONS:
         -e, --exec <cmd>       Execute command(s)
-        -w, --window <id>      Target window ID
+        -w, --window <id>      Use the window's active tab: -e/-i bind it at startup;
+                               -c targets it for that call only (no bind)
         -t, --tab <name>       Resolve/bind a tab by name or UUID at startup
         --context-id <uuid>    Bind directly to a canonical context
         --working-dir <path>   Explicit bind_context working_dirs selector (repeatable)
@@ -3184,12 +3269,11 @@ func printUsage() {
         With one window: -w is optional. With multiple: bind or disambiguate explicitly.
 
         __RPCE_CLI__ -e 'windows'                          List windows, tabs, and context_id values
-        __RPCE_CLI__ -w <id> -e 'context'                  Bind a window for this invocation
+        __RPCE_CLI__ -w <id> -e 'context'                  Bind the window's active tab for this invocation
         __RPCE_CLI__ --context-id <uuid> -e 'context'      Bind a compose context directly
         __RPCE_CLI__ -w <id> -t <tab-or-uuid> -e 'context' Resolve/bind a tab in one step
 
-        Prefer --context-id for compose-context targeting.
-        Use -w only when you want window scope without a tab pin.
+        Prefer --context-id when the exact tab matters (for example, other sessions share the window).
 
     MORE HELP:
         --help-interactive     REPL mode for exploration
@@ -3228,15 +3312,15 @@ func printInteractiveUsage() {
 
     USAGE:
         __RPCE_CLI__ -i                  Start REPL
-        __RPCE_CLI__ -i -w <id>          Start with window pre-selected
+        __RPCE_CLI__ -i -w <id>          Start bound to the window's active tab
 
     Interactive mode provides a shell-like REPL for exploring the RepoPrompt
     workspace and calling tools. Commands use natural syntax instead of JSON.
 
     IMPORTANT: When multiple windows are open, you must select a window:
-        __RPCE_CLI__ -i -w <id>          Pre-select window at startup
+        __RPCE_CLI__ -i -w <id>          Bind the window's active tab at startup
         windows                    List available windows (inside REPL)
-        use <id>                   Select window for session (inside REPL)
+        use <id>                   Bind that window's active tab (inside REPL)
 
     REPL COMMANDS:
         read ~/code/main.swift              Read a file
@@ -3351,7 +3435,7 @@ func printScriptingUsage() {
         __RPCE_CLI__ -e 'workspace switch "MyProject" && select set src/ && context --all > "~/out.md"'
 
     EXEC OPTIONS:
-        -w, --window <id>        Bind a window at startup (disambiguate when needed)
+        -w, --window <id>        Bind the window's active tab at startup (disambiguate when needed)
         -t, --tab <name>         Resolve/bind a tab by name or UUID at startup
         --json, -j <arg>         JSON args: inline, @file, @-, or path.json
         --wait-for-server <s>    Wait up to N seconds for server
@@ -3363,7 +3447,7 @@ func printScriptingUsage() {
         --launch-app             Launch RepoPrompt app
 
     MULTI-WINDOW NOTE:
-        Scripts should bind explicitly with -w and/or --context-id for deterministic behavior.
+        Scripts should bind explicitly. --context-id (or -t) pins an exact tab; -w binds whichever tab is active at startup.
 
         Example:
         __RPCE_CLI__ -w 1 -t MyTab -e 'select set src/ && context > out.md'
@@ -3401,7 +3485,8 @@ func printAdvancedUsage() {
     HIDDEN ROUTING PARAMETERS:
         These parameters can be passed to any tool call for explicit routing:
 
-        _windowID    Target a specific window (by ID from bind_context / windows)
+        _windowID    Use that window's active tab for this call (ID from bind_context / windows);
+                     on a bound connection it must agree with the binding
         context_id   Target a specific compose context (UUID from bind_context / windows)
         _tabID       Legacy low-level tab routing override (advanced/manual control)
 
@@ -3416,8 +3501,12 @@ func printAdvancedUsage() {
           like -w, -t, and --context-id apply an explicit bind_context bind for
           that invocation before your command chain runs.
 
+        - Single-shot calls (-c): -t and --context-id bind the same way; -w alone
+          does not bind and targets the window's active tab for that call only.
+
         CRITICAL FOR AI AGENTS:
-          When multiple windows exist, prefer --context-id for compose-context work.
+          Prefer --context-id when the exact tab matters, for example with multiple
+          windows or other sessions in the same window.
 
           Example workflow:
           __RPCE_CLI__ -e 'windows'                    # Discover windows and context_id values

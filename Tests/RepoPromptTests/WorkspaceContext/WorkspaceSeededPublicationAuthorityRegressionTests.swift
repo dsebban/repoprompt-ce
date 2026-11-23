@@ -2,6 +2,8 @@ import Darwin
 import Foundation
 @testable import RepoPromptApp
 import RepoPromptInstrumentation
+import RepoPromptVCS
+@testable import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
 import XCTest
 

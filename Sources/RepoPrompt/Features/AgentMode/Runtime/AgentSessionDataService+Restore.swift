@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
 
 extension AgentSessionDataService {
@@ -605,6 +606,7 @@ extension AgentSessionDataService {
                         loadDurationMS = restorePerfRecorder.elapsedMS(since: loadStartMS)
                     }
                     logPrepare(outcome: "missingSession")
+                    try await runAfterHydrationPrepareHookForTesting(sessionID: request.sessionID)
                 #endif
                 return nil
             }
@@ -704,8 +706,10 @@ extension AgentSessionDataService {
                     needsReloadMigrationSave: needsReloadMigrationSave,
                     frozenTailLimitNormalizationNeeded: frozenTailLimitNormalizationNeeded
                 )
+                try await runAfterHydrationPrepareHookForTesting(sessionID: request.sessionID)
             #endif
             return AgentSessionHydrationPayload(
+                sourceWorkspaceID: request.workspace.id,
                 sessionID: request.sessionID,
                 persistedSession: agentSession,
                 canonicalLiveItems: canonicalLiveItems,

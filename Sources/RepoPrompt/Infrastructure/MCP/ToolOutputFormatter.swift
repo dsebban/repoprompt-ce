@@ -1,6 +1,10 @@
 import Foundation
 import MCP
+import RepoPromptACPProviders
+import RepoPromptAIContracts
 import RepoPromptDomainRuntime
+import RepoPromptFileSystem
+import RepoPromptWorkspaceContext
 
 extension Value {
     /// Decode this Value into a Decodable type by going through JSON.
@@ -494,7 +498,8 @@ enum ToolOutputFormatter {
 
     // MARK: - Apply Edits
 
-    static func applyEdits(editsRequested: Int?, editsApplied: Int?, linesChanged: Int?, chunks: Int?, diff: String?) -> String {
+    static func applyEdits(editsRequested: Int?, editsApplied: Int?, linesChanged: Int?, chunks: Int?, diff: String?, status: String? = nil) -> String {
+        let isNoChange = status?.lowercased() == "no_change"
         let applied = editsApplied ?? 0
         let requested = editsRequested ?? 0
         // Status icon rules:
@@ -514,7 +519,9 @@ enum ToolOutputFormatter {
         let isFailure = editsRequested != nil && editsApplied != nil && requested > 0 && applied == 0
         var out: [String] = []
         out.reserveCapacity(diff?.isEmpty == false ? 12 : 8)
-        out.append("## Apply Edits \(statusIcon(success: isFailure ? false : (isWarning ? nil : isSuccess), warning: isWarning))")
+        let icon = isNoChange ? "ℹ️" : statusIcon(success: isFailure ? false : (isWarning ? nil : isSuccess), warning: isWarning)
+        out.append("## Apply Edits \(icon)")
+        if isNoChange { out.append("- **Result**: No net change") }
         if let requested = editsRequested { out.append("- **Requested**: \(requested)") }
         if let applied = editsApplied { out.append("- **Applied**: \(applied)") }
         if let l = linesChanged { out.append("- **Lines changed**: \(l)") }
@@ -947,6 +954,8 @@ extension ToolOutputFormatter {
             return formatAgentRun(args: args, value: result)
         case "agent_manage":
             return formatAgentManage(args: args, value: result)
+        case "session_admin":
+            return SessionAdminToolOutputFormatter.format(args: args, value: result)
         case "history":
             return formatHistory(args: args, value: result)
         default:
@@ -972,8 +981,9 @@ extension ToolOutputFormatter {
         }
 
         let op = args["op"]?.stringValue ?? "history"
-        let status = object["scan_truncated"]?.boolValue == true ? "⚠️" : statusIcon(success: true)
-        let lowerBoundSuffix = object["totals_are_lower_bounds"]?.boolValue == true ? " (lower bound)" : ""
+        let incomplete = isHistoryScanIncomplete(object)
+        let status = incomplete ? "⚠️" : statusIcon(success: true)
+        let lowerBoundSuffix = incomplete ? " (lower bound)" : ""
         var lines: [String] = []
         switch op {
         case "list_sessions":
@@ -981,7 +991,7 @@ extension ToolOutputFormatter {
             let sessions = object["sessions"]?.arrayValue ?? []
             lines.append("## History Sessions \(status)")
             lines.append("- **Total sessions**: \(total)\(lowerBoundSuffix) • **Returned**: \(sessions.count)")
-            if total == 0 { lines.append("- **Status**: No matching sessions found") }
+            if total == 0 { lines.append(incomplete ? "- **Status**: No matches in the scanned portion" : "- **Status**: No matching sessions found") }
             if object["truncated"]?.boolValue == true { lines.append("- **More sessions available**: increase `limit` to return more") }
             if total == 0, nonEmpty(args["touched_file"]?.stringValue) != nil {
                 lines.append("- **Hint**: `touched_file` matches basenames, suffixes, repo-relative paths, and absolute/worktree paths.")
@@ -1008,7 +1018,7 @@ extension ToolOutputFormatter {
             let results = object["results"]?.arrayValue ?? []
             lines.append("## History Search \(status)")
             lines.append("- **Total matches**: \(total)\(lowerBoundSuffix) • **Returned**: \(results.count)")
-            if total == 0 { lines.append("- **Status**: No matching turns found") }
+            if total == 0 { lines.append(incomplete ? "- **Status**: No matches in the scanned portion" : "- **Status**: No matching turns found") }
             if object["truncated"]?.boolValue == true { lines.append("- **More matches available**: increase `limit` to return more") }
             appendHistoryScanMetadata(object, to: &lines)
             for resultValue in results {
@@ -1032,7 +1042,7 @@ extension ToolOutputFormatter {
             let groups = object["groups"]?.arrayValue ?? []
             lines.append("## History Time \(status)")
             lines.append("- **Total sessions**: \(totalSessions)\(lowerBoundSuffix) • **Active duration**: \(totalDuration)s\(lowerBoundSuffix) • **Groups**: \(groups.count)")
-            if totalSessions == 0 { lines.append("- **Status**: No matching sessions found") }
+            if totalSessions == 0 { lines.append(incomplete ? "- **Status**: No matches in the scanned portion" : "- **Status**: No matching sessions found") }
             if object["truncated"]?.boolValue == true { lines.append("- **More groups available**: increase `limit` to return more") }
             appendHistoryScanMetadata(object, to: &lines)
             for groupValue in groups {
@@ -1162,7 +1172,17 @@ extension ToolOutputFormatter {
         return max(1, min(value, 20000))
     }
 
+    private static func isHistoryScanIncomplete(_ object: [String: Value]) -> Bool {
+        object["scan_complete"]?.boolValue == false
+            || object["scan_truncated"]?.boolValue == true
+            || object["totals_are_lower_bounds"]?.boolValue == true
+            || object["skipped_workspaces"]?.arrayValue?.isEmpty == false
+    }
+
     private static func appendHistoryScanMetadata(_ object: [String: Value], to lines: inout [String]) {
+        if isHistoryScanIncomplete(object) {
+            lines.append("- **Scan completeness**: Incomplete; totals are lower bounds. No matches does not establish that the workspace or matching set is empty.")
+        }
         if let scanned = object["sessions_scanned"]?.intValue { lines.append("- **Sessions scanned**: \(scanned)\(object["scan_truncated"]?.boolValue == true ? " (scan truncated)" : "")") }
         let scanDiagnostics = object["scan_diagnostics"]?.arrayValue?.compactMap { value -> String? in
             guard let diagnostic = value.objectValue,
@@ -2230,6 +2250,7 @@ extension ToolOutputFormatter {
     }
 
     static func formatOracleChatLog(args: [String: Value], value: Value, emitResources: Bool) -> [MCP.Tool.Content] {
+        if value.objectValue?["oracle_turn_id"] != nil, let group = formatOracleGroup(value: value, heading: "## Oracle Chat Log \(statusIcon(success: true))") { return [.text(text: group, annotations: nil, _meta: nil)] }
         _ = emitResources
         guard case let .object(obj) = value, let arr = obj["messages"]?.arrayValue else {
             return formatGeneric(value: value)
@@ -2335,7 +2356,8 @@ extension ToolOutputFormatter {
                     editsApplied: dto.editsApplied,
                     linesChanged: dto.totalLinesChanged,
                     chunks: dto.totalChunks,
-                    diff: dto.unifiedDiff
+                    diff: dto.unifiedDiff,
+                    status: dto.status
                 )
             }
             outBlocks.append(summary)
@@ -2349,7 +2371,8 @@ extension ToolOutputFormatter {
                     if let err = r.error, !err.isEmpty {
                         lines.append("- Edit \(idx): failed – \(err)")
                     } else {
-                        lines.append("- Edit \(idx): success")
+                        let outcome = dto.status.lowercased() == "no_change" ? "matched (no net change)" : "success"
+                        lines.append("- Edit \(idx): \(outcome)")
                     }
                 }
                 outBlocks.append(lines.joined(separator: "\n"))
@@ -2455,7 +2478,8 @@ extension ToolOutputFormatter {
                     editsApplied: applied,
                     linesChanged: lines,
                     chunks: chunks,
-                    diff: diff
+                    diff: diff,
+                    status: obj["status"]?.stringValue
                 )
             }
             outBlocks.append(summary)
@@ -2473,7 +2497,8 @@ extension ToolOutputFormatter {
                         let msg = err.isEmpty ? "unknown error" : err
                         lines.append("- Edit \(idx): failed – \(msg)")
                     } else {
-                        lines.append("- Edit \(idx): success")
+                        let outcome = obj["status"]?.stringValue?.lowercased() == "no_change" ? "matched (no net change)" : "success"
+                        lines.append("- Edit \(idx): \(outcome)")
                     }
                 }
                 outBlocks.append(lines.joined(separator: "\n"))
@@ -2524,6 +2549,7 @@ extension ToolOutputFormatter {
     }
 
     static func formatChatSend(args: [String: Value], value: Value, emitResources: Bool) -> [MCP.Tool.Content] {
+        if value.objectValue?["code"]?.stringValue?.hasPrefix("oracle_background_") == true { return formatGeneric(value: value) }
         var shortId: String? = args["chat_id"]?.stringValue
         var mode = args["mode"]?.stringValue
         var response: String?
@@ -2612,6 +2638,11 @@ extension ToolOutputFormatter {
     }
 
     static func formatAskOracle(args: [String: Value], value: Value, emitResources: Bool) -> [MCP.Tool.Content] {
+        if let object = value.objectValue, object["oracle_results"] == nil,
+           object["oracle_turn_id"] != nil || object["code"]?.stringValue?.hasPrefix("oracle_background_") == true
+        {
+            return formatGeneric(value: value)
+        }
         var shortId: String? = args["chat_id"]?.stringValue
         var mode = args["mode"]?.stringValue
         var response: String?
@@ -3057,6 +3088,7 @@ extension ToolOutputFormatter {
         }
 
         let allIssues = dto.issues + dto.roots.flatMap(\.issues)
+        let stoppedRoots = dto.roots.filter { $0.index.state == .stopped }
         let externalEdgeCount = dto.roots.reduce(0) { count, root in
             count + root.edges.count(where: { $0.from != $0.to })
         }
@@ -3084,10 +3116,17 @@ extension ToolOutputFormatter {
 
         if dto.status == .pending, !hasUsefulResult {
             let path = codeStructurePendingSeedPath(dto: dto, issues: allIssues)
-            var out = [
+            var out = stoppedRoots.isEmpty ? [
                 "## Code Structure ⏳ pending — `\(path)` is not in the code graph yet",
                 "- Retry shortly. If this persists, the file may be excluded or of an unsupported type."
+            ] : [
+                "## Code Structure ⏳ pending — active roots are still indexing; other roots stopped",
+                "- Waiting for `\(path)`. Retry shortly for active roots only."
             ]
+            for root in stoppedRoots {
+                out.append("- Stopped `\(root.root)`: \(codeStructureUnavailableCause(issues: root.issues)).")
+                out.append("- \(codeStructureUnavailableAction(issues: root.issues))")
+            }
             if dto.worktreeScope != nil {
                 if dto.roots.count == 1, let root = dto.roots.first {
                     out.append(codeStructureRootDeclaration(root.root, scope: dto.worktreeScope))
@@ -3105,12 +3144,22 @@ extension ToolOutputFormatter {
             let suffix = hasUsefulResult ? " — \(resultSummary)" : ""
             out = ["## Code Structure ✅\(suffix)"]
         case .partial, .pending:
-            var title = "## Code Structure ⚠️ partial — a retry may return more relationships"
+            var title = stoppedRoots.isEmpty
+                ? "## Code Structure ⚠️ partial — a retry may return more relationships"
+                : "## Code Structure ⚠️ partial — indexing stopped; committed relationships remain available"
             if graphTruncated {
                 title += "; \(codeStructureSizeAction(size: dto.size))"
             }
             out = [title]
             if hasUsefulResult { out.append("- Result: \(resultSummary)") }
+            if !stoppedRoots.isEmpty {
+                let stopIssues = stoppedRoots.flatMap(\.issues)
+                out.append("- \(codeStructureUnavailableCause(issues: stopIssues)).")
+                out.append("- \(codeStructureUnavailableAction(issues: stopIssues))")
+                if dto.roots.contains(where: { $0.index.state == .indexing }) {
+                    out.append("- Other roots are still indexing.")
+                }
+            }
         case .unavailable:
             preconditionFailure("Unavailable replies return above")
         }
@@ -3225,6 +3274,11 @@ extension ToolOutputFormatter {
     private static func codeStructureUnavailableCause(
         issues: [ToolResultDTOs.CodeStructureReplyDTO.IssueDTO]
     ) -> String {
+        if let terminal = issues.first(where: { $0.code == "graph_budget_exhausted" })
+            ?? issues.first(where: { $0.code == "graph_retry_exhausted" || $0.code == "graph_worker_recovery_exhausted" })
+        {
+            return codeStructureSentenceFragment(terminal.message)
+        }
         if issues.contains(where: { $0.code == "path_not_found" }) {
             return "no requested path resolved"
         }
@@ -3240,6 +3294,12 @@ extension ToolOutputFormatter {
     private static func codeStructureUnavailableAction(
         issues: [ToolResultDTOs.CodeStructureReplyDTO.IssueDTO]
     ) -> String {
+        if issues.contains(where: { $0.code == "graph_budget_exhausted" }) {
+            return "This generation cannot be resumed with Retry. Reduce indexed scope or resource usage before reloading the root."
+        }
+        if issues.contains(where: { $0.code == "graph_retry_exhausted" || $0.code == "graph_worker_recovery_exhausted" }) {
+            return "Use Code Map Retry to restart indexing; polling cannot restart it."
+        }
         if issues.contains(where: { $0.code == "path_not_found" }) {
             return "Check spelling with get_file_tree, then retry root-relative or root-prefixed."
         }
@@ -4549,6 +4609,11 @@ extension ToolOutputFormatter {
         if let groupID = dto.oracleGroupID {
             lines.append("- Oracle group: `\(groupID)`")
         }
+        let backgroundTurnID = value.objectValue?["oracle_turn_id"]?.stringValue
+        if backgroundTurnID != nil, let object = value.objectValue {
+            let keys = ["oracle_group_id", "oracle_turn_id", "chat_id", "mode", "backend", "context_id", "agent_session_id", "agent_run_id"]
+            lines.append(rawJSONString(.object(object.filter { keys.contains($0.key) })))
+        }
         let payload = OracleLaneMarkdownPayload(lanes: ordered.map { lane in
             let status: OracleLaneMarkdownPayload.Status = switch OracleLaneResultStatus(rawValue: lane.status) {
             case .completed: .completed
@@ -4560,7 +4625,7 @@ extension ToolOutputFormatter {
                 laneIndex: lane.laneIndex,
                 chatID: lane.chatID,
                 providerID: lane.executionProfile?.providerID ?? lane.providerID,
-                modelID: lane.executionProfile?.modelID ?? lane.modelID,
+                modelID: AIModel.readableModelID(selectedID: lane.modelID, executionID: lane.executionProfile?.modelID),
                 effectiveReasoningEffort: lane.executionProfile?.effectiveReasoningEffort,
                 status: status,
                 response: lane.response,
@@ -4569,6 +4634,19 @@ extension ToolOutputFormatter {
                 errorMessage: lane.error?.message
             )
         })
+        if let preamble = OracleGroupDeliveryContract.preamble(lanes: payload.lanes.map { lane in
+            OracleGroupDeliveryContract.Lane(
+                laneIndex: lane.laneIndex,
+                modelID: lane.modelID,
+                chatID: lane.chatID,
+                status: lane.status.rawValue,
+                response: lane.response,
+                partialResponse: lane.partialResponse
+            )
+        }, reconciliationGuidance: dto.oracleReconciliationGuidance, backgroundTurnID: backgroundTurnID) {
+            lines.append("")
+            lines.append(preamble)
+        }
         let laneMarkdown = OracleLaneMarkdownFormatter.format(payload)
         if !laneMarkdown.isEmpty {
             lines.append("")
@@ -4580,7 +4658,13 @@ extension ToolOutputFormatter {
                 lines.append("Warning [\(warning.code)]: \(warning.message)")
             }
         }
-        return lines.joined(separator: "\n")
+        if let endMarker = OracleGroupDeliveryContract.endMarker(laneCount: ordered.count) {
+            lines.append("")
+            lines.append(endMarker)
+        }
+        // MCP clients may concatenate adjacent text blocks with no separator;
+        // end with a line break so the end marker stays on its own line.
+        return lines.joined(separator: "\n") + "\n"
     }
 
     static func formatFileAction(value: Value) -> [MCP.Tool.Content] {
@@ -4646,7 +4730,7 @@ extension ToolOutputFormatter {
 
         switch dto.op.lowercased() {
         case "list":
-            appendManageWorktreeList(&out, worktrees: dto.worktrees ?? [])
+            appendManageWorktreeList(&out, worktrees: dto.worktrees ?? [], totalCount: dto.totalCount)
         case "show":
             if let worktree = dto.worktree ?? dto.worktrees?.first {
                 appendManageWorktreeDetails(&out, worktree: worktree)
@@ -4685,6 +4769,13 @@ extension ToolOutputFormatter {
         default:
             break
         }
+        if let pending = dto.pendingApplication {
+            out.append("")
+            out.append("### Pending Switch")
+            out.append("- **State**: \(pending.state) (applies after: \(pending.appliesAfter); continuation: \(pending.continuation))")
+            out.append("- **Relocation ID**: `\(pending.relocationID)`")
+            out.append("- \(pending.detail)")
+        }
 
         if let graph = dto.graph {
             out.append("")
@@ -4711,10 +4802,15 @@ extension ToolOutputFormatter {
 
     private static func appendManageWorktreeList(
         _ out: inout [String],
-        worktrees: [ToolResultDTOs.ManageWorktreeReplyDTO.WorktreeDTO]
+        worktrees: [ToolResultDTOs.ManageWorktreeReplyDTO.WorktreeDTO],
+        totalCount: Int?
     ) {
         out.append("")
-        out.append("### Worktrees (\(worktrees.count))")
+        if let totalCount, totalCount != worktrees.count {
+            out.append("### Worktrees (\(worktrees.count) of \(totalCount))")
+        } else {
+            out.append("### Worktrees (\(worktrees.count))")
+        }
         guard !worktrees.isEmpty else {
             out.append("_No worktrees found._")
             return
@@ -5874,6 +5970,14 @@ extension ToolOutputFormatter {
             lines.append("- Run ID: `\(runID)`")
         }
         lines.append(contentsOf: formattedAgentRunWorktreeLines(worktrees))
+        if worktrees.isEmpty, object["worktree_binding_state"]?.stringValue == "unbound" {
+            lines.append("- Worktree: **unbound** (reads the logical root checkout)")
+        }
+        if let bindingWarning = object["worktree_binding_warning"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !bindingWarning.isEmpty
+        {
+            lines.append("- ⚠️ Worktree binding: \(bindingWarning)")
+        }
         // Wait metadata
         let waitMeta = object["wait"]?.objectValue
         let steeringMessage = waitMeta?["steering_message"]?.stringValue
@@ -6004,6 +6108,10 @@ extension ToolOutputFormatter {
         if let assistantText, !assistantText.isEmpty {
             let heading = isTerminal ? "Output" : "Preview"
             lines.append("\n**\(heading)**\n\n\(assistantText)")
+            if object["assistant_text_truncated"]?.boolValue == true {
+                let total = object["assistant_text_characters"]?.intValue.map { " of \($0) characters" } ?? ""
+                lines.append("\n_assistant_text truncated\(total); use `agent_manage get_log` for the full transcript._")
+            }
         }
         return [.text(lines.joined(separator: "\n"))]
     }
@@ -6415,7 +6523,23 @@ extension ToolOutputFormatter {
             }
         }
         if let sessions = object["sessions"]?.arrayValue {
-            lines.append("- Sessions: **\(sessions.count)**")
+            if let scope = object["scope"]?.stringValue {
+                lines.append("- Scope: `\(scope)` (not a workspace inventory)")
+            }
+            if let note = object["note"]?.stringValue {
+                lines.append("- Note: \(note)")
+            }
+            if object["scope"]?.stringValue == "spawned_by_caller" {
+                let matching = object["matching_child_count"]?.intValue ?? sessions.count
+                lines.append("- Matching child sessions: **\(matching)** · returned **\(sessions.count)**; workspace inventory not requested")
+                if let workspaceID = object["workspace_id"]?.stringValue {
+                    lines.append("- Current workspace: `\(workspaceID)`")
+                }
+            } else if object["scope"]?.stringValue == "unresolved_caller" {
+                lines.append("- Session discovery unavailable; no workspace count was determined")
+            } else {
+                lines.append("- Sessions: **\(sessions.count)**")
+            }
             for entry in sessions {
                 guard let session = entry.objectValue else { continue }
                 let name = session["name"]?.stringValue ?? "Unnamed"
@@ -6457,6 +6581,22 @@ extension ToolOutputFormatter {
             lines.append("- Deleted: **\(deletedCount)** sessions")
             if skippedCount > 0 {
                 lines.append("- Skipped: **\(skippedCount)** sessions")
+            }
+            if let result = object["result"]?.stringValue { lines.append("- Result: `\(result)`") }
+            // Every item is listed, so a caller can see what was deleted, not only what failed.
+            for (key, label) in [("deleted_sessions", "deleted"), ("skipped_sessions", "skipped"), ("unprocessed_sessions", "unprocessed")] {
+                for entry in object[key]?.arrayValue ?? [] {
+                    guard let item = entry.objectValue else { continue }
+                    let id = item["session_id"]?.stringValue ?? "unknown"
+                    let name = item["name"]?.stringValue.map { " (\($0))" } ?? ""
+                    guard let code = item["code"]?.stringValue ?? item["reason"]?.stringValue else {
+                        lines.append("  - `\(id)`\(name) — \(label)")
+                        continue
+                    }
+                    let detail = item["detail"]?.stringValue ?? item["message"]?.stringValue ?? ""
+                    let next = item["next_step"]?.stringValue ?? "Inspect the session in the app."
+                    lines.append("  - `\(id)`\(name) — \(label) `\(code)`: \(detail) Next: \(next)")
+                }
             }
         }
         if let returned = object["returned_turn_count"]?.intValue,

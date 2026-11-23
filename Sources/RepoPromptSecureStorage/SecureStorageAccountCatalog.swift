@@ -28,6 +28,7 @@ package enum SecureStorageAccount: CaseIterable, Hashable, Identifiable {
 
     /// Model-router backend accounts.
     case jevRouterAPIKey
+    case openAIDecisionsRouterAPIKey
 
     // Agent permission document accounts.
     case agentPermissionSubagentDocument
@@ -39,8 +40,19 @@ package enum SecureStorageAccount: CaseIterable, Hashable, Identifiable {
     case agentPermissionAntigravityDocument
     case agentPermissionDevinDocument
 
+    // Paired-device and transport identities.
+    case remoteIrohIdentity
+    case remotePairedDevice
+    case remoteNotificationRegistration
+
     package var identifier: String {
         switch self {
+        case .remoteIrohIdentity:
+            "com.repoprompt.ce.remote.iroh-identity.v1"
+        case .remotePairedDevice:
+            "com.repoprompt.ce.remote.device"
+        case .remoteNotificationRegistration:
+            "com.repoprompt.ce.remote.notifications"
         case .anthropicAPI:
             "AnthropicAPI"
         case .openAIAPI:
@@ -79,6 +91,8 @@ package enum SecureStorageAccount: CaseIterable, Hashable, Identifiable {
             "ClaudeCompatibleBackend.custom.apiKey"
         case .jevRouterAPIKey:
             "JevRouterAPIKey"
+        case .openAIDecisionsRouterAPIKey:
+            "OpenAIDecisionsRouterAPIKey"
         case .agentPermissionSubagentDocument:
             Self.decode([
                 40, 42, 116, 59, 61, 63, 52, 46, 116, 42, 63, 40, 55, 51, 41, 41,
@@ -129,6 +143,9 @@ package enum SecureStorageAccount: CaseIterable, Hashable, Identifiable {
 
     package var displayName: String {
         switch self {
+        case .remoteIrohIdentity: "Remote Iroh identity"
+        case .remotePairedDevice: "Remote paired device"
+        case .remoteNotificationRegistration: "Remote notification registration"
         case .anthropicAPI: "Anthropic API key"
         case .openAIAPI: "OpenAI API key"
         case .geminiAPI: "Gemini API key"
@@ -148,6 +165,7 @@ package enum SecureStorageAccount: CaseIterable, Hashable, Identifiable {
         case .claudeCompatibleKimiAPIKey: "Kimi compatible API key"
         case .claudeCompatibleCustomAPIKey: "Custom Claude-compatible API key"
         case .jevRouterAPIKey: "Jev model router API key"
+        case .openAIDecisionsRouterAPIKey: "OpenAI Decisions model router API key"
         case .agentPermissionSubagentDocument: "Subagent permissions"
         case .agentPermissionCodexDocument: "Codex permissions"
         case .agentPermissionClaudeDocument: "Claude permissions"

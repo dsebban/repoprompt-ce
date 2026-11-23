@@ -62,6 +62,8 @@ package enum DomainAgentSessionLinkCapability: String, CaseIterable, Hashable, S
 }
 
 package struct DomainAgentSessionLinkGrant: Identifiable, Hashable, Sendable {
+    /// Exact-target consent that owns this derived link, when present. Ordinary explicit links stay independent.
+    package let sourceScopeID: UUID?
     package let id: UUID
     package let generation: UInt64
     package let observer: DomainAgentSessionLinkEndpointIdentity
@@ -75,8 +77,10 @@ package struct DomainAgentSessionLinkGrant: Identifiable, Hashable, Sendable {
         observer: DomainAgentSessionLinkEndpointIdentity,
         target: DomainAgentSessionLinkEndpointIdentity,
         createdAt: Date,
-        capabilities: Set<DomainAgentSessionLinkCapability>
+        capabilities: Set<DomainAgentSessionLinkCapability>,
+        sourceScopeID: UUID? = nil
     ) {
+        self.sourceScopeID = sourceScopeID
         self.id = id
         self.generation = generation
         self.observer = observer
@@ -94,6 +98,19 @@ package struct DomainAgentSessionLinkReference: Hashable, Sendable {
     package init(linkID: UUID, generation: UInt64) {
         self.linkID = linkID
         self.generation = generation
+    }
+}
+
+/// Internal final-handoff proof. No transcript data or public cursor is carried or created.
+package struct DomainAgentSessionReadDisclosureRequirement: Hashable, Sendable {
+    package let observer: DomainAgentSessionLinkEndpointIdentity
+    package let target: DomainAgentSessionLinkEndpointIdentity
+    package let reference: DomainAgentSessionLinkReference
+
+    package init(observer: DomainAgentSessionLinkEndpointIdentity, target: DomainAgentSessionLinkEndpointIdentity, reference: DomainAgentSessionLinkReference) {
+        self.observer = observer
+        self.target = target
+        self.reference = reference
     }
 }
 
@@ -234,6 +251,11 @@ package struct DomainAgentSessionLaneBoard: Hashable, Sendable {
         case processCrash = "process_crash"
         case timeout
         case agentError = "agent_error"
+        case resumeTimedOut = "resume_timed_out"
+        case resumeHistoryTooLarge = "resume_history_too_large"
+        case contextExhausted = "context_exhausted"
+        case requestTooLarge = "request_too_large"
+        case outputLimitReached = "output_limit_reached"
         case cancelled
     }
 
@@ -242,19 +264,36 @@ package struct DomainAgentSessionLaneBoard: Hashable, Sendable {
     package let sendBlockers: [String]
     package let subagentRunning: Int
     package let subagentFinished: Int
+    /// Process-local availability of the cached census; unknown must not look like zero.
+    /// Not part of the poll wire format.
+    package let subagentCountsKnown: Bool
+
+    package var directRunningHelperCount: Int? {
+        subagentCountsKnown && subagentRunning >= 0 ? subagentRunning : nil
+    }
 
     package init(
         runOutcome: RunOutcome,
         failureReason: FailureReason?,
         sendBlockers: [String],
         subagentRunning: Int,
-        subagentFinished: Int
+        subagentFinished: Int,
+        subagentCountsKnown: Bool = false
     ) {
         self.runOutcome = runOutcome
         self.failureReason = failureReason
         self.sendBlockers = sendBlockers
         self.subagentRunning = subagentRunning
         self.subagentFinished = subagentFinished
+        self.subagentCountsKnown = subagentCountsKnown
+    }
+
+    /// Publication equivalence excludes only private census availability. Full value equality
+    /// still includes it so internal caches can distinguish unknown from known zero.
+    package func hasSamePublishedState(as other: Self) -> Bool {
+        runOutcome == other.runOutcome && failureReason == other.failureReason
+            && sendBlockers == other.sendBlockers && subagentRunning == other.subagentRunning
+            && subagentFinished == other.subagentFinished
     }
 
     /// Explicit quiet board for fixtures; snapshot construction itself has no default.
@@ -285,6 +324,19 @@ package struct DomainAgentSessionObservationSnapshot: Hashable, Sendable {
 
     package var hasPendingInteraction: Bool {
         pendingInteractionKind != nil
+    }
+
+    /// Public change cursors preserve their existing semantics while private cached metadata
+    /// can refresh independently. Keep every public observation field in this comparison.
+    package func hasSamePublishedState(as other: Self) -> Bool {
+        sessionID == other.sessionID && displayName == other.displayName
+            && providerDisplayName == other.providerDisplayName && status == other.status
+            && board.hasSamePublishedState(as: other.board) && idleForSend == other.idleForSend
+            && idleSince == other.idleSince && waitingOn == other.waitingOn
+            && pendingInteractionKind == other.pendingInteractionKind
+            && latestVisibleAssistantPreview == other.latestVisibleAssistantPreview
+            && visibleRowCount == other.visibleRowCount && lastActivityAt == other.lastActivityAt
+            && context == other.context
     }
 
     /// Normalizes and byte-caps every textual field at construction so a buggy bridge cannot publish
@@ -330,6 +382,18 @@ package struct DomainAgentSessionObservationSnapshot: Hashable, Sendable {
     }
 }
 
+/// Exact live Manage requirement for cached metadata actually rendered in a provider-bound batch.
+/// Process-local only; never encoded into the prompt or persisted.
+package struct DomainAgentSessionManagedObservationRequirement: Hashable, Sendable {
+    package let reference: DomainAgentSessionLinkReference
+    package let target: DomainAgentSessionLinkEndpointIdentity
+
+    package init(reference: DomainAgentSessionLinkReference, target: DomainAgentSessionLinkEndpointIdentity) {
+        self.reference = reference
+        self.target = target
+    }
+}
+
 /// One authorized target row: sanitized snapshot plus the successor wait cursor.
 package struct DomainAgentSessionLinkTargetState: Hashable, Sendable {
     package let sessionID: UUID
@@ -359,12 +423,16 @@ package struct DomainAgentSessionLinkTargetState: Hashable, Sendable {
 // MARK: - Inventory
 
 package struct DomainAgentSessionLinkInventoryItem: Hashable, Sendable {
+    package let sourceScopeID: UUID?
     package let linkID: UUID
     package let generation: UInt64
     package let observerSessionID: UUID
     package let targetSessionID: UUID
     package let displayName: String?
     package let capabilities: Set<DomainAgentSessionLinkCapability>
+    /// Grant creation time — host-side ordering input only (e.g. "first overseer by link
+    /// creation"); inventories keep their deterministic UUID ordering regardless.
+    package let createdAt: Date
 
     package init(
         linkID: UUID,
@@ -372,8 +440,11 @@ package struct DomainAgentSessionLinkInventoryItem: Hashable, Sendable {
         observerSessionID: UUID,
         targetSessionID: UUID,
         displayName: String?,
-        capabilities: Set<DomainAgentSessionLinkCapability>
+        capabilities: Set<DomainAgentSessionLinkCapability>,
+        createdAt: Date,
+        sourceScopeID: UUID? = nil
     ) {
+        self.sourceScopeID = sourceScopeID
         self.linkID = linkID
         self.generation = generation
         self.observerSessionID = observerSessionID
@@ -383,6 +454,7 @@ package struct DomainAgentSessionLinkInventoryItem: Hashable, Sendable {
             maxBytes: DomainAgentSessionLinkTextBudget.displayNameMaxBytes
         )
         self.capabilities = capabilities
+        self.createdAt = createdAt
     }
 
     package var capabilityNames: [String] {
@@ -526,6 +598,15 @@ package struct DomainAgentSessionLinkEndpointProjectionInputs: Equatable, Sendab
     }
 }
 
+/// A single authority turn for sparse presentation and authoritative final clears.
+/// `endpoints` names retained link/notice keys, not the additional empty clear inputs.
+package struct DomainAgentSessionLinkPresentationSnapshot: Sendable {
+    package let authorityRevision: UInt64
+    package let endpoints: Set<DomainAgentSessionLinkEndpointIdentity>
+    package let activeOutboundObserverEndpoints: Set<DomainAgentSessionLinkEndpointIdentity>
+    package let inputs: [DomainAgentSessionLinkEndpointIdentity: DomainAgentSessionLinkEndpointProjectionInputs]
+}
+
 // MARK: - Errors
 
 package enum DomainAgentSessionLinkError: String, Error, Equatable, Sendable {
@@ -548,6 +629,7 @@ package enum DomainAgentSessionLinkError: String, Error, Equatable, Sendable {
 /// A reserved-but-not-yet-active link. The app bridge must seed an initial snapshot before the link
 /// becomes visible to any tool operation, so `poll` can never race an uninitialized active link.
 package struct DomainAgentSessionLinkPendingReservation: Hashable, Sendable {
+    package let sourceScopeID: UUID?
     package let linkID: UUID
     package let generation: UInt64
     package let observer: DomainAgentSessionLinkEndpointIdentity
@@ -583,8 +665,10 @@ package struct DomainAgentSessionLinkPendingReservation: Hashable, Sendable {
         requiresExistingOutboundLink: Bool,
         requiresExistingDirectLink: Bool = false,
         provisionallyInstallsTargetObservation: Bool,
-        reservedAtAuthorityRevision: UInt64
+        reservedAtAuthorityRevision: UInt64,
+        sourceScopeID: UUID? = nil
     ) {
+        self.sourceScopeID = sourceScopeID
         self.linkID = linkID
         self.generation = generation
         self.observer = observer
@@ -643,6 +727,7 @@ package enum DomainAgentSessionLinkReservationDisposition: Equatable, Sendable {
 }
 
 package enum DomainAgentSessionLinkReservationRejection: String, Equatable, Sendable {
+    case sourceScopeUnavailable = "source_scope_unavailable"
     case shuttingDown = "shutting_down"
     case selfMonitor = "self_monitor"
     case observerBindingUnresolved = "observer_binding_unresolved"
@@ -668,6 +753,7 @@ package enum DomainAgentSessionLinkActivationDisposition: Equatable, Sendable {
 }
 
 package enum DomainAgentSessionLinkActivationRejection: String, Equatable, Sendable {
+    case sourceScopeUnavailable = "source_scope_unavailable"
     case shuttingDown = "shutting_down"
     case unknownReservation = "unknown_reservation"
     case endpointDrift = "endpoint_drift"
@@ -700,6 +786,7 @@ package enum DomainAgentSessionLinkTargetChangeDisposition: Equatable, Sendable 
 /// A lease is not durable authority: the caller must still revalidate both live endpoint identities
 /// before it reads or mutates target state.
 package struct DomainAgentSessionLinkLease: Hashable, Sendable {
+    package let sourceScopeID: UUID?
     package let leaseID: UUID
     package let runtimeID: UUID
     package let runtimeGeneration: UInt64
@@ -719,8 +806,10 @@ package struct DomainAgentSessionLinkLease: Hashable, Sendable {
         capability: DomainAgentSessionLinkCapability,
         observer: DomainAgentSessionLinkEndpointIdentity,
         target: DomainAgentSessionLinkEndpointIdentity,
-        issuedAt: Date
+        issuedAt: Date,
+        sourceScopeID: UUID? = nil
     ) {
+        self.sourceScopeID = sourceScopeID
         self.leaseID = leaseID
         self.runtimeID = runtimeID
         self.runtimeGeneration = runtimeGeneration
@@ -790,16 +879,30 @@ package enum DomainAgentSessionLinkWaitOutcome: Equatable, Sendable {
     }
 }
 
+/// Captured before request routing suspends; local input advances only this exact endpoint.
+package struct DomainAgentSessionLinkWaitInput: Equatable, Sendable {
+    package let endpoint: DomainAgentSessionLinkEndpointIdentity
+    package let generation: UInt64
+
+    package init(endpoint: DomainAgentSessionLinkEndpointIdentity, generation: UInt64) {
+        self.endpoint = endpoint
+        self.generation = generation
+    }
+}
+
 package struct DomainAgentSessionLinkWaitResult: Equatable, Sendable {
     package let outcome: DomainAgentSessionLinkWaitOutcome
     /// Successor cursors for every authorized target, in request order.
     package let targets: [DomainAgentSessionLinkTargetState]
+    package let interruptedByLocalInput: Bool
     package init(
         outcome: DomainAgentSessionLinkWaitOutcome,
-        targets: [DomainAgentSessionLinkTargetState]
+        targets: [DomainAgentSessionLinkTargetState],
+        interruptedByLocalInput: Bool = false
     ) {
         self.outcome = outcome
         self.targets = targets
+        self.interruptedByLocalInput = interruptedByLocalInput
     }
 }
 
@@ -1083,4 +1186,30 @@ package struct DomainAgentSessionLinkAuthoritySnapshot: Equatable, Sendable {
         self.inFlightSendCount = inFlightSendCount
         self.retainedSendOutcomeCount = retainedSendOutcomeCount
     }
+}
+
+/// Process-local cumulative proof. Unknown is represented by nil, never saturated fresh facts.
+package struct AgentRunQuietFacts: Equatable, Hashable, Sendable {
+    package let settledThrough: UInt64
+    package let ordinaryThrough: UInt64
+    /// Supplemental live-wait evidence; nil is unknown, never a quiet-counter proof.
+    package let supplementalNeedsUser: Bool?
+
+    package init?(settledThrough: UInt64, ordinaryThrough: UInt64, supplementalNeedsUser: Bool? = nil) {
+        guard ordinaryThrough <= settledThrough else { return nil }
+        self.settledThrough = settledThrough
+        self.ordinaryThrough = ordinaryThrough
+        self.supplementalNeedsUser = supplementalNeedsUser
+    }
+
+    package static let zero = AgentRunQuietFacts(settledThrough: 0, ordinaryThrough: 0)!
+}
+
+/// Private, process-local accepted publication. Authority transports facts without interpreting them.
+/// Canonicalization (including idleSince) and source acceptance are one actor transaction.
+package struct DomainAgentSessionLinkObservationEnvelope: Sendable {
+    package let endpoint: DomainAgentSessionLinkEndpointIdentity
+    package let sourcePublicationSequence: UInt64
+    package let snapshot: DomainAgentSessionObservationSnapshot
+    package let runFacts: AgentRunQuietFacts?
 }

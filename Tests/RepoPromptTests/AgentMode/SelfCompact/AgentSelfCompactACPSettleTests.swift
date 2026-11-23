@@ -1,3 +1,4 @@
+import RepoPromptACPProviders
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
 import XCTest
@@ -150,20 +151,48 @@ final class AgentSelfCompactACPSettleTests: XCTestCase {
         await fake.finish()
     }
 
-    func testLateVouchOrCompletionAfterTimeoutDoesNotSend() async {
+    func testLateVouchedDropAfterSettleTimeoutSendsVerifiedNoteOnce() async {
         let fake = Fake()
         let coordinator = fake.coordinator()
         fake.bind(coordinator, tokensBefore: 100)
         fake.advance(.milliseconds(5))
         fake.settle(coordinator, rows: 0, vouch: nil)
         await fake.finish()
+        fake.advance(.seconds(90))
         XCTAssertEqual(fake.state.active?.phase, .parked)
+        coordinator.noteVouchedContextCount(100)
+        coordinator.noteVouchedContextCount(nil)
+        XCTAssertEqual(fake.dispatchCount, 0)
+        coordinator.noteVouchedContextCount(1)
+        coordinator.noteVouchedContextCount(0)
+        fake.settle(coordinator, rows: 0, vouch: 1)
+        await drain()
+        XCTAssertEqual(fake.dispatchCount, 1)
+        XCTAssertEqual(fake.providerBoundTexts, [AgentSelfCompactNoteEnvelope.frame(note)])
+        XCTAssertNil(fake.state.active)
+        XCTAssertEqual(fake.state.latest?.completionVerified, true)
+        XCTAssertEqual(fake.state.latest?.outcome, .noteAccepted)
+        XCTAssertEqual(fake.state.latest?.noteDelivery, .accepted)
+    }
+
+    func testOrdinaryInputBeforeLateACPDropRetainsTheOneShotCarry() async throws {
+        let fake = Fake()
+        let coordinator = fake.coordinator()
+        fake.bind(coordinator)
+        fake.advance(.milliseconds(5))
+        fake.settle(coordinator, rows: 0, vouch: nil)
+        await fake.finish()
+        coordinator.supersedeForOrdinaryInput()
         coordinator.noteVouchedContextCount(1)
         fake.settle(coordinator, rows: 0, vouch: 1)
         await drain()
         XCTAssertEqual(fake.dispatchCount, 0)
-        XCTAssertEqual(fake.state.active?.phase, .parked)
-        XCTAssertEqual(fake.state.active?.acpCompletionUnverified, true)
+        let parked = try XCTUnwrap(fake.state.parkedNote)
+        XCTAssertTrue(fake.state.noteWillAttempt(parked.dispatchID))
+        XCTAssertTrue(fake.state.noteAccepted(parked.dispatchID))
+        XCTAssertFalse(fake.state.noteAccepted(parked.dispatchID))
+        XCTAssertEqual(fake.state.latest?.noteDelivery, .prepended)
+        XCTAssertEqual(fake.state.latest?.completionVerified, false)
     }
 
     func testSupersedeDuringHoldParksWithoutUnverifiedAndCanCarryTheNote() async throws {
@@ -273,7 +302,7 @@ final class AgentSelfCompactACPSettleTests: XCTestCase {
     func testEveryRestoredPhaseIsRecoveryRequired() {
         for phase in AgentSelfCompactAttempt.Phase.allCases {
             var state = AgentSelfCompactState()
-            _ = state.reserve(note: note, idempotencyKey: "key-\(phase.rawValue)")
+            _ = state.reserve(note: note, idempotencyKey: "key-\(phase.rawValue)", maximumNoteUTF8Bytes: AgentSessionSelfCompactNotePolicy.fallbackMaximumUTF8Bytes)
             state.active?.phase = phase
             state.active?.acpCompletionUnverified = true
             XCTAssertTrue(state.reconcileDecodedRecord(), phase.rawValue)
@@ -289,7 +318,7 @@ final class AgentSelfCompactACPSettleTests: XCTestCase {
     func testParkedPrefixCarriesTheFrameOnceAndExactNoteIsUnmodified() throws {
         let session = AgentTabSession(tabID: UUID())
         var state = AgentSelfCompactState()
-        _ = state.reserve(note: note, idempotencyKey: "carry")
+        _ = state.reserve(note: note, idempotencyKey: "carry", maximumNoteUTF8Bytes: AgentSessionSelfCompactNotePolicy.fallbackMaximumUTF8Bytes)
         state.active?.phase = .parked
         state.active?.acpCompletionUnverified = true
         session.selfCompactState = state
@@ -307,7 +336,7 @@ final class AgentSelfCompactACPSettleTests: XCTestCase {
         XCTAssertTrue(session.items.contains { $0.kind == .system && !$0.text.contains(note) && !$0.text.contains("<note>") })
 
         var exactState = AgentSelfCompactState()
-        _ = exactState.reserve(note: note, idempotencyKey: "exact")
+        _ = exactState.reserve(note: note, idempotencyKey: "exact", maximumNoteUTF8Bytes: AgentSessionSelfCompactNotePolicy.fallbackMaximumUTF8Bytes)
         exactState.active?.phase = .dispatchingNote
         session.selfCompactState = exactState
         let exact = AgentSelfCompactParkedPrefix.prepare(frame, session: session, scheduleSave: {})
@@ -332,31 +361,27 @@ final class AgentSelfCompactACPSettleTests: XCTestCase {
             acpProviderFactory: { _, _ in provider },
             workspacePath: directory.path
         )
-        let session = harness.makeSession(agent: .openCode)
+        let session = try harness.makeBoundSession(agent: .openCode)
         let runner = ACPIntegratedAgentModeRunner(
             hooks: harness.hooks,
             terminalCommitBarrier: AgentRunTerminalCommitBarrier(),
-            toolTrackingHooks: .noOp,
-            providerFactory: { _, _ in provider },
-            controllerFactory: { provider, request in
-                try ACPAgentSessionController(provider: provider, runRequest: request)
-            }
+            toolTrackingHooks: .noOp
         )
         let initialRequest = ACPRunRequest(
             agentKind: .openCode, modelString: nil, workspacePath: directory.path,
             resumeSessionID: nil, attachments: [], taskLabelKind: nil
         )
-        await runner.startRun(
-            tabID: session.tabID, session: session,
+        try await harness.resources.fulfill(runner.prepareRun(
+            tabID: session.tabID, session: session, origin: harness.startCommand(for: session), workspace: harness.workspace,
             initialUserMessage: "prime", initialMessageForRun: "prime", attachments: [],
             runRequest: initialRequest,
             makeLease: { harness.makeLease(runID: $0, tabID: session.tabID) }
-        )
+        ))
         await session.agentTask?.value
         XCTAssertEqual(provider.promptedMessages.map(\.userMessage), ["prime"])
 
         var state = AgentSelfCompactState()
-        _ = state.reserve(note: note, idempotencyKey: "raced-note")
+        _ = state.reserve(note: note, idempotencyKey: "raced-note", maximumNoteUTF8Bytes: AgentSessionSelfCompactNotePolicy.fallbackMaximumUTF8Bytes)
         state.active?.phase = .dispatchingNote
         session.selfCompactState = state
         let frame = AgentSelfCompactNoteEnvelope.frame(note)
@@ -367,12 +392,12 @@ final class AgentSelfCompactACPSettleTests: XCTestCase {
             resumeSessionID: nil, attachments: [], taskLabelKind: nil,
             sessionModeID: "auto_edit"
         )
-        await runner.startRun(
-            tabID: session.tabID, session: session,
+        try await harness.resources.fulfill(runner.prepareRun(
+            tabID: session.tabID, session: session, origin: harness.startCommand(for: session), workspace: harness.workspace,
             initialUserMessage: frame, initialMessageForRun: frame, attachments: [],
             runRequest: noteRequest,
             makeLease: { harness.makeLease(runID: $0, tabID: session.tabID) }
-        )
+        ))
         // The config RPC suspends after this run captured its dedicated note ID but before
         // runPromptTurn re-reads the carry. Model an ordinary local send that has accepted the note.
         try await gate.waitUntilEntered()
@@ -395,6 +420,9 @@ final class AgentSelfCompactACPSettleTests: XCTestCase {
     func testOnlyAVerifiedOwnContinuationNotePassesTheACPBackgroundCompactionHold() {
         let session = AgentTabSession(tabID: UUID())
         session.hasLoadedPersistedState = true
+        session.installPersistentSessionBinding(
+            AgentPersistentSessionBindingIdentity(tabID: session.tabID, sessionID: UUID())
+        )
         session.beginACPBackgroundCompactionSettle(duration: 90)
         defer { session.endACPBackgroundCompactionSettle() }
         var attempt = AgentSelfCompactAttempt(
@@ -413,13 +441,19 @@ final class AgentSelfCompactACPSettleTests: XCTestCase {
 
         // Verified completion (vouched drop): this request's own note may start the next turn.
         attempt.acpCompletionUnverified = nil
+        XCTAssertEqual(
+            AgentSessionLinkDeliveryReadiness.evaluate(snapshot: noteSnapshot(for: attempt.id)),
+            .blocked(.targetLoading),
+            "Verified compaction never bypasses pending restoration"
+        )
+        session.recordRestorationAuthoritative(.persistedPayloadApplied)
         let verified = noteSnapshot(for: attempt.id)
         XCTAssertFalse(verified.backgroundCompactionSettling)
         XCTAssertEqual(AgentSessionLinkDeliveryReadiness.evaluate(snapshot: verified), .ready)
 
         // Nobody else inherits the exemption: another request's note and ordinary overseer delivery.
         XCTAssertTrue(noteSnapshot(for: UUID()).backgroundCompactionSettling)
-        let overseer = AgentModeViewModel.agentSessionLinkDeliveryReadinessSnapshot(
+        let overseer = AgentSessionLinkExecutionRuntime.agentSessionLinkDeliveryReadinessSnapshot(
             session: session, endpointMatchesGrant: true, isClosing: false
         )
         XCTAssertTrue(overseer.backgroundCompactionSettling)
@@ -429,7 +463,7 @@ final class AgentSelfCompactACPSettleTests: XCTestCase {
     func testStaleDedicatedACPNoteCannotReparkAnOrdinarySendInFlight() throws {
         let session = AgentTabSession(tabID: UUID())
         var state = AgentSelfCompactState()
-        _ = state.reserve(note: note, idempotencyKey: "ordinary-in-flight")
+        _ = state.reserve(note: note, idempotencyKey: "ordinary-in-flight", maximumNoteUTF8Bytes: AgentSessionSelfCompactNotePolicy.fallbackMaximumUTF8Bytes)
         state.active?.phase = .dispatchingNote
         session.selfCompactState = state
         let frame = AgentSelfCompactNoteEnvelope.frame(note)
@@ -454,7 +488,7 @@ final class AgentSelfCompactACPSettleTests: XCTestCase {
 
     func testUnverifiedACPNoteTransportFailureDoesNotClaimVerifiedCompaction() throws {
         var state = AgentSelfCompactState()
-        _ = state.reserve(note: note, idempotencyKey: "unverified-failure")
+        _ = state.reserve(note: note, idempotencyKey: "unverified-failure", maximumNoteUTF8Bytes: AgentSessionSelfCompactNotePolicy.fallbackMaximumUTF8Bytes)
         let attempt = try XCTUnwrap(state.active)
         state.active?.phase = .parked
         state.active?.acpCompletionUnverified = true
@@ -470,7 +504,7 @@ final class AgentSelfCompactACPSettleTests: XCTestCase {
     func testUnattemptedACPNoteStartupReparksAndSaves() throws {
         let session = AgentTabSession(tabID: UUID())
         var state = AgentSelfCompactState()
-        _ = state.reserve(note: note, idempotencyKey: "startup")
+        _ = state.reserve(note: note, idempotencyKey: "startup", maximumNoteUTF8Bytes: AgentSessionSelfCompactNotePolicy.fallbackMaximumUTF8Bytes)
         state.active?.phase = .dispatchingNote
         session.selfCompactState = state
         session.isDirty = false
@@ -491,7 +525,7 @@ final class AgentSelfCompactACPSettleTests: XCTestCase {
 
         state = session.selfCompactState
         state.settle(.cancelled, noteDelivery: .notSent, completionVerified: false)
-        _ = state.reserve(note: "newer", idempotencyKey: "newer")
+        _ = state.reserve(note: "newer", idempotencyKey: "newer", maximumNoteUTF8Bytes: AgentSessionSelfCompactNotePolicy.fallbackMaximumUTF8Bytes)
         state.active?.phase = .dispatchingNote
         session.selfCompactState = state
         XCTAssertFalse(AgentSelfCompactParkedPrefix.reparkUnattemptedDedicatedNote(
@@ -504,7 +538,7 @@ final class AgentSelfCompactACPSettleTests: XCTestCase {
     func testStaleParkedNoteCancellationSchedulesPersistence() {
         let session = AgentTabSession(tabID: UUID())
         var state = AgentSelfCompactState()
-        _ = state.reserve(note: note, idempotencyKey: "stale", owner: Fake().owner)
+        _ = state.reserve(note: note, idempotencyKey: "stale", maximumNoteUTF8Bytes: AgentSessionSelfCompactNotePolicy.fallbackMaximumUTF8Bytes, owner: Fake().owner)
         state.active?.phase = .parked
         session.selfCompactState = state
         session.isDirty = false
@@ -536,13 +570,13 @@ final class AgentSelfCompactACPSettleTests: XCTestCase {
             XCTAssertEqual(fake.dispatchCount, 0)
             XCTAssertEqual(fake.state.status?.outcome, .completionUnverified)
             XCTAssertEqual(fake.state.status?.completionVerified, false)
-            let same = fake.state.reserve(note: body, idempotencyKey: "key", owner: fake.owner)
+            let same = fake.state.reserve(note: body, idempotencyKey: "key", maximumNoteUTF8Bytes: AgentSessionSelfCompactNotePolicy.fallbackMaximumUTF8Bytes, owner: fake.owner)
             guard case .duplicate = same else {
                 XCTFail("iteration \(index) expected duplicate, got \(same)")
                 return
             }
             XCTAssertEqual(
-                fake.state.reserve(note: body, idempotencyKey: "other-key", owner: fake.owner),
+                fake.state.reserve(note: body, idempotencyKey: "other-key", maximumNoteUTF8Bytes: AgentSessionSelfCompactNotePolicy.fallbackMaximumUTF8Bytes, owner: fake.owner),
                 .alreadyPending
             )
         }
@@ -571,7 +605,7 @@ final class AgentSelfCompactACPSettleTests: XCTestCase {
         let compactAttemptID = UUID()
 
         func arm(note: String = "alpha\nβeta", tokensBefore: Int? = 100) -> UUID {
-            _ = state.reserve(note: note, idempotencyKey: "key", owner: owner)
+            _ = state.reserve(note: note, idempotencyKey: "key", maximumNoteUTF8Bytes: AgentSessionSelfCompactNotePolicy.fallbackMaximumUTF8Bytes, owner: owner)
             state.active?.admittedSupport = .acpAdvertisedCommand
             state.active?.phase = .dispatchingCompact
             state.active?.usedTokensBeforeCompact = tokensBefore

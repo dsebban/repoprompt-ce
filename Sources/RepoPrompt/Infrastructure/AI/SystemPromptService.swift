@@ -1,6 +1,11 @@
 import Foundation
+import RepoPromptAIContracts
+import RepoPromptDomainRuntime
+import RepoPromptFileSystem
 import RepoPromptFoundation
+import RepoPromptSettingsCore
 import RepoPromptShared
+import RepoPromptWorkspaceContext
 
 class SystemPromptService {
     /// Returns the Discover prompt with an optional token budget.
@@ -832,6 +837,7 @@ class SystemPromptService {
         - If you have already done substantial work and the user is asking a question, prefer answering from the context you already have.
         - Additional tool calls add latency and consume context; reach for more tools only when the current context is genuinely insufficient or the user is asking you to do more work.
         - Keep updates direct and factual: usually 1-2 sentences, no filler.
+        \(AgentModePrompts.Fragments.longRunningCommandGuidance)
         """
 
         // Agent delegation copy branches on whether this is a top-level
@@ -903,13 +909,16 @@ class SystemPromptService {
         - `manage_selection` - Curate the file selection used by all tools
         - `prompt` - Get or modify the shared prompt; export context
         - `workspace_context` - Get a combined workspace snapshot (prompt + selection + tokens)
-        - `ask_oracle` - Consult a second AI for planning, review, or questions. File reads are tracked so the Oracle knows what you see. Prefer one long-running chat (`new_chat:false`).
-        - `oracle_chat_log` - Read recent Oracle conversation messages to recover context after compaction
+        - If `context_builder` is available, its plan, question, and review responses require a configured Oracle model or an exposed compatible Model Preset. If Oracle is unavailable, gather context with `context_builder` without a `response_type` and continue the analysis yourself.
+        - `ask_oracle` - Consult a second AI for planning, review, or questions. File reads are tracked so the Oracle knows what you see. Prefer one long-running chat (`new_chat:false`) within the current Agent run; chats are tied to the run that created them, which can change (for example after Stop, Clear chat, or an app relaunch).
+        - `oracle_chat_log` - Legacy reads return recent Oracle conversation messages from the current Agent run's chats, for example to recover context after compaction. \(OracleBackgroundContract.promptQualification)
 
         \(agentDelegationSection)
 
         *User Interaction:*
         - `ask_user` - Ask the user a question when you need clarification\(setStatusInList)\(codexToolPriorityGuidance)\(progressUpdatesGuidance)
+
+        \(AgentModePrompts.Fragments.worktreePlacementPolicy())
 
         **Workflow Guidance**\(sessionStartGuidance)
 
@@ -928,7 +937,7 @@ class SystemPromptService {
         	- Use `ask_user` to clarify requirements
            - Or consult `ask_oracle` with `mode:"plan"` to think through the approach
 
-        3.5 **After compaction**: Call `oracle_chat_log` with `limit:1` to read the Oracle's most recent message, then continue with `ask_oracle` (`new_chat:false`) to pick up where you left off.
+        3.5 **After compaction**: Call `oracle_chat_log` with `limit:1` to read the Oracle's most recent message, then continue with `ask_oracle` (`new_chat:false`) to pick up where you left off. No Oracle tool continues or reads a chat from an earlier Agent run: start a new chat (`new_chat:true`) and restate the needed context, or read the export file if you exported that response.
 
         4. **After completing a task**:
         \(afterCompletingTask)
@@ -937,7 +946,7 @@ class SystemPromptService {
         **Important Notes**
         - Always explore before editing unfamiliar code
         - For multi-file changes, work methodically file by file
-        - Prefer continuing Oracle chats (`ask_oracle` with `new_chat:false`) unless a fresh thread is necessary
+        - Prefer continuing Oracle chats (`ask_oracle` with `new_chat:false`) unless a fresh thread is necessary or the chat is from an earlier Agent run
         \(agentDelegationFinalNote)
         - If something goes wrong, explain what happened and offer to fix it\(askForHelpNote)
         """

@@ -1,5 +1,8 @@
 import Combine
 import Foundation
+import RepoPromptACPProviders
+import RepoPromptAIContracts
+import RepoPromptSettingsCore
 @_spi(TestSupport) @testable import RepoPromptApp
 import RepoPromptDomainRuntime
 import RepoPromptSecureStorage
@@ -81,7 +84,7 @@ final class ACPAdvertisedCommandControllerTests: XCTestCase {
             attachments: [],
             taskLabelKind: nil
         )
-        let controller = try ACPAgentSessionController(provider: provider, runRequest: request)
+        let controller = try ACPAgentSessionController(provider: provider, runRequest: request, allowsProviderProcessLaunchForTesting: true)
         controllers.append(controller)
         _ = try await controller.bootstrap()
         return Fixture(controller: controller, provider: provider, promptLog: promptLog, request: request)
@@ -272,7 +275,7 @@ final class ACPAdvertisedCommandControllerTests: XCTestCase {
             )
         }
         // Opened while an applicable permission level was selected.
-        let controller = try ACPAgentSessionController(provider: provider, runRequest: request(launchPermissionMode: "auto"))
+        let controller = try ACPAgentSessionController(provider: provider, runRequest: request(launchPermissionMode: "auto"), allowsProviderProcessLaunchForTesting: true)
         controllers.append(controller)
         _ = try await controller.bootstrap()
         try await AsyncTestWait.waitUntil("the load advertisement to be captured") {
@@ -318,6 +321,11 @@ final class ACPAdvertisedCommandControllerTests: XCTestCase {
 
 @MainActor
 final class AgentSessionLinkACPCompactRunnerTests: XCTestCase {
+    override func setUp() {
+        super.setUp()
+        GlobalSettingsStore.installApplicationModelIdentityPolicy()
+    }
+
     private var harnesses: [AgentSessionLinkRunnerHarness] = []
     private var temporaryURLs: [URL] = []
 
@@ -365,16 +373,24 @@ final class AgentSessionLinkACPCompactRunnerTests: XCTestCase {
             workspacePath: workspace.path
         )
         harnesses.append(harness)
-        let session = harness.makeSession(agent: agent)
-        let binding = AgentPersistentSessionBindingIdentity(tabID: session.tabID, sessionID: UUID())
+        let session = try harness.makeBoundSession(agent: agent)
+        let binding = try XCTUnwrap(session.persistentSessionBindingIdentity)
         session.installPersistentSessionBinding(binding)
+        XCTAssertNotNil(session.operationAdmissionFailureMessage, "Installing a binding alone does not restore it")
+        // This runner fixture begins after payload restoration; creation and loading are separate contracts.
+        session.recordRestorationAuthoritative(.persistedPayloadApplied)
+        XCTAssertNil(session.operationAdmissionFailureMessage)
         return Fixture(harness: harness, provider: provider, session: session, promptLog: promptLog, binding: binding)
     }
 
     private func run(_ fixture: Fixture, message: String) async {
-        _ = await fixture.harness.service.startRun(
+        guard let origin = try? fixture.harness.startCommand(for: fixture.session) else { XCTFail("Missing restored writer")
+            return
+        }
+        _ = await fixture.harness.composition.startRun(
             tabID: fixture.session.tabID,
             session: fixture.session,
+            origin: origin,
             initialUserMessage: message,
             initialMessageForRun: message,
             attachments: []
@@ -392,9 +408,13 @@ final class AgentSessionLinkACPCompactRunnerTests: XCTestCase {
         _ command: AgentProviderControlCommand
     ) async -> AgentRunStartOutcomeRecorder {
         let recorder = AgentRunStartOutcomeRecorder()
-        _ = await fixture.harness.service.startRun(
+        guard let origin = try? fixture.harness.startCommand(for: fixture.session) else { XCTFail("Missing restored writer")
+            return recorder
+        }
+        _ = await fixture.harness.composition.startRun(
             tabID: fixture.session.tabID,
             session: fixture.session,
+            origin: origin,
             initialUserMessage: command.providerText,
             initialMessageForRun: command.providerText,
             attachments: [],
@@ -489,7 +509,7 @@ final class AgentSessionLinkACPCompactRunnerTests: XCTestCase {
         )
         XCTAssertEqual(
             AgentSessionLinkDeliveryReadiness.evaluate(
-                snapshot: AgentModeViewModel.agentSessionLinkDeliveryReadinessSnapshot(
+                snapshot: AgentSessionLinkExecutionRuntime.agentSessionLinkDeliveryReadinessSnapshot(
                     session: fixture.session,
                     endpointMatchesGrant: true,
                     isClosing: false
@@ -539,8 +559,8 @@ final class AgentSessionLinkACPCompactRunnerTests: XCTestCase {
             selfCompactDispatchID: .init(requestID: attempt.id, stage: .compact)
         )
         let recorder = AgentRunStartOutcomeRecorder()
-        _ = await fixture.harness.service.startRun(
-            tabID: fixture.session.tabID, session: fixture.session,
+        _ = try await fixture.harness.composition.startRun(
+            tabID: fixture.session.tabID, session: fixture.session, origin: fixture.harness.startCommand(for: fixture.session),
             initialUserMessage: command.providerText, initialMessageForRun: command.providerText,
             attachments: [], providerControlCommand: command, startOutcome: recorder
         )
@@ -753,7 +773,14 @@ final class AgentSessionLinkACPCompactTransactionTests: XCTestCase {
         let session = viewModel.session(for: tabID)
         session.selectedAgent = agent
         session.hasLoadedPersistedState = true
-        let sessionID = try XCTUnwrap(viewModel.test_ensureSessionBoundToTab(session))
+        // Compaction owns an existing session, not the configuration and first save of a new one.
+        let sessionID = UUID()
+        _ = try XCTUnwrap(viewModel.test_installPersistentSessionBinding(
+            sessionID: sessionID, on: session, updateWorkspaceMetadata: true
+        ))
+        XCTAssertNotNil(session.operationAdmissionFailureMessage)
+        session.recordRestorationAuthoritative(.persistedPayloadApplied)
+        XCTAssertNil(session.operationAdmissionFailureMessage)
         return Fixture(
             viewModel: viewModel,
             manager: manager,
@@ -776,8 +803,7 @@ final class AgentSessionLinkACPCompactTransactionTests: XCTestCase {
         _ fixture: Fixture,
         waitForAdvertisement: Bool = true
     ) async throws -> ACPAgentSessionController {
-        let request = try XCTUnwrap(AgentModeRunService.makeACPRunRequest(
-            session: fixture.session,
+        let request = try XCTUnwrap(fixture.session.acpRunInput.makeRequest(
             workspacePath: fixture.workspacePath,
             attachments: [],
             runtimePermission: fixture.viewModel.providerBindingService.runtimePermission(
@@ -785,7 +811,7 @@ final class AgentSessionLinkACPCompactTransactionTests: XCTestCase {
                 profile: fixture.session.permissionProfile
             )
         ))
-        let controller = try ACPAgentSessionController(provider: fixture.provider, runRequest: request)
+        let controller = try ACPAgentSessionController(provider: fixture.provider, runRequest: request, allowsProviderProcessLaunchForTesting: true)
         liveControllers.append(controller)
         let bootstrap = try await controller.bootstrap()
         if waitForAdvertisement {
@@ -827,7 +853,7 @@ final class AgentSessionLinkACPCompactTransactionTests: XCTestCase {
             tabName: "ACP lane",
             isWindowClosing: false
         ))
-        return await fixture.viewModel.agentSessionLinkPerformCompact(
+        return await fixture.viewModel.linkExecutionRuntime.agentSessionLinkPerformCompact(
             to: candidate,
             request: request,
             liveness: { Self.liveLiveness },
@@ -837,7 +863,7 @@ final class AgentSessionLinkACPCompactTransactionTests: XCTestCase {
 
     /// A live ACP occupancy report, so the count starts out vouched.
     private func reportOccupancy(_ fixture: Fixture, used: Int, window: Int) {
-        _ = fixture.viewModel.ingestNonCodexUsageReport(
+        _ = fixture.viewModel.usageRuntime.ingestNonCodexUsageReport(
             promptTokens: nil,
             completionTokens: nil,
             contextUsedTokens: used,
@@ -849,13 +875,13 @@ final class AgentSessionLinkACPCompactTransactionTests: XCTestCase {
 
     func testSupportFollowsTheLiveAdvertisementForTheTargetsOwnProviderSession() async throws {
         let advertising = try makeFixture()
-        var support = await advertising.viewModel.agentSessionLinkCompactSupport(for: advertising.session)
+        var support = await advertising.viewModel.linkExecutionRuntime.agentSessionLinkCompactSupport(for: advertising.session)
         XCTAssertEqual(support, .noProviderSession)
         try await installLiveController(advertising)
-        support = await advertising.viewModel.agentSessionLinkCompactSupport(for: advertising.session)
+        support = await advertising.viewModel.linkExecutionRuntime.agentSessionLinkCompactSupport(for: advertising.session)
         XCTAssertEqual(support, .acpAdvertisedCommand)
         advertising.session.providerSessionID = "restored-older-session"
-        support = await advertising.viewModel.agentSessionLinkCompactSupport(for: advertising.session)
+        support = await advertising.viewModel.linkExecutionRuntime.agentSessionLinkCompactSupport(for: advertising.session)
         XCTAssertEqual(
             support,
             .notSupported,
@@ -864,12 +890,12 @@ final class AgentSessionLinkACPCompactTransactionTests: XCTestCase {
 
         let silent = try makeFixture(environment: ["ACP_ADVERTISE_COMMANDS": "review"])
         try await installLiveController(silent)
-        let silentSupport = await silent.viewModel.agentSessionLinkCompactSupport(for: silent.session)
+        let silentSupport = await silent.viewModel.linkExecutionRuntime.agentSessionLinkCompactSupport(for: silent.session)
         XCTAssertEqual(silentSupport, .notSupported)
 
         let relaunched = try makeFixture(agent: .devin, providerID: .devin)
         relaunched.session.providerSessionID = ACPCompactFixtures.sessionID
-        let relaunchedSupport = await relaunched.viewModel.agentSessionLinkCompactSupport(for: relaunched.session)
+        let relaunchedSupport = await relaunched.viewModel.linkExecutionRuntime.agentSessionLinkCompactSupport(for: relaunched.session)
         XCTAssertEqual(
             relaunchedSupport,
             .noProviderSession,
@@ -879,8 +905,22 @@ final class AgentSessionLinkACPCompactTransactionTests: XCTestCase {
 
         let openCode = try makeFixture(agent: .openCode, providerID: .openCode)
         try await installLiveController(openCode)
-        let openCodeSupport = await openCode.viewModel.agentSessionLinkCompactSupport(for: openCode.session)
+        let openCodeSupport = await openCode.viewModel.linkExecutionRuntime.agentSessionLinkCompactSupport(for: openCode.session)
         XCTAssertEqual(openCodeSupport, .notSupported)
+    }
+
+    func testDevinBootstrapAdvertisementBeforeNewResponseKeepsExistingCommandSupport() async throws {
+        let fixture = try makeFixture(agent: .devin, providerID: .devin, environment: [
+            "ACP_ADVERTISE_COMMANDS": "compact",
+            "ACP_ADVERTISE_BEFORE_NEW_RESPONSE": "1"
+        ])
+        let controller = try await installLiveController(fixture, waitForAdvertisement: false)
+        XCTAssertTrue(
+            controller.advertisesCommand("compact", inProviderSession: ACPCompactFixtures.sessionID),
+            "Bootstrap metadata precedes installed session identity; quiet ingress must not discard it"
+        )
+        let support = await fixture.viewModel.linkExecutionRuntime.agentSessionLinkCompactSupport(for: fixture.session)
+        XCTAssertEqual(support, .acpAdvertisedCommand)
     }
 
     /// Only a live provider session's *observed* command list can prove incapability. Everything
@@ -891,7 +931,7 @@ final class AgentSessionLinkACPCompactTransactionTests: XCTestCase {
         let dead = try makeFixture(agent: .devin, providerID: .devin)
         let deadController = try await installLiveController(dead)
         await deadController.shutdown()
-        let deadSupport = await dead.viewModel.agentSessionLinkCompactSupport(for: dead.session)
+        let deadSupport = await dead.viewModel.linkExecutionRuntime.agentSessionLinkCompactSupport(for: dead.session)
         XCTAssertEqual(
             deadSupport,
             .noProviderSession,
@@ -900,7 +940,7 @@ final class AgentSessionLinkACPCompactTransactionTests: XCTestCase {
 
         let silent = try makeFixture(agent: .devin, providerID: .devin, environment: [:])
         try await installLiveController(silent, waitForAdvertisement: false)
-        let silentSupport = await silent.viewModel.agentSessionLinkCompactSupport(for: silent.session)
+        let silentSupport = await silent.viewModel.linkExecutionRuntime.agentSessionLinkCompactSupport(for: silent.session)
         XCTAssertEqual(
             silentSupport,
             .noProviderSession,
@@ -1000,7 +1040,7 @@ final class AgentSessionLinkACPCompactTransactionTests: XCTestCase {
         XCTAssertNil(fixture.session.vouchedContextCount, "Invalidated at dispatch")
         XCTAssertEqual(fixture.session.vouchedContextWindow?.tokens, 1000, "The window is unchanged")
 
-        _ = fixture.viewModel.ingestNonCodexUsageReport(
+        _ = fixture.viewModel.usageRuntime.ingestNonCodexUsageReport(
             promptTokens: 850,
             completionTokens: nil,
             contextUsedTokens: nil,
@@ -1069,12 +1109,18 @@ final class AgentSessionLinkACPBackgroundCompactionSettleTests: XCTestCase {
     private func idleSession() -> AgentModeViewModel.TabSession {
         let session = AgentModeViewModel.TabSession(tabID: UUID())
         session.hasLoadedPersistedState = true
+        XCTAssertEqual(admission(session), .blocked(.targetLoading), "The load latch alone proves no binding")
+        session.installPersistentSessionBinding(
+            AgentPersistentSessionBindingIdentity(tabID: session.tabID, sessionID: UUID())
+        )
+        session.recordRestorationAuthoritative(.persistedPayloadApplied)
+        XCTAssertEqual(admission(session), .ready, "The settle tests require an otherwise sendable restored session")
         return session
     }
 
     private func admission(_ session: AgentModeViewModel.TabSession) -> AgentSessionLinkDeliveryReadiness.Decision {
         AgentSessionLinkDeliveryReadiness.evaluate(
-            snapshot: AgentModeViewModel.agentSessionLinkDeliveryReadinessSnapshot(
+            snapshot: AgentSessionLinkExecutionRuntime.agentSessionLinkDeliveryReadinessSnapshot(
                 session: session,
                 endpointMatchesGrant: true,
                 isClosing: false
@@ -1104,7 +1150,7 @@ final class AgentSessionLinkACPBackgroundCompactionSettleTests: XCTestCase {
         let session = idleSession()
         let target = candidate(tabID: session.tabID)
         XCTAssertEqual(admission(session), .ready)
-        XCTAssertTrue(AgentModeViewModel.agentSessionLinkPeriodicWakeSessionIsIdle(session))
+        XCTAssertTrue(AgentSessionLinkExecutionRuntime.agentSessionLinkPeriodicWakeSessionIsIdle(session))
 
         session.beginACPBackgroundCompactionSettle(duration: 60)
 
@@ -1115,7 +1161,7 @@ final class AgentSessionLinkACPBackgroundCompactionSettleTests: XCTestCase {
             "send, compact, and every parked when_sendable drain share this admission"
         )
         XCTAssertFalse(
-            AgentModeViewModel.agentSessionLinkPeriodicWakeSessionIsIdle(session),
+            AgentSessionLinkExecutionRuntime.agentSessionLinkPeriodicWakeSessionIsIdle(session),
             "A periodic wake would start the very turn that cancels the compaction"
         )
         let observed = AgentModeViewModel.observationSnapshot(for: session, candidate: target, subagentCounts: (0, 0))

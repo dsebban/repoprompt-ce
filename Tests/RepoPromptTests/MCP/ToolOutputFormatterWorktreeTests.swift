@@ -1,5 +1,6 @@
 import MCP
 @testable import RepoPromptApp
+import RepoPromptFileSystem
 import XCTest
 
 @MainActor
@@ -719,6 +720,117 @@ final class ToolOutputFormatterWorktreeTests: XCTestCase {
         XCTAssertFalse(text.contains("Skipped workspaces"))
     }
 
+    func testSessionAdminInventoryPreviewPreservesCountsCoverageAndStructuredRows() throws {
+        let cases: [(label: String, total: Int, returned: Int, totalComplete: Bool, historyComplete: Bool, endpointsComplete: Bool, truncated: Bool)] = [
+            ("complete selected records with incomplete endpoints", 97, 97, true, true, false, false),
+            ("incomplete zero", 0, 0, false, false, false, false),
+            ("row limit with complete coverage", 97, 1, true, true, true, true)
+        ]
+        for scenario in cases {
+            let rows: [Value] = (0 ..< scenario.returned).map { index in
+                .object([
+                    "session_id": .string("session-\(index)"),
+                    "name": .string(String(repeating: "Long session title 日本語 ", count: 16)),
+                    "state": .string("unknown")
+                ])
+            }
+            let value: Value = .object([
+                "result": .string("ok"),
+                "total": .int(scenario.total),
+                "total_complete": .bool(scenario.totalComplete),
+                "history_complete": .bool(scenario.historyComplete),
+                "endpoints_complete": .bool(scenario.endpointsComplete),
+                "truncated": .bool(scenario.truncated),
+                "sessions": .array(rows)
+            ])
+            let args: [String: Value] = ["op": .string("inventory")]
+            let text = try Self.onlyText(ToolOutputFormatter.buildContentBlocks(
+                toolName: "session_admin", args: args, result: value, emitResources: false
+            ))
+            // The observed provider failure retained only this preview of a 97-row response.
+            let preview = String(decoding: text.utf8.prefix(2000), as: UTF8.self)
+            XCTAssertTrue(preview.contains("\(scenario.total) matching session identities"), scenario.label)
+            XCTAssertTrue(preview.contains("\(scenario.returned) rows returned"), scenario.label)
+            XCTAssertTrue(preview.contains("total_complete=\(scenario.totalComplete)"), scenario.label)
+            XCTAssertTrue(preview.contains("history_complete=\(scenario.historyComplete)"), scenario.label)
+            XCTAssertTrue(preview.contains("endpoints_complete=\(scenario.endpointsComplete)"), scenario.label)
+            XCTAssertTrue(preview.contains("Row-limit truncated=\(scenario.truncated)"), scenario.label)
+            XCTAssertTrue(preview.contains("not the number of visible rows"), scenario.label)
+            XCTAssertEqual(preview.contains("does not prove an empty workspace"), !scenario.totalComplete, scenario.label)
+            XCTAssertEqual(preview.contains("row limit omitted matches"), scenario.truncated, scenario.label)
+
+            let jsonFence = try XCTUnwrap(text.range(of: "```json\n"), scenario.label)
+            let jsonStart = jsonFence.upperBound
+            let jsonEnd = try XCTUnwrap(text.range(of: "\n```", options: .backwards), scenario.label).lowerBound
+            let decoded = try JSONDecoder().decode(Value.self, from: Data(text[jsonStart ..< jsonEnd].utf8))
+            XCTAssertEqual(decoded, value, "The summary must preserve every structured row and coverage flag: \(scenario.label)")
+            let summary = text[..<jsonFence.lowerBound]
+            XCTAssertLessThan(summary.utf8.count, 2000, scenario.label)
+
+            let raw = try Self.onlyText(ToolOutputFormatter.buildContentBlocks(
+                toolName: "session_admin", args: args.merging(["_rawJSON": .bool(true)]) { _, new in new },
+                result: value, emitResources: false
+            ))
+            XCTAssertEqual(try JSONDecoder().decode(Value.self, from: Data(raw.utf8)), value, scenario.label)
+            XCTAssertEqual(String(text[jsonStart ..< jsonEnd]), raw, scenario.label)
+        }
+    }
+
+    func testSessionAdminNonInventoryResponseUsesCompactJSON() throws {
+        let value: Value = .object([
+            "result": .string("denied"),
+            "reason": .string("Review \n /tmp/example"),
+            "capabilities": .array([.string("observe"), .string("organize")])
+        ])
+        let text = try Self.onlyText(ToolOutputFormatter.buildContentBlocks(
+            toolName: "session_admin", args: ["op": .string("scope_status")], result: value, emitResources: false
+        ))
+
+        XCTAssertEqual(try JSONDecoder().decode(Value.self, from: Data(text.utf8)), value)
+        XCTAssertFalse(text.contains("\n"))
+    }
+
+    func testIncompleteHistoryScansNeverImplyAnEmptyWorkspace() throws {
+        for (scanTruncated, skipped) in [(true, [String]()), (false, ["stale index schema v2: 1"]), (false, [])] {
+            let incomplete = scanTruncated || !skipped.isEmpty
+            let list = HistoryListSessionsReply(
+                totalSessions: 0, truncated: false, sessionsScanned: 0,
+                scanTruncated: scanTruncated, scanDiagnostics: nil, totalsAreLowerBounds: nil,
+                skippedWorkspaces: skipped, sessions: []
+            )
+            let search = HistorySearchReply(
+                totalMatches: 0, truncated: false, scanTruncated: scanTruncated,
+                scanDiagnostics: nil, totalsAreLowerBounds: nil, sessionsScanned: 0,
+                skippedWorkspaces: skipped, results: []
+            )
+            let time = HistoryTimeReply(
+                totalSessions: 0, totalActiveDurationSeconds: 0, truncated: false, sessionsScanned: 0,
+                scanTruncated: scanTruncated, scanDiagnostics: nil, totalsAreLowerBounds: nil,
+                skippedWorkspaces: skipped, groups: []
+            )
+            for (op, reply) in [("list_sessions", HistoryToolReply.listSessions(list)), ("search", .search(search)), ("time", .time(time))] {
+                let value = try MCPHistoryToolProvider.encode(reply)
+                XCTAssertEqual(value.objectValue?["scan_complete"], incomplete ? .bool(false) : nil)
+                if incomplete {
+                    XCTAssertEqual(value.objectValue?["totals_are_lower_bounds"], .bool(true))
+                    XCTAssertTrue(try XCTUnwrap(value.objectValue?["scan_note"]?.stringValue).contains("No matches does not prove"))
+                } else {
+                    XCTAssertNil(value.objectValue?["scan_note"])
+                }
+                let text = try Self.onlyText(ToolOutputFormatter.formatHistory(args: ["op": .string(op)], value: value))
+                XCTAssertEqual(text.contains("Scan completeness"), incomplete, op)
+                if incomplete {
+                    XCTAssertTrue(text.contains("No matches does not establish"), op)
+                    XCTAssertFalse(text.contains("No matching sessions found"), op)
+                    XCTAssertFalse(text.contains("No matching turns found"), op)
+                    XCTAssertTrue(text.contains("⚠️"), op)
+                } else if op != "time" {
+                    XCTAssertTrue(text.contains("No matching"), op)
+                }
+            }
+        }
+    }
+
     func testHistoryFormatterShowsGetSessionWindow() throws {
         struct Entry: Encodable {
             let role = "assistant"
@@ -775,6 +887,57 @@ final class ToolOutputFormatterWorktreeTests: XCTestCase {
         XCTAssertTrue(text.contains("**Run IDs**: run-123"))
         XCTAssertTrue(text.contains("**Token usage** (`run-123`): input 120, output 30"))
         XCTAssertTrue(text.contains("**assistant** @ 2026-07-05T06:00:00Z: Candidate issue: missing smoke coverage"))
+    }
+
+    // MARK: - agent_run snapshot contract additions (#399 / #400)
+
+    func testAgentRunUnboundChildUnderBoundParentRendersStateAndWarning() throws {
+        let value: Value = .object([
+            "session_id": .string("child-1"),
+            "status": .string("running"),
+            "worktree_binding_state": .string("unbound"),
+            "worktree": .null,
+            "worktree_bindings": .array([]),
+            "parent_worktree_bound": .bool(true),
+            "worktree_binding_warning": .string("This child session is not bound to a worktree although its parent session is."),
+            "session": .object(["id": .string("child-1"), "name": .string("Probe"), "parent_session_id": .string("parent-1")])
+        ])
+        let text = try Self.onlyText(ToolOutputFormatter.formatAgentRun(args: ["op": .string("start")], value: value))
+        XCTAssertTrue(text.contains("- Worktree: **unbound**"), text)
+        XCTAssertTrue(text.contains("⚠️ Worktree binding: This child session is not bound to a worktree"), text)
+    }
+
+    func testAgentRunBoundOrUnknownStateDoesNotRenderUnboundLine() throws {
+        let unknown: Value = .object([
+            "session_id": .string("s"), "status": .string("running"),
+            "worktree_binding_state": .string("unknown"),
+            "session": .object(["id": .string("s"), "name": .null])
+        ])
+        let unknownText = try Self.onlyText(ToolOutputFormatter.formatAgentRun(args: ["op": .string("poll")], value: unknown))
+        XCTAssertFalse(unknownText.contains("Worktree:"), unknownText)
+
+        let bound: Value = .object([
+            "session_id": .string("s"), "status": .string("running"),
+            "worktree_binding_state": .string("bound"),
+            "worktree": .object(["worktree_id": .string("wt_1"), "branch": .string("task/x"), "worktree_root_path": .string("/tmp/x")]),
+            "session": .object(["id": .string("s"), "name": .null])
+        ])
+        let boundText = try Self.onlyText(ToolOutputFormatter.formatAgentRun(args: ["op": .string("poll")], value: bound))
+        XCTAssertTrue(boundText.contains("- Worktree: **task/x**"), boundText)
+        XCTAssertFalse(boundText.contains("**unbound**"), boundText)
+    }
+
+    func testAgentRunTruncatedAssistantTextRendersNoticeWithTranscriptHint() throws {
+        let value: Value = .object([
+            "session_id": .string("s"), "status": .string("completed"),
+            "assistant_text": .string("head of a long reply… [assistant_text truncated]"),
+            "assistant_text_truncated": .bool(true),
+            "assistant_text_characters": .int(123_456),
+            "session": .object(["id": .string("s"), "name": .null])
+        ])
+        let text = try Self.onlyText(ToolOutputFormatter.formatAgentRun(args: ["op": .string("wait")], value: value))
+        XCTAssertTrue(text.contains("**Output**"), text)
+        XCTAssertTrue(text.contains("assistant_text truncated of 123456 characters; use `agent_manage get_log`"), text)
     }
 
     private static func value(_ value: some Encodable) throws -> Value {
@@ -834,5 +997,152 @@ final class ToolOutputFormatterWorktreeTests: XCTestCase {
             case visualLabel = "visual_label"
             case visualColorHex = "visual_color_hex"
         }
+    }
+}
+
+// MARK: - agent_run snapshot truncation round-trip (#399, follow-up to #1598)
+
+/// Follow-up to #1598 (#399): the app's wait decoration decodes an already-published snapshot
+/// and publishes it again. That round-trip must keep `assistant_text`, its truncation flag, and
+/// the original character count stable, and suppressing the preview must drop all three.
+@MainActor
+final class AgentRunMCPSnapshotTruncationRoundTripTests: XCTestCase {
+    func testOversizedSingleWaitRedecorationKeepsTruncationMetadataAcrossRepeatedRoundTrips() async throws {
+        let service = Self.makeService()
+        let agentModeVM = Self.makeAgentModeViewModel()
+        let cases: [(label: String, text: String, characters: Int)] = [
+            ("ascii", String(repeating: "x", count: 160_000), 160_000),
+            ("byte-only", String(repeating: "👍🏽", count: 10000), 10000),
+            ("single grapheme", "e" + String(repeating: "\u{0301}", count: 40000), 1)
+        ]
+        for (label, text, characters) in cases {
+            var published = Self.snapshot(status: .completed, preview: text).asObject()
+            published["_meta"] = .object(["wait_result": .string("completed")])
+            let first = published
+            var current = Value.object(published)
+            for round in 1 ... 3 {
+                current = try await service.test_finalDecoratedSingleWaitValue(from: current, agentModeVM: agentModeVM)
+                let object = try XCTUnwrap(current.objectValue)
+                let context = "\(label) round \(round)"
+                XCTAssertEqual(object["_meta"]?.objectValue?["wait_result"], .string("completed"), context)
+                XCTAssertEqual(object["assistant_text"], first["assistant_text"], context)
+                XCTAssertTrue(
+                    object["assistant_text"]?.stringValue?.hasSuffix(AgentRunMCPSnapshot.assistantTextTruncationMarker) == true,
+                    context
+                )
+                XCTAssertEqual(object["assistant_text_truncated"], .bool(true), context)
+                XCTAssertEqual(object["assistant_text_characters"]?.intValue, characters, context)
+                XCTAssertLessThanOrEqual(
+                    object["assistant_text"]?.stringValue?.utf8.count ?? .max,
+                    AgentRunMCPSnapshot.assistantTextUTF8ByteLimit,
+                    context
+                )
+            }
+        }
+    }
+
+    func testDecodedSnapshotCarriesExplicitTruncationState() throws {
+        let service = Self.makeService()
+        let truncated = try service.test_decodeSnapshot(
+            from: .object(Self.snapshot(status: .completed, preview: String(repeating: "y", count: 40000)).asObject())
+        )
+        XCTAssertEqual(truncated.latestAssistantPreviewTotalCharacters, 40000)
+
+        let verbatim = try service.test_decodeSnapshot(
+            from: .object(Self.snapshot(status: .completed, preview: "Short reply.").asObject())
+        )
+        XCTAssertNil(verbatim.latestAssistantPreviewTotalCharacters)
+    }
+
+    func testSuppressedPreviewDropsTruncationMetadata() async throws {
+        let service = Self.makeService()
+        let running = Self.snapshot(status: .running, preview: String(repeating: "r", count: 40000))
+        var delivered = running.asObject()
+        delivered["_meta"] = .object([
+            "wake_reason": .string(AgentRunSessionStore.WakeReason.instructionDelivered.rawValue),
+            "wait_result": .string("woken")
+        ])
+        let finalized = try await service.test_finalDecoratedSingleWaitValue(
+            from: .object(delivered),
+            agentModeVM: Self.makeAgentModeViewModel()
+        )
+        let redecorated = try XCTUnwrap(finalized.objectValue)
+        Self.assertNoAssistantText(redecorated, "single wait suppression")
+        XCTAssertEqual(redecorated["_meta"]?.objectValue?["wait_result"], .string("woken"))
+
+        let interrupt = try XCTUnwrap(AgentRunMCPToolService.test_decoratedMultiWaitInterruptValue(
+            sessionIDs: [running.sessionID],
+            snapshots: [running],
+            pendingSessionIDs: [running.sessionID],
+            interruptedSessionID: running.sessionID
+        ).objectValue)
+        Self.assertNoAssistantText(interrupt, "multi-wait interrupt")
+        for entry in interrupt["snapshots"]?.arrayValue ?? [] {
+            try Self.assertNoAssistantText(XCTUnwrap(entry.objectValue), "multi-wait interrupt snapshot")
+        }
+    }
+
+    // MARK: - Helpers
+
+    private static func assertNoAssistantText(_ object: [String: Value], _ label: String) {
+        XCTAssertNil(object["assistant_text"], label)
+        XCTAssertNil(object["assistant_text_truncated"], label)
+        XCTAssertNil(object["assistant_text_characters"], label)
+    }
+
+    private static func snapshot(status: AgentRunMCPSnapshot.Status, preview: String) -> AgentRunMCPSnapshot {
+        AgentRunMCPSnapshot(
+            sessionID: UUID(),
+            runID: UUID(),
+            tabID: UUID(),
+            sessionName: "Child",
+            agentRaw: "claudeCode",
+            agentDisplayName: "Claude Code",
+            modelRaw: "sonnet",
+            reasoningEffortRaw: nil,
+            status: status,
+            statusText: nil,
+            latestAssistantPreview: preview,
+            interaction: nil,
+            transcriptItemCount: 3,
+            updatedAt: Date(timeIntervalSince1970: 1_700_000_000),
+            parentSessionID: nil,
+            failureReason: nil,
+            worktreeBindings: [],
+            activeWorktreeMerges: []
+        )
+    }
+
+    private static func makeAgentModeViewModel() -> AgentModeViewModel {
+        AgentModeViewModel(
+            testWindowID: -991,
+            testWorkspacePath: FileManager.default.currentDirectoryPath,
+            codexControllerFactory: { _, _, _, _, _, _ in
+                preconditionFailure("Truncation round-trip tests must not start a Codex session")
+            },
+            connectionPolicyInstaller: { _, _, _, _, _, _, _, _, _, _, _, _, _ in },
+            mcpServerEnabler: { true }
+        )
+    }
+
+    private static func makeService() -> AgentRunMCPToolService {
+        AgentRunMCPToolService(
+            toolName: MCPWindowToolName.agentRun,
+            captureRequestMetadata: {
+                MCPServerViewModel.RequestMetadata(
+                    connectionID: UUID(),
+                    clientName: "agent-run-truncation-round-trip-tests",
+                    windowID: 1
+                )
+            },
+            requireTargetWindow: { throw MCPError.internalError("not used by round-trip tests") },
+            resolveRequestedTabID: { _ in nil },
+            resolveSpawnParentSourceTabID: { _ in nil },
+            resolveSpawnParentSessionID: { _, _ in nil },
+            withHeartbeat: { _, _, _, _, operation in try await operation() },
+            startRun: { _, _, _, _, _, _, _, _, _, _, _, _, _ in
+                throw MCPError.internalError("startRun is not used by round-trip tests")
+            }
+        )
     }
 }

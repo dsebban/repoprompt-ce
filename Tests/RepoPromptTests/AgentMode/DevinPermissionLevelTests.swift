@@ -1,6 +1,10 @@
 import Foundation
+import RepoPromptACPProviders
+import RepoPromptAIContracts
+import RepoPromptDomainRuntime
 import RepoPromptProcess
 import RepoPromptSecureStorage
+import RepoPromptSettingsCore
 @_spi(TestSupport) @testable import RepoPromptApp
 import XCTest
 
@@ -8,7 +12,22 @@ import XCTest
 /// identity, the persisted store binding, the launch argument the provider emits, and the
 /// controller reuse key that forces a fresh process when the launch flag changes.
 final class DevinPermissionLevelTests: XCTestCase {
+    override func setUp() {
+        super.setUp()
+        GlobalSettingsStore.installApplicationModelIdentityPolicy()
+    }
+
     private typealias Level = DevinAgentToolPreferences.PermissionLevel
+
+    func testDefaultDiscoveryRefusesBeforeInstalledProviderSupportProbe() async {
+        // Exercise the real discovery runner, not a replacement controller factory.
+        let service = DevinModelDiscoveryService(isInstalled: { true })
+        let outcome = await service.discoverIfNeeded()
+        guard case let .failed(message) = outcome else {
+            return XCTFail("Default discovery must refuse before querying the installed provider")
+        }
+        XCTAssertTrue(message.hasPrefix("Provider process launch refused under XCTest."), message)
+    }
 
     // MARK: - PermissionLevel
 
@@ -59,22 +78,6 @@ final class DevinPermissionLevelTests: XCTestCase {
         XCTAssertEqual(Level.acceptEdits.launchArguments, ["--permission-mode", "accept-edits"])
         XCTAssertEqual(Level.smart.launchArguments, ["--permission-mode", "smart"])
         XCTAssertEqual(Level.fullApproval.launchArguments, ["--permission-mode", "dangerous"])
-    }
-
-    func testDevinClassifiesOnlyThoughtLevel() {
-        let provider = DevinACPAgentProvider(config: DevinAgentConfig())
-        XCTAssertTrue(provider.supportsParameterizedModelPicker)
-        let cases: [(configID: String, category: String?, kind: ACPModelParameterKind?)] = [
-            ("arbitrary_effort_id", " ThOuGhT_LeVeL ", .thinking),
-            ("thought_level", "model_config", nil),
-            ("speed", "model_config", nil),
-            ("speed", "speed", nil)
-        ]
-        for (configID, category, expectedKind) in cases {
-            XCTAssertEqual(provider.modelParameterKind(for: .init(
-                configID: configID, category: category, displayName: configID, choices: []
-            )), expectedKind)
-        }
     }
 
     func testOnlyFullApprovalIsAWarningLevel() {
@@ -228,8 +231,7 @@ final class DevinPermissionLevelTests: XCTestCase {
         session.selectedAgent = .devin
         let runtimePermission = AgentProviderRuntimePermissionBinding(acpLaunchPermissionMode: "smart")
 
-        let newRun = try XCTUnwrap(AgentModeRunService.makeACPRunRequest(
-            session: session,
+        let newRun = try XCTUnwrap(session.acpRunInput.makeRequest(
             workspacePath: "/tmp/workspace",
             attachments: [],
             runtimePermission: runtimePermission
@@ -238,8 +240,7 @@ final class DevinPermissionLevelTests: XCTestCase {
         XCTAssertNil(newRun.resumeSessionID)
 
         session.providerSessionID = "devin-session"
-        let followUp = try XCTUnwrap(AgentModeRunService.makeACPRunRequest(
-            session: session,
+        let followUp = try XCTUnwrap(session.acpRunInput.makeRequest(
             workspacePath: "/tmp/workspace",
             attachments: [],
             runtimePermission: runtimePermission
@@ -275,21 +276,6 @@ final class DevinPermissionLevelTests: XCTestCase {
         XCTAssertEqual(launch.arguments, ["--permission-mode", "accept-edits", "acp"])
     }
 
-    func testResolvedLaunchAlwaysHoldsTheBareACPSubcommand() throws {
-        // `makeLaunchConfiguration` prepends the permission flag to the resolver's argv, so
-        // the resolver must never emit a wrapper/shim invocation ahead of `acp`.
-        let directory = try makeTestDirectory(name: "DevinResolvedLaunchInvariant")
-        let executable = directory.appendingPathComponent("devin")
-        try "#!/bin/sh\nexit 0\n".write(to: executable, atomically: true, encoding: .utf8)
-        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
-
-        let resolved = try DevinACPLaunchResolver().resolvedLaunch(
-            for: DevinAgentConfig(commandName: executable.path)
-        )
-        XCTAssertEqual(resolved.arguments, ["acp"])
-        XCTAssertEqual((resolved.command as NSString).lastPathComponent, "devin")
-    }
-
     func testLaunchRejectsAnUnrecognizedPermissionMode() throws {
         let (provider, directory) = try makeProvider()
         XCTAssertThrowsError(
@@ -319,7 +305,9 @@ final class DevinPermissionLevelTests: XCTestCase {
         )
         let request = makeRequest(workspacePath: directory.path, launchPermissionMode: "auto")
 
-        let support = try await provider.support(for: request)
+        let support = try await ProviderProcessLaunchPolicy.$allowsLaunchForTesting.withValue(true) {
+            try await provider.support(for: request)
+        }
         XCTAssertEqual(support, .supported)
         let launch = try provider.makeLaunchConfiguration(for: request)
 
@@ -342,86 +330,6 @@ final class DevinPermissionLevelTests: XCTestCase {
         DevinIntegrationConfiguration.cleanupReportingFailures(artifact: cleanupArtifact)
     }
 
-    func testConcurrentProbeDoesNotInvalidateAResolvedBareCommandLaunch() async throws {
-        let directory = try makeTestDirectory(name: "DevinConcurrentBareCommandLaunch")
-        let executable = directory.appendingPathComponent("devin")
-        try "#!/bin/sh\necho 'Run as an ACP server over stdio'\n".write(
-            to: executable,
-            atomically: true,
-            encoding: .utf8
-        )
-        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
-        let gate = DevinProbeEnvironmentGate(environment: ["PATH": directory.path])
-        let resolver = DevinACPLaunchResolver(launchEnvironmentProvider: { _ in
-            await gate.nextEnvironment()
-        })
-        let config = DevinAgentConfig(commandName: "devin", includeRepoPromptMCPServer: false)
-
-        let initialSupport = try await resolver.probeSupport(for: config)
-        XCTAssertEqual(initialSupport, .supported)
-        let secondProbe = Task { try await resolver.probeSupport(for: config) }
-        await gate.waitForSecondCall()
-        let resolved = Result { try resolver.resolvedLaunch(for: config) }
-        await gate.releaseSecondCall()
-        let secondSupport = try await secondProbe.value
-        XCTAssertEqual(secondSupport, .supported)
-
-        XCTAssertEqual(
-            try resolved.get().command,
-            try ExecutableFileIdentity.captureForTrustedPathLaunch(atPath: executable.path).canonicalPath
-        )
-    }
-
-    func testRoutineInfoStderrIsHiddenWhileActionableOutputRemainsVisible() throws {
-        let (provider, _) = try makeProvider()
-
-        XCTAssertFalse(provider.shouldEmitStderrLine(
-            "2026-09-14T09:52:20.134260Z  INFO chisel: elapsed_since_main_ms=4 logging initialized"
-        ))
-        XCTAssertFalse(provider.shouldEmitStderrLine(
-            "2026-09-14T09:52:20Z INFO chisel: logging initialized"
-        ))
-        XCTAssertTrue(provider.shouldEmitStderrLine("2026-09-14T09:52:20Z ERROR chisel: startup failed"))
-        XCTAssertFalse(provider.shouldEmitStderrLine(
-            "2026-09-15T11:10:05.047288Z  WARN message_forest: MessageChain tree duplication: system prefix changed"
-        ))
-        XCTAssertFalse(provider.shouldEmitStderrLine(
-            "2026-09-17T09:10:27.520189Z  WARN windsurf_api_client::remote_config: remote config revalidation failed, keeping last-good value: error sending request for url (https://unleash.codeium.com/api/client/features): operation timed out"
-        ))
-        XCTAssertFalse(provider.shouldEmitStderrLine(
-            "2026-09-17T09:11:36Z WARN windsurf_api_client::remote_config: remote config revalidation failed, keeping last-good value: error decoding response body"
-        ))
-        XCTAssertTrue(provider.shouldEmitStderrLine("2026-09-14T09:52:20Z  WARN chisel: retrying"))
-        XCTAssertTrue(provider.shouldEmitStderrLine("permission denied while reading config"))
-    }
-
-    func testOracleOneShotArgumentsUseSelectedModelAndPromptFile() {
-        XCTAssertEqual(
-            DevinCLIProvider.test_arguments(
-                modelName: "claude-opus-4-6",
-                promptFilePath: "/tmp/prompt.md"
-            ),
-            [
-                "--model", "claude-opus-4-6",
-                "--respect-workspace-trust", "false",
-                "--permission-mode", "auto",
-                "--prompt-file", "/tmp/prompt.md",
-                "-p"
-            ]
-        )
-    }
-
-    func testOracleOneShotPromptRequestsOnePlainAnswerWithoutTools() {
-        let prompt = DevinCLIProvider.test_promptText(from: AIMessage(
-            systemPrompt: "Return Markdown.",
-            userMessage: "Summarize this."
-        ))
-
-        XCTAssertTrue(prompt.contains("Return Markdown."))
-        XCTAssertTrue(prompt.contains("Summarize this."))
-        XCTAssertTrue(prompt.contains("Do not use any tools"))
-    }
-
     func testOracleModelIdentityPreservesRawDevinModelID() {
         let model = AIModel.devinCustom(name: "anthropic/claude-opus-4.6")
 
@@ -432,8 +340,8 @@ final class DevinPermissionLevelTests: XCTestCase {
     }
 
     func testDevinPickersExposeOnlyAdvertisedModels() {
-        AgentACPModelRegistry.shared.test_reset(providerID: .devin)
-        addTeardownBlock { AgentACPModelRegistry.shared.test_reset(providerID: .devin) }
+        AgentModelCatalogRuntime.shared.acpRegistry.test_reset(providerID: .devin)
+        addTeardownBlock { AgentModelCatalogRuntime.shared.acpRegistry.test_reset(providerID: .devin) }
         let availability = AgentModelCatalog.AvailabilityContext(devinAvailable: true)
 
         XCTAssertTrue(AgentModelCatalog.options(for: .devin, availability: availability).isEmpty)
@@ -443,7 +351,7 @@ final class DevinPermissionLevelTests: XCTestCase {
             AgentModelOption(rawValue: "swe-2-high", displayName: "SWE-2 High", description: nil, isDefault: true),
             AgentModelOption(rawValue: "gpt-5-6-sol-medium", displayName: "GPT-5.6 Sol Medium Thinking", description: nil, isDefault: false)
         ]
-        AgentACPModelRegistry.shared.updateDiscoveredModels(
+        AgentModelCatalogRuntime.shared.acpRegistry.updateDiscoveredModels(
             ACPDiscoveredSessionModels(options: options, currentModelRaw: "swe-2-high"),
             for: .devin
         )
@@ -477,6 +385,51 @@ final class DevinPermissionLevelTests: XCTestCase {
                 workspacePath: "/tmp/workspace"
             ) is DevinACPHeadlessAgentProvider
         )
+    }
+
+    func testProviderCleanupUsesCanonicalArtifactOwnershipAndRemovesTheRealOverlay() async throws {
+        let directory = try makeTestDirectory(name: "DevinProviderCleanup")
+        let sourceRoot = directory.appendingPathComponent("xdg", isDirectory: true)
+        try FileManager.default.createDirectory(at: sourceRoot, withIntermediateDirectories: true)
+        let executable = directory.appendingPathComponent("devin")
+        try "#!/bin/sh\necho 'Run as an ACP server over stdio'\n".write(to: executable, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
+        let resolver = DevinACPLaunchResolver(launchEnvironmentProvider: { _ in
+            ACPLaunchEnvironment(environment: ["PATH": directory.path, "HOME": sourceRoot.path, "XDG_CONFIG_HOME": sourceRoot.path])
+        })
+        let provider = DevinACPAgentProvider(
+            config: DevinAgentConfig(commandName: executable.path, includeRepoPromptMCPServer: false),
+            launchResolver: resolver
+        )
+        let request = makeRequest(workspacePath: directory.path, launchPermissionMode: nil)
+        let support = try await ProviderProcessLaunchPolicy.$allowsLaunchForTesting.withValue(true) { try await provider.support(for: request) }
+        XCTAssertEqual(support, .supported)
+        let launch = try provider.makeLaunchConfiguration(for: request)
+        let overlayRoot = try XCTUnwrap(launch.environment["XDG_CONFIG_HOME"])
+        let artifact = try XCTUnwrap(launch.cleanupArtifact)
+        addTeardownBlock { try? FileManager.default.removeItem(atPath: overlayRoot) }
+        XCTAssertEqual(artifact.providerID, .devin)
+        XCTAssertEqual(artifact.kind, DevinIntegrationConfiguration.cleanupArtifactKind)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: overlayRoot + "/devin/mcp_config.json"))
+
+        func configuration(with candidate: ACPLaunchCleanupArtifact) -> ACPLaunchConfiguration {
+            ACPLaunchConfiguration(
+                providerID: launch.providerID, command: launch.command, arguments: launch.arguments,
+                environment: launch.environment, workingDirectory: launch.workingDirectory,
+                additionalPathHints: launch.additionalPathHints, enableDebugLogging: launch.enableDebugLogging,
+                cleanupArtifact: candidate, expectedExecutableIdentity: launch.expectedExecutableIdentity,
+                explicitEnvironmentKeys: launch.explicitEnvironmentKeys
+            )
+        }
+        for foreignArtifact in [
+            ACPLaunchCleanupArtifact(providerID: .cursor, id: artifact.id, kind: artifact.kind),
+            ACPLaunchCleanupArtifact(providerID: .devin, id: artifact.id, kind: artifact.kind + "-unrelated")
+        ] {
+            await provider.cleanupLaunchArtifacts(for: configuration(with: foreignArtifact))
+            XCTAssertTrue(FileManager.default.fileExists(atPath: overlayRoot), "Foreign artifacts must not authorize overlay removal")
+        }
+        await provider.cleanupLaunchArtifacts(for: launch)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: overlayRoot))
     }
 
     // MARK: - Controller reuse key
@@ -530,7 +483,8 @@ final class DevinPermissionLevelTests: XCTestCase {
         let first = Task { await service.discoverIfNeeded() }
         try await Task.sleep(for: .milliseconds(80))
         first.cancel()
-        _ = await first.value
+        let firstOutcome = await first.value
+        XCTAssertEqual(firstOutcome, .cancelled)
 
         let second = Task { await service.discoverIfNeeded() }
         try await Task.sleep(for: .milliseconds(80))
@@ -683,25 +637,183 @@ final class DevinPermissionLevelTests: XCTestCase {
                 providerFactory: { _ in
                     DevinACPAgentProvider(config: DevinAgentConfig(
                         commandName: executable.path,
-                        includeRepoPromptMCPServer: false
-                    ))
+                        includeRepoPromptMCPServer: true
+                    ), repoPromptMCPConfiguration: RepoPromptMCPServerConfiguration(command: "/usr/bin/true"))
                 }
             )
-            let shouldApprove = ["git", "git-input-update", "manage_selection", "corroborated"].contains(scenario)
             do {
-                let stream = try await provider.streamAgentMessage(AgentMessage(userMessage: "Discover"))
-                for try await _ in stream {}
-                XCTAssertTrue(shouldApprove, scenario)
+                try await ProviderProcessLaunchPolicy.$allowsLaunchForTesting.withValue(true) {
+                    let stream = try await provider.streamAgentMessage(AgentMessage(userMessage: "Discover"))
+                    for try await _ in stream {}
+                }
+                XCTFail("Unattested provider metadata must require approval: \(scenario)")
             } catch {
-                XCTAssertFalse(shouldApprove, "\(scenario): \(error)")
                 XCTAssertTrue(error.localizedDescription.contains("approval"), "\(scenario): \(error)")
             }
+            // Stream failure precedes child-process receipt; wait for the recorded wire
+            // response before disposal can terminate the fixture.
+            let responseRecorded = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+                guard let data = try? Data(contentsOf: record) else { return false }
+                return (try? JSONSerialization.jsonObject(with: data)) != nil
+            }, object: nil)
+            await fulfillment(of: [responseRecorded], timeout: 2)
             await provider.dispose()
-            if shouldApprove {
-                let response = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: record)) as? [String: String])
-                XCTAssertEqual(response["outcome"], "selected", scenario)
-                XCTAssertEqual(response["optionId"], "allow_once", scenario)
+            let response = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: record)) as? [String: String])
+            XCTAssertEqual(response, ["outcome": "selected", "optionId": "reject_once"], scenario)
+        }
+    }
+
+    func testSparseDevinRepoPromptPermissionRequiresExplicitAllowOnce() async throws {
+        let directory = try makeTestDirectory(name: "DevinSparsePermission")
+        let executable = directory.appendingPathComponent("devin")
+        let record = directory.appendingPathComponent("permission.json")
+        let script = #"""
+        #!/usr/bin/env python3
+        import json
+        import sys
+        if "--help" in sys.argv:
+            print("Run as an ACP server over stdio")
+            sys.exit(0)
+
+        record_path = r"\#(record.path)"
+
+        def send(message):
+            print(json.dumps({"jsonrpc": "2.0", **message}), flush=True)
+
+        prompt_id = None
+        for line in sys.stdin:
+            request = json.loads(line)
+            method = request.get("method")
+            if method == "initialize":
+                send({"id": request["id"], "result": {"agentCapabilities": {}, "authMethods": []}})
+            elif method == "session/new":
+                send({"id": request["id"], "result": {"sessionId": "test-session"}})
+            elif method == "session/prompt":
+                prompt_id = request["id"]
+                send({"method": "session/update", "params": {"sessionId": "test-session", "update": {
+                    "sessionUpdate": "tool_call", "toolCallId": "tool-1", "title": "Calling get_file_tree from RepoPromptCE",
+                    "kind": "read", "rawInput": {"type": "roots"},
+                    "_meta": {"cognition.ai/toolName": "mcp__RepoPromptCE__get_file_tree"}
+                }}})
+                send({"id": "permission-1", "method": "session/request_permission", "params": {
+                    "sessionId": "test-session", "toolCall": {"toolCallId": "tool-1"},
+                    "options": [
+                        {"optionId": "ALLOW_ONCE", "kind": "allow_once", "name": "Alias"},
+                        {"optionId": "allow_always", "kind": "allow_always", "name": "Always"},
+                        {"optionId": "allow_once", "kind": "allow_once", "name": "Allow"}
+                    ]
+                }})
+            elif request.get("id") == "permission-1":
+                with open(record_path, "w", encoding="utf-8") as output:
+                    json.dump(request.get("result"), output)
+                send({"id": prompt_id, "result": {"stopReason": "end_turn"}})
+        """#
+        try script.write(to: executable, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
+        let provider = DevinACPAgentProvider(
+            config: DevinAgentConfig(commandName: executable.path, includeRepoPromptMCPServer: true),
+            repoPromptMCPConfiguration: RepoPromptMCPServerConfiguration(command: "/usr/bin/true")
+        )
+        let request = makeRequest(workspacePath: directory.path, launchPermissionMode: nil)
+        let controller = try ACPAgentSessionController(
+            provider: provider, runRequest: request, allowsProviderProcessLaunchForTesting: true
+        )
+        do {
+            _ = try await controller.bootstrap()
+            let events = await controller.events
+            let consumer = Task { () -> Bool in
+                for await event in events {
+                    if case let .approvalRequested(approval) = event {
+                        await controller.respondToPermissionRequest(id: approval.requestID.displayValue, decision: .accept)
+                        return true
+                    }
+                }
+                return false
             }
+            try await controller.prompt(AgentMessage(userMessage: "Read roots"), request: request)
+            await controller.shutdown()
+            let approvalRequested = await consumer.value
+            XCTAssertTrue(approvalRequested, "Injected server configuration and cached metadata do not authenticate invocation identity")
+        } catch {
+            await controller.shutdown()
+            throw error
+        }
+        let response = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: record)) as? [String: Any])
+        let outcome = try XCTUnwrap(response["outcome"] as? [String: Any])
+        XCTAssertEqual(outcome["outcome"] as? String, "selected")
+        XCTAssertEqual(outcome["optionId"] as? String, "allow_once")
+    }
+
+    func testExplicitDevinPermissionUsesExactIDsOrCancels() async throws {
+        for (options, decision, expectedID) in [
+            (#"[{"optionId":"ALLOW_ONCE","kind":"allow_once"},{"optionId":"allow_session","kind":"allow_always"}]"#, AgentApprovalDecision.accept, nil),
+            (#"[{"optionId":"ALLOW_SESSION","kind":"allow_always"},{"optionId":"allow_once","kind":"allow_once"}]"#, .acceptForSession, "allow_once"),
+            (#"[{"optionId":"allow_session","kind":"allow_always"},{"optionId":"allow_once","kind":"allow_once"}]"#, .acceptForSession, "allow_session")
+        ] {
+            let directory = try makeTestDirectory(name: "DevinExactPermission")
+            let executable = directory.appendingPathComponent("devin")
+            let record = directory.appendingPathComponent("response.json")
+            let script = #"""
+            #!/usr/bin/env python3
+            import json
+            import sys
+            if "--help" in sys.argv:
+                print("Run as an ACP server over stdio")
+                sys.exit(0)
+            def send(message):
+                print(json.dumps({"jsonrpc": "2.0", **message}), flush=True)
+            prompt_id = None
+            for line in sys.stdin:
+                request = json.loads(line)
+                method = request.get("method")
+                if method == "initialize":
+                    send({"id": request["id"], "result": {"agentCapabilities": {}, "authMethods": []}})
+                elif method == "session/new":
+                    send({"id": request["id"], "result": {"sessionId": "test-session"}})
+                elif method == "session/prompt":
+                    prompt_id = request["id"]
+                    send({"method": "session/update", "params": {"sessionId": "test-session", "update": {
+                        "sessionUpdate": "tool_call", "toolCallId": "tool-1", "title": "Shell command", "kind": "execute"
+                    }}})
+                    send({"id": "permission-1", "method": "session/request_permission", "params": {
+                        "sessionId": "test-session", "toolCall": {"toolCallId": "tool-1"},
+                        "options": json.loads(r'\#(options)')
+                    }})
+                elif request.get("id") == "permission-1":
+                    with open(r"\#(record.path)", "w", encoding="utf-8") as output:
+                        json.dump(request["result"]["outcome"], output)
+                    send({"id": prompt_id, "result": {"stopReason": "end_turn"}})
+            """#
+            try script.write(to: executable, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
+            let request = makeRequest(workspacePath: directory.path, launchPermissionMode: nil)
+            let controller = try ACPAgentSessionController(
+                provider: DevinACPAgentProvider(config: DevinAgentConfig(
+                    commandName: executable.path,
+                    includeRepoPromptMCPServer: false
+                )),
+                runRequest: request,
+                allowsProviderProcessLaunchForTesting: true
+            )
+            do {
+                _ = try await controller.bootstrap()
+                let events = await controller.events
+                let prompt = Task { try await controller.prompt(AgentMessage(userMessage: "Run"), request: request) }
+                for await event in events {
+                    if case let .approvalRequested(approval) = event {
+                        await controller.respondToPermissionRequest(id: approval.requestID.displayValue, decision: decision)
+                        break
+                    }
+                }
+                try await prompt.value
+                await controller.shutdown()
+            } catch {
+                await controller.shutdown()
+                throw error
+            }
+            let response = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: record)) as? [String: String])
+            XCTAssertEqual(response["outcome"], expectedID == nil ? "cancelled" : "selected")
+            XCTAssertEqual(response["optionId"], expectedID)
         }
     }
 
@@ -736,43 +848,12 @@ final class DevinPermissionLevelTests: XCTestCase {
     }
 }
 
-private actor DevinProbeEnvironmentGate {
-    private let environment: [String: String]
-    private var callCount = 0
-    private var secondCallWaiters: [CheckedContinuation<Void, Never>] = []
-    private var releaseSecondCallContinuation: CheckedContinuation<Void, Never>?
-
-    init(environment: [String: String]) {
-        self.environment = environment
-    }
-
-    func nextEnvironment() async -> ACPLaunchEnvironment {
-        callCount += 1
-        if callCount == 2 {
-            let waiters = secondCallWaiters
-            secondCallWaiters.removeAll()
-            waiters.forEach { $0.resume() }
-            await withCheckedContinuation { continuation in
-                releaseSecondCallContinuation = continuation
-            }
-        }
-        return ACPLaunchEnvironment(environment: environment)
-    }
-
-    func waitForSecondCall() async {
-        guard callCount < 2 else { return }
-        await withCheckedContinuation { continuation in
-            secondCallWaiters.append(continuation)
-        }
-    }
-
-    func releaseSecondCall() {
-        releaseSecondCallContinuation?.resume()
-        releaseSecondCallContinuation = nil
-    }
-}
-
 final class DevinIntegrationConfigurationTests: XCTestCase {
+    override func setUp() {
+        super.setUp()
+        GlobalSettingsStore.installApplicationModelIdentityPolicy()
+    }
+
     func testOverlayPreservesXDGEntriesAndDevinWritesThroughCleanup() throws {
         let sourceRoot = try makeTestDirectory(name: "DevinIntegrationSource")
         let devinSource = sourceRoot.appendingPathComponent("devin", isDirectory: true)

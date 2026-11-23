@@ -1,6 +1,9 @@
 import Foundation
 import OSLog
+import RepoPromptDomainRuntime
 import RepoPromptFoundation
+import RepoPromptSettingsCore
+import RepoPromptWorkspaceContext
 
 struct WorkspaceDuplicateGroupSummary: Identifiable, Equatable {
     struct DuplicateWorkspaceRow: Identifiable, Equatable {
@@ -207,6 +210,10 @@ struct ComposeTabState: Codable, Identifiable, Equatable {
     var isPinned: Bool
     /// Explicit order among pinned Agent sessions. nil preserves legacy activity sorting.
     var pinnedOrder: Int?
+    /// Optional sidebar group label for this tab's Agent session. nil means ungrouped.
+    var sidebarGroup: String?
+    /// Order of `sidebarGroup` among the workspace's groups, mirrored on every tab in the group.
+    var sidebarGroupOrder: Int?
     var activeChatSessionID: UUID?
     var activeAgentSessionID: UUID?
 
@@ -220,12 +227,24 @@ struct ComposeTabState: Codable, Identifiable, Equatable {
     /// Active Context Builder tab config. Encodes/decodes under the legacy JSON key `discover`.
     var contextBuilder: ContextBuilderTabConfig
 
+    /// Matches empty, chat-placeholder and T-number titles eligible for automatic naming.
+    var hasDefaultName: Bool {
+        if ChatSession.isPlaceholderName(name) { return true }
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 2 else { return false }
+        let prefix = trimmed.prefix(1)
+        guard prefix == "T" || prefix == "t" else { return false }
+        return Int(trimmed.dropFirst()) != nil
+    }
+
     init(
         id: UUID = UUID(),
         name: String = "T1",
         lastModified: Date = Date(),
         isPinned: Bool = false,
         pinnedOrder: Int? = nil,
+        sidebarGroup: String? = nil,
+        sidebarGroupOrder: Int? = nil,
         activeChatSessionID: UUID? = nil,
         activeAgentSessionID: UUID? = nil,
         selection: StoredSelection = .init(),
@@ -241,6 +260,8 @@ struct ComposeTabState: Codable, Identifiable, Equatable {
         self.lastModified = lastModified
         self.isPinned = isPinned
         self.pinnedOrder = pinnedOrder
+        self.sidebarGroup = sidebarGroup
+        self.sidebarGroupOrder = sidebarGroupOrder
         self.activeChatSessionID = activeChatSessionID
         self.activeAgentSessionID = activeAgentSessionID
         self.selection = selection
@@ -259,6 +280,11 @@ struct ComposeTabState: Codable, Identifiable, Equatable {
         lastModified = try c.decodeIfPresent(Date.self, forKey: .lastModified) ?? WorkspaceDecodeSynthesis.mark(Date())
         isPinned = try c.decodeIfPresent(Bool.self, forKey: .isPinned) ?? false
         pinnedOrder = try? c.decode(Int.self, forKey: .pinnedOrder)
+        // Additive and optional like `pinnedOrder`: absent, malformed, or invalid names (empty,
+        // multi-line, over-long) decode as ungrouped; valid names are trimmed like the ops write them.
+        sidebarGroup = (try? c.decode(String.self, forKey: .sidebarGroup))
+            .flatMap(DomainAgentSessionSidebarGroup.normalizedName)
+        sidebarGroupOrder = sidebarGroup == nil ? nil : try? c.decode(Int.self, forKey: .sidebarGroupOrder)
         activeChatSessionID = try c.decodeIfPresent(UUID.self, forKey: .activeChatSessionID)
         activeAgentSessionID = try c.decodeIfPresent(UUID.self, forKey: .activeAgentSessionID)
         selection = (try? c.decodeIfPresent(StoredSelection.self, forKey: .selection)) ?? .init()
@@ -277,6 +303,8 @@ struct ComposeTabState: Codable, Identifiable, Equatable {
         try c.encode(lastModified, forKey: .lastModified)
         try c.encode(isPinned, forKey: .isPinned)
         try c.encodeIfPresent(pinnedOrder, forKey: .pinnedOrder)
+        try c.encodeIfPresent(sidebarGroup, forKey: .sidebarGroup)
+        try c.encodeIfPresent(sidebarGroupOrder, forKey: .sidebarGroupOrder)
         try c.encodeIfPresent(activeChatSessionID, forKey: .activeChatSessionID)
         try c.encodeIfPresent(activeAgentSessionID, forKey: .activeAgentSessionID)
         try c.encode(selection, forKey: .selection)
@@ -294,6 +322,8 @@ struct ComposeTabState: Codable, Identifiable, Equatable {
         case lastModified
         case isPinned
         case pinnedOrder
+        case sidebarGroup
+        case sidebarGroupOrder
         case activeChatSessionID
         case activeAgentSessionID
         case selection
@@ -359,14 +389,73 @@ struct WorkspaceModel: Codable, Identifiable, Equatable {
     /// compose-tab invariant normalization once. Excluded from CodingKeys/Equatable.
     var normalizationRequiresSave: Bool
 
+    /// Transient decode-time count of compose tabs that could not be decoded and were dropped
+    /// (at least 1 when the whole `composeTabs` value was unreadable). Excluded from
+    /// CodingKeys/Equatable. Loaders use it to preserve the original document bytes before any
+    /// writer can replace them with this lossy value, and to skip automatic write-backs (#335).
+    var composeTabsDroppedDuringDecode: Int
+
+    var composeTabsDecodeWasLossy: Bool {
+        composeTabsDroppedDuringDecode > 0
+    }
+
     private static let decodeLogger = Logger(subsystem: "com.repoprompt.workspace", category: "decode")
     private static var composeTabsDecodeWarningEmitted = false
 
-    private static func logComposeTabsDecodeFailure(error: Error, workspaceID: UUID) {
+    private static func logComposeTabsDecodeFailure(error: Error, workspaceID: UUID, droppedCount: Int, keptCount: Int) {
         guard !composeTabsDecodeWarningEmitted else { return }
         composeTabsDecodeWarningEmitted = true
-        let message = "Failed to decode composeTabs for workspace \(workspaceID.uuidString); falling back to empty array. Error: \(error.localizedDescription)"
+        let message = "Failed to decode \(droppedCount) composeTabs entr\(droppedCount == 1 ? "y" : "ies") for workspace \(workspaceID.uuidString); kept \(keptCount). Error: \(error.localizedDescription)"
         decodeLogger.error("\(message, privacy: .public)")
+    }
+
+    /// Consumes one unkeyed element without interpreting it, so an unreadable tab can be skipped.
+    private struct SkippedComposeTabPayload: Decodable {
+        init(from decoder: Decoder) throws {}
+    }
+
+    /// Decodes compose tabs one at a time so a single stale or malformed tab cannot collapse the
+    /// whole array (and, through normalization, the workspace into a fresh `T1`).
+    private static func decodeComposeTabs(
+        from c: KeyedDecodingContainer<CodingKeys>,
+        workspaceID: UUID
+    ) -> (tabs: [ComposeTabState], droppedCount: Int) {
+        guard c.contains(.composeTabs), (try? c.decodeNil(forKey: .composeTabs)) == false else {
+            return ([], 0)
+        }
+        var container: UnkeyedDecodingContainer
+        do {
+            container = try c.nestedUnkeyedContainer(forKey: .composeTabs)
+        } catch {
+            logComposeTabsDecodeFailure(error: error, workspaceID: workspaceID, droppedCount: 1, keptCount: 0)
+            return ([], 1)
+        }
+
+        var tabs: [ComposeTabState] = []
+        var droppedCount = 0
+        var firstError: Error?
+        while !container.isAtEnd {
+            do {
+                try tabs.append(container.decode(ComposeTabState.self))
+            } catch {
+                droppedCount += 1
+                if firstError == nil { firstError = error }
+                // A failed decode leaves the cursor on the element; consume it to move on. If the
+                // cursor still cannot advance, stop rather than loop forever.
+                let indexBeforeSkip = container.currentIndex
+                _ = try? container.decode(SkippedComposeTabPayload.self)
+                if container.currentIndex == indexBeforeSkip { break }
+            }
+        }
+        if let firstError {
+            logComposeTabsDecodeFailure(
+                error: firstError,
+                workspaceID: workspaceID,
+                droppedCount: droppedCount,
+                keptCount: tabs.count
+            )
+        }
+        return (tabs, droppedCount)
     }
 
     /// Default init used by code
@@ -421,6 +510,7 @@ struct WorkspaceModel: Codable, Identifiable, Equatable {
         self.activeComposeTabID = activeComposeTabID
         self.stashedTabs = stashedTabs
         normalizationRequiresSave = false
+        composeTabsDroppedDuringDecode = 0
         normalizeComposeTabInvariants()
         normalizationRequiresSave = false
     }
@@ -453,14 +543,20 @@ struct WorkspaceModel: Codable, Identifiable, Equatable {
         copyPresetId = (try? c.decode(UUID.self, forKey: .copyPresetId))
         copyCustomizations = (try? c.decode(CopyCustomizations.self, forKey: .copyCustomizations))
         chatPresetId = (try? c.decode(UUID.self, forKey: .chatPresetId))
-        do {
-            composeTabs = try c.decodeIfPresent([ComposeTabState].self, forKey: .composeTabs) ?? []
-        } catch {
-            Self.logComposeTabsDecodeFailure(error: error, workspaceID: id)
-            composeTabs = []
-        }
+        let decodedComposeTabs = Self.decodeComposeTabs(from: c, workspaceID: id)
+        composeTabs = decodedComposeTabs.tabs
+        composeTabsDroppedDuringDecode = decodedComposeTabs.droppedCount
         activeComposeTabID = (try? c.decode(UUID.self, forKey: .activeComposeTabID))
-        stashedTabs = (try? c.decode([StashedTab].self, forKey: .stashedTabs)) ?? []
+        if let decodedStash = try? c.decode([StashedTab].self, forKey: .stashedTabs) {
+            stashedTabs = decodedStash
+        } else {
+            stashedTabs = []
+            // An unreadable stash is replaced by `[]` on the next save just like an unreadable
+            // compose tab, so it counts as a lossy decode (#335).
+            if c.contains(.stashedTabs), (try? c.decodeNil(forKey: .stashedTabs)) != true {
+                composeTabsDroppedDuringDecode += 1
+            }
+        }
         normalizationRequiresSave = false
         normalizeComposeTabInvariants()
     }
@@ -552,16 +648,7 @@ extension WorkspaceModel {
     /// Legacy managed scratch roots are grouped for presentation only. No document is migrated
     /// or deleted from this heuristic, and an explicit library choice always takes precedence.
     var isTemporaryWorkspace: Bool {
-        if isEphemeral { return true }
-        if let isSavedWorkspace { return !isSavedWorkspace }
-        return !repoPaths.isEmpty && repoPaths.allSatisfy { rawPath in
-            let path = URL(fileURLWithPath: (rawPath as NSString).expandingTildeInPath).standardizedFileURL.path
-            let components = URL(fileURLWithPath: path).pathComponents
-            return path.hasPrefix("/tmp/") || path.hasPrefix("/private/tmp/")
-                || path.hasPrefix(FileManager.default.temporaryDirectory.standardizedFileURL.path + "/")
-                || components.contains(".repoprompt-worktrees")
-                || zip(components, components.dropFirst()).contains { $0 == ".codex" && $1 == "worktrees" }
-        }
+        WorkspaceLibraryClassification.isTemporary(isEphemeral: isEphemeral, isSavedWorkspace: isSavedWorkspace, repoPaths: repoPaths)
     }
 
     /// Indicates whether this workspace should not be persisted to disk

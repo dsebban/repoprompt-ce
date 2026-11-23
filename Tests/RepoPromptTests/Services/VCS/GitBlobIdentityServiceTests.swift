@@ -1,6 +1,8 @@
 import Darwin
 import Foundation
 @testable import RepoPromptApp
+import RepoPromptVCS
+@testable import RepoPromptWorkspaceContext
 import XCTest
 
 final class GitBlobIdentityServiceTests: XCTestCase {

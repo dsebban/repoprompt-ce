@@ -1,6 +1,9 @@
 import Foundation
+import RepoPromptAIContracts
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
+import RepoPromptSettingsCore
+@testable import RepoPromptWorkspaceContext
 import XCTest
 
 final class ContextBuilderOracleGroupStateTests: XCTestCase {
@@ -295,10 +298,12 @@ final class ContextBuilderOracleGroupStateTests: XCTestCase {
         composition.apiSettingsViewModel.isOpenAIKeyValid = true
 
         let marker = "CONTEXT BUILDER CAPTURED PROMPT"
+        let guidance = "  Read both answers.\nState every unresolved disagreement.  "
         let chatPreset = ChatPreset(name: "Captured Plan", mode: .plan)
         let profile = AgentModelsSettingsProfile(
             planningModelRaw: AIModel.gpt54Mini.rawValue,
-            additionalOracleModelRaws: [AIModel.gpt54Mini.rawValue]
+            additionalOracleModelRaws: [AIModel.gpt54Mini.rawValue],
+            oracleReconciliationGuidance: guidance
         )
         let execution = try OracleExecutionResolver(
             resolveModel: AIModel.fromModelName,
@@ -379,6 +384,7 @@ final class ContextBuilderOracleGroupStateTests: XCTestCase {
         groupIDForCleanup = reply.oracleGroup?.result.groupID
 
         XCTAssertEqual(reply.oracleGroup?.result.oracleCount, 2)
+        XCTAssertEqual(reply.toMCPValue().objectValue?["oracle_reconciliation_guidance"]?.stringValue, guidance)
         XCTAssertEqual(capturedMessages.count, 2)
         XCTAssertTrue(capturedMessages.allSatisfy { $0.systemPrompt == marker })
     }

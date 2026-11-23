@@ -35,6 +35,15 @@ enum UpdateChannel: String, CaseIterable, Identifiable {
         }
     }
 
+    var historyRepository: TipHistoryRepository? {
+        guard self == .tip else { return nil }
+        return TipHistoryRepository(feedURL: URL(string: feedURLString))
+    }
+
+    var historyCatalogURL: URL? {
+        historyRepository?.headURL
+    }
+
     static func load(defaults: UserDefaults = .standard) -> UpdateChannel {
         guard let rawValue = defaults.string(forKey: userDefaultsKey),
               let channel = UpdateChannel(rawValue: rawValue)
@@ -49,7 +58,18 @@ enum UpdateChannel: String, CaseIterable, Identifiable {
     }
 }
 
+@MainActor
 final class SparkleUpdateFeedDelegate: NSObject, SPUUpdaterDelegate {
+    var postponeInstallation: ((@escaping () -> Void) -> Bool)?
+
+    func updater(
+        _ updater: SPUUpdater,
+        shouldPostponeRelaunchForUpdate item: SUAppcastItem,
+        untilInvokingBlock installHandler: @escaping () -> Void
+    ) -> Bool {
+        postponeInstallation?(installHandler) ?? false
+    }
+
     func feedURLString(for updater: SPUUpdater) -> String? {
         UpdateChannel.load().feedURLString
     }

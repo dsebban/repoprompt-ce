@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptCodexProvider
 import RepoPromptProcess
 
 /// Singleton actor that manages the cache of broken Codex MCP servers.
@@ -27,43 +28,16 @@ enum CodexProviderHelpers {
     /// These flows should not share transport/process state across chat, health checks,
     /// and model polling because failures become sticky across otherwise unrelated work.
     static func makeOwnedNonAgentAppServerClient(
-        launchSnapshot: CodexRuntimeAuthority.LaunchSnapshot? = nil
+        launchSnapshot: CodexRuntimeAuthority.LaunchSnapshot? = nil,
+        optOutNotificationMethods: [String] = []
     ) -> CodexAppServerClient {
         CodexAppServerClient(
-            launchSnapshot: launchSnapshot ?? CodexRuntimeAuthority.currentLaunchSnapshot()
+            launchSnapshot: launchSnapshot ?? CodexRuntimeAuthority.currentLaunchSnapshot(),
+            optOutNotificationMethods: optOutNotificationMethods
         )
     }
 
-    struct CodexExecutableResolution: Equatable {
-        enum Status: Equatable {
-            case available
-            case bundledRuntimeUnavailable
-            case externalOverrideInvalid
-            case externalOverrideIncompatible
-            case unsupportedArchitecture
-        }
-
-        let commandName: String
-        let resolvedCommand: String
-        let status: Status
-        let runtime: CodexRuntimeAuthority.Runtime?
-        let userMessage: String
-        let debugMessage: String
-
-        var environmentOverrides: [String: String] {
-            runtime?.statePaths.environment ?? [:]
-        }
-
-        var displayDescription: String? {
-            guard let runtime else { return nil }
-            return switch runtime.source {
-            case let .bundled(target):
-                "Bundled Codex \(runtime.version) (\(target))"
-            case .externalOverride:
-                "Local Codex \(runtime.version) (\(runtime.executableURL.lastPathComponent))"
-            }
-        }
-    }
+    typealias CodexExecutableResolution = CodexProviderExecutableResolution
 
     struct CodexRuntimeSettingsPreflight: Equatable {
         let bundledResolution: CodexExecutableResolution
@@ -141,13 +115,17 @@ enum CodexProviderHelpers {
             inheritedEnvironment: inheritedEnvironment,
             shellEnvironmentProvider: shellEnvironmentProvider
         )
+        // Detached work does not inherit task locals. Carry only this explicit fixture permit.
+        let allowsFixtureProcess = ProviderProcessLaunchPolicy.allowsLaunchForTesting
         let resolution = await Task.detached(priority: .utility) {
-            resolveCodexExecutable(
-                commandName: commandName,
-                environment: environment,
-                additionalPathHints: additionalPathHints,
-                launchSnapshot: launchSnapshot
-            )
+            ProviderProcessLaunchPolicy.$allowsLaunchForTesting.withValue(allowsFixtureProcess) {
+                resolveCodexExecutable(
+                    commandName: commandName,
+                    environment: environment,
+                    additionalPathHints: additionalPathHints,
+                    launchSnapshot: launchSnapshot
+                )
+            }
         }.value
         logPreflightResolution(
             resolution,
@@ -172,16 +150,19 @@ enum CodexProviderHelpers {
         )
         let activeSelection = injectedActiveSelection ?? CodexRuntimePreferences.activeSelection
         let pendingSelection = injectedPendingSelection ?? CodexRuntimePreferences.selection()
+        let allowsFixtureProcess = ProviderProcessLaunchPolicy.allowsLaunchForTesting
         let preflight = await Task.detached(priority: .utility) {
-            CodexRuntimeSettingsPreflight(
-                bundledResolution: resolveCodexExecutable(environment: environment, selection: .bundled),
-                activeResolution: resolveCodexExecutable(environment: environment, selection: activeSelection),
-                pendingResolution: resolveCodexExecutable(environment: environment, selection: pendingSelection),
-                ignoredLegacyEnvironmentOverride: CodexRuntimeAuthority.ignoredLegacyEnvironmentOverride(
-                    environment: environment,
-                    selection: activeSelection
+            ProviderProcessLaunchPolicy.$allowsLaunchForTesting.withValue(allowsFixtureProcess) {
+                CodexRuntimeSettingsPreflight(
+                    bundledResolution: resolveCodexExecutable(environment: environment, selection: .bundled),
+                    activeResolution: resolveCodexExecutable(environment: environment, selection: activeSelection),
+                    pendingResolution: resolveCodexExecutable(environment: environment, selection: pendingSelection),
+                    ignoredLegacyEnvironmentOverride: CodexRuntimeAuthority.ignoredLegacyEnvironmentOverride(
+                        environment: environment,
+                        selection: activeSelection
+                    )
                 )
-            )
+            }
         }.value
         logPreflightResolution(
             preflight.pendingResolution,
@@ -209,7 +190,7 @@ enum CodexProviderHelpers {
         } else {
             await ProcessEnvironmentBuilder.build(request)
         }
-        return environmentResult.environment
+        return await ProviderEnvironmentFiltering.filter(environmentResult.environment, for: .codexExec)
     }
 
     private static func logPreflightResolution(

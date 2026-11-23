@@ -1,4 +1,25 @@
 import Foundation
+import RepoPromptAIContracts
+import RepoPromptSettingsCore
+
+/// Present-but-unreadable delivery evidence must never become legacy resend authority.
+enum AgentProviderSwitchDelivery: String, Codable, Equatable {
+    case ready
+    case sending
+
+    init(from decoder: Decoder) throws {
+        let value = try? decoder.singleValueContainer().decode(String.self)
+        self = value.flatMap(Self.init(rawValue:)) ?? .sending
+    }
+}
+
+extension KeyedDecodingContainer {
+    /// Also used by the synthesized lightweight header decoder. Only an absent key is legacy.
+    func decodeIfPresent(_ type: AgentProviderSwitchDelivery.Type, forKey key: Key) throws -> AgentProviderSwitchDelivery? {
+        guard contains(key) else { return nil }
+        return (try? decode(type, forKey: key)) ?? .sending
+    }
+}
 
 // MARK: - Agent Session Error
 
@@ -9,6 +30,7 @@ enum AgentSessionError: Error, LocalizedError {
     case loadFailed(Error)
     case noActiveWorkspace
     case invalidHandoffCutoff
+    case handoffExecutionLocationUnavailable(String)
 
     var localizedDescription: String {
         switch self {
@@ -24,6 +46,8 @@ enum AgentSessionError: Error, LocalizedError {
             "No active workspace for agent session"
         case .invalidHandoffCutoff:
             "The selected handoff point is no longer available in this session transcript."
+        case let .handoffExecutionLocationUnavailable(reason):
+            "Handoff did not open a new chat because it could not keep this conversation's worktree execution location. \(reason)"
         }
     }
 
@@ -38,6 +62,8 @@ struct AgentTokenUsagePersist: Codable, Equatable {
     let promptTokens: Int
     let completionTokens: Int
     let contextUsedTokens: Int?
+    /// A zero-cost boundary record: older occupancy cannot describe the compacted context.
+    let contextCompacted: Bool
     let estimatedUserInputTokens: Int
     let estimatedToolInputTokens: Int
     let estimatedToolOutputTokens: Int
@@ -49,6 +75,7 @@ struct AgentTokenUsagePersist: Codable, Equatable {
         promptTokens: Int,
         completionTokens: Int,
         contextUsedTokens: Int? = nil,
+        contextCompacted: Bool = false,
         estimatedUserInputTokens: Int = 0,
         estimatedToolInputTokens: Int = 0,
         estimatedToolOutputTokens: Int = 0,
@@ -58,6 +85,7 @@ struct AgentTokenUsagePersist: Codable, Equatable {
         self.turnID = turnID
         self.promptTokens = max(0, promptTokens)
         self.completionTokens = max(0, completionTokens)
+        self.contextCompacted = contextCompacted
         if let contextUsedTokens {
             let normalized = max(0, contextUsedTokens)
             self.contextUsedTokens = normalized > 0 ? normalized : nil
@@ -95,6 +123,7 @@ struct AgentTokenUsagePersist: Codable, Equatable {
         case promptTokens
         case completionTokens
         case contextUsedTokens
+        case contextCompacted
         case estimatedUserInputTokens
         case estimatedToolInputTokens
         case estimatedToolOutputTokens
@@ -107,6 +136,7 @@ struct AgentTokenUsagePersist: Codable, Equatable {
         turnID = try container.decodeIfPresent(UUID.self, forKey: .turnID)
         promptTokens = try max(0, container.decode(Int.self, forKey: .promptTokens))
         completionTokens = try max(0, container.decode(Int.self, forKey: .completionTokens))
+        contextCompacted = try container.decodeIfPresent(Bool.self, forKey: .contextCompacted) ?? false
         if let decodedContext = try container.decodeIfPresent(Int.self, forKey: .contextUsedTokens) {
             let normalized = max(0, decodedContext)
             contextUsedTokens = normalized > 0 ? normalized : nil
@@ -126,6 +156,7 @@ struct AgentTokenUsagePersist: Codable, Equatable {
         try container.encode(promptTokens, forKey: .promptTokens)
         try container.encode(completionTokens, forKey: .completionTokens)
         try container.encodeIfPresent(contextUsedTokens, forKey: .contextUsedTokens)
+        if contextCompacted { try container.encode(true, forKey: .contextCompacted) }
         try container.encode(estimatedUserInputTokens, forKey: .estimatedUserInputTokens)
         try container.encode(estimatedToolInputTokens, forKey: .estimatedToolInputTokens)
         try container.encode(estimatedToolOutputTokens, forKey: .estimatedToolOutputTokens)
@@ -135,9 +166,28 @@ struct AgentTokenUsagePersist: Codable, Equatable {
 
 // MARK: - Agent Session
 
+/// A model's own context capacity, scoped to the provider and model it was reported for, so a
+/// value from another model never bounds or sizes this one.
+struct AgentContextWindowCapacity: Codable, Equatable {
+    var tokens: Int
+    var agentRaw: String
+    /// The base model without its effort suffix (see `modelKey(forRaw:)`): effort does not change capacity.
+    var modelRaw: String
+
+    /// The identity a capacity is stored under: the base model, or the default model when none is named.
+    static func modelKey(forRaw raw: String?) -> String {
+        ClaudeModelSpecifier(raw: raw).baseModel ?? AgentModel.defaultModel.rawValue
+    }
+}
+
 /// Persisted agent mode session containing the chat transcript and configuration
 struct AgentSession: Codable, Identifiable {
     // 9 adds the granular observer-session Auto-wake target UUID set.
+    //
+    // Organizational placement (`organizationalParentID`, `delegationScopeID`) is additive and
+    // `decodeIfPresent` *without* a bump, matching the metadata index: a bump would make this build
+    // rewrite every older session file on load and would not stop an older build from dropping the
+    // fields on its own re-save. An older file decodes with no placement (spawn provenance applies).
     static let currentSerializationVersion = 9
     static let legacyUnversionedSerializationVersion = 0
 
@@ -171,7 +221,7 @@ struct AgentSession: Codable, Identifiable {
     /// Model used for this session (e.g., "sonnet", "opus", "codexMedium")
     var agentModel: String?
 
-    /// User-selected reasoning effort (Codex-only)
+    /// User-selected effort for this conversation (Codex or Claude-compatible providers).
     var agentReasoningEffort: String?
 
     /// Explicit provider-advertised ACP model parameters, stored independently from the base model.
@@ -179,6 +229,14 @@ struct AgentSession: Codable, Identifiable {
 
     /// State of the last run
     var lastRunState: String?
+
+    /// Workflow applied to the first accepted run. The identity is write-once.
+    var originWorkflowID: String?
+    var originWorkflowDisplayName: String?
+
+    /// Start time of the most recently accepted run. This is durable and is not
+    /// the transient elapsed-timer value used while a run is active.
+    var lastRunStartedAt: Date?
 
     /// Provider-specific resumable session identifier (e.g., Claude CLI session_id)
     /// Used to resume conversations with --resume instead of replaying history
@@ -213,6 +271,8 @@ struct AgentSession: Codable, Identifiable {
     /// Codex native session identifiers (v2 thread and rollout path)
     var codexConversationID: String?
     var codexRolloutPath: String?
+    /// How the Codex conversation's base instructions were chosen; nil when unknown.
+    var codexInstructionMode: CodexThreadInstructionMode?
 
     /// Codex native session metadata
     var codexModel: String?
@@ -221,12 +281,25 @@ struct AgentSession: Codable, Identifiable {
     var codexLastTotalTokens: Int?
     var codexTotalTotalTokens: Int?
     var codexMcpSessionKey: String?
+    /// The model's own context capacity, before any Claude auto-compact cap. `codexContextWindow`
+    /// keeps the effective window; this is the validation ceiling for the provider and model it names.
+    var contextWindowCapacity: AgentContextWindowCapacity?
+    var claudeWakeCompactionSpentConversation: String?
 
     /// Parent session ID for thread nesting (child sessions spawned from another session)
     var parentSessionID: UUID?
 
     /// Immutable creation provenance for an overseer-created top-level lane.
     var createdByOverseerSessionID: UUID?
+
+    /// Mutable organizational tree placement (delegation-scope `.tree` membership, re-parenting).
+    ///
+    /// Distinct from spawn provenance, which stays write-once: `nil` means "follow spawn provenance"
+    /// (`parentSessionID`, then `createdByOverseerSessionID`). Only scope administration writes it.
+    var organizationalParentID: UUID?
+
+    /// The delegation scope this session was created under, when one was live at creation.
+    var delegationScopeID: UUID?
 
     /// Whether this session was originally created by an MCP client (vs the user in the UI).
     /// Used to scope cleanup operations to MCP-originated sessions only.
@@ -242,10 +315,19 @@ struct AgentSession: Codable, Identifiable {
 
     /// Pending handoff payload (injected into the provider-facing text on the destination tab's
     /// first user send, then cleared). Persisted so it survives close/reopen.
+    var pendingHandoffProviderSwitchDelivery: AgentProviderSwitchDelivery?
     var pendingHandoffPayload: String?
+    var pendingHandoffAwaitsLocalClaudeOverflowInput: Bool?
     var pendingHandoffCreatedAt: Date?
     var pendingHandoffSourceItemID: UUID?
     var pendingHandoffDefersProviderLockUntilSend: Bool
+    /// A non-nil marker blocks every provider send until the user closes this incomplete fork.
+    /// Kept in the session payload so saving, reopening, and restarting cannot silently choose the
+    /// primary checkout when inherited worktree preparation did not complete.
+    var pendingHandoffExecutionLocationFailure: String?
+
+    static let incompleteHandoffExecutionLocationMessage =
+        "This fork did not finish preparing its worktree. Close this partial chat and create a new fork from the source after its worktree is ready."
 
     /// Optional recovery data. A decoded attempt is never authority to resume provider work.
     var selfCompactState: AgentSelfCompactState?
@@ -272,6 +354,9 @@ struct AgentSession: Codable, Identifiable {
         agentReasoningEffort: String? = nil,
         acpModelParameterSelections: [ACPModelParameterSelection] = [],
         lastRunState: String? = nil,
+        originWorkflowID: String? = nil,
+        originWorkflowDisplayName: String? = nil,
+        lastRunStartedAt: Date? = nil,
         providerSessionID: String? = nil,
         providerCleanupHandle: ProviderConversationCleanupHandle? = nil,
         autoEditEnabled: Bool = true,
@@ -285,18 +370,26 @@ struct AgentSession: Codable, Identifiable {
         automationTurnAudit: [AgentAutomationTurnAudit] = [],
         codexConversationID: String? = nil,
         codexRolloutPath: String? = nil,
+        codexInstructionMode: CodexThreadInstructionMode? = nil,
         codexModel: String? = nil,
         codexReasoningEffort: String? = nil,
         codexContextWindow: Int? = nil,
         codexLastTotalTokens: Int? = nil,
         codexTotalTotalTokens: Int? = nil,
         codexMcpSessionKey: String? = nil,
+        contextWindowCapacity: AgentContextWindowCapacity? = nil,
+        claudeWakeCompactionSpentConversation: String? = nil,
         parentSessionID: UUID? = nil,
         createdByOverseerSessionID: UUID? = nil,
+        organizationalParentID: UUID? = nil,
+        delegationScopeID: UUID? = nil,
+        pendingHandoffProviderSwitchDelivery: AgentProviderSwitchDelivery? = nil,
         pendingHandoffPayload: String? = nil,
+        pendingHandoffAwaitsLocalClaudeOverflowInput: Bool? = nil,
         pendingHandoffCreatedAt: Date? = nil,
         pendingHandoffSourceItemID: UUID? = nil,
         pendingHandoffDefersProviderLockUntilSend: Bool = false,
+        pendingHandoffExecutionLocationFailure: String? = nil,
         selfCompactState: AgentSelfCompactState? = nil,
         isMCPOriginated: Bool = false,
         worktreeBindings: [AgentSessionWorktreeBinding] = [],
@@ -319,6 +412,9 @@ struct AgentSession: Codable, Identifiable {
         self.agentReasoningEffort = agentReasoningEffort
         self.acpModelParameterSelections = ACPModelParameterSelection.normalized(acpModelParameterSelections)
         self.lastRunState = lastRunState
+        self.originWorkflowID = originWorkflowID
+        self.originWorkflowDisplayName = originWorkflowDisplayName
+        self.lastRunStartedAt = lastRunStartedAt
         self.providerSessionID = providerSessionID
         self.providerCleanupHandle = providerCleanupHandle
         self.autoEditEnabled = autoEditEnabled
@@ -332,18 +428,26 @@ struct AgentSession: Codable, Identifiable {
         self.automationTurnAudit = AgentAutomationTurnAudit.retain(automationTurnAudit)
         self.codexConversationID = codexConversationID
         self.codexRolloutPath = codexRolloutPath
+        self.codexInstructionMode = codexInstructionMode
         self.codexModel = codexModel
         self.codexReasoningEffort = codexReasoningEffort
         self.codexContextWindow = codexContextWindow
         self.codexLastTotalTokens = codexLastTotalTokens
         self.codexTotalTotalTokens = codexTotalTotalTokens
         self.codexMcpSessionKey = codexMcpSessionKey
+        self.contextWindowCapacity = contextWindowCapacity
+        self.claudeWakeCompactionSpentConversation = claudeWakeCompactionSpentConversation
         self.parentSessionID = parentSessionID
         self.createdByOverseerSessionID = createdByOverseerSessionID
+        self.organizationalParentID = organizationalParentID
+        self.delegationScopeID = delegationScopeID
+        self.pendingHandoffProviderSwitchDelivery = pendingHandoffProviderSwitchDelivery
         self.pendingHandoffPayload = pendingHandoffPayload
+        self.pendingHandoffAwaitsLocalClaudeOverflowInput = pendingHandoffAwaitsLocalClaudeOverflowInput
         self.pendingHandoffCreatedAt = pendingHandoffCreatedAt
         self.pendingHandoffSourceItemID = pendingHandoffSourceItemID
         self.pendingHandoffDefersProviderLockUntilSend = pendingHandoffDefersProviderLockUntilSend
+        self.pendingHandoffExecutionLocationFailure = pendingHandoffExecutionLocationFailure
         self.selfCompactState = selfCompactState
         self.isMCPOriginated = isMCPOriginated
         self.worktreeBindings = worktreeBindings
@@ -368,6 +472,9 @@ struct AgentSession: Codable, Identifiable {
         case agentReasoningEffort
         case acpModelParameterSelections
         case lastRunState
+        case originWorkflowID
+        case originWorkflowDisplayName
+        case lastRunStartedAt
         case providerSessionID
         case providerCleanupHandle
         case autoEditEnabled
@@ -381,18 +488,26 @@ struct AgentSession: Codable, Identifiable {
         case automationTurnAudit
         case codexConversationID
         case codexRolloutPath
+        case codexInstructionMode
         case codexModel
         case codexReasoningEffort
         case codexContextWindow
         case codexLastTotalTokens
         case codexTotalTotalTokens
         case codexMcpSessionKey
+        case contextWindowCapacity
+        case claudeWakeCompactionSpentConversation
         case parentSessionID
         case createdByOverseerSessionID
+        case organizationalParentID
+        case delegationScopeID
+        case pendingHandoffProviderSwitchDelivery
         case pendingHandoffPayload
+        case pendingHandoffAwaitsLocalClaudeOverflowInput
         case pendingHandoffCreatedAt
         case pendingHandoffSourceItemID
         case pendingHandoffDefersProviderLockUntilSend
+        case pendingHandoffExecutionLocationFailure
         case selfCompactState
         case isMCPOriginated
         case worktreeBindings
@@ -422,47 +537,59 @@ struct AgentSession: Codable, Identifiable {
             container.decodeIfPresent([ACPModelParameterSelection].self, forKey: .acpModelParameterSelections) ?? []
         )
         lastRunState = try container.decodeIfPresent(String.self, forKey: .lastRunState)
+        originWorkflowID = try container.decodeIfPresent(String.self, forKey: .originWorkflowID)
+        originWorkflowDisplayName = try container.decodeIfPresent(String.self, forKey: .originWorkflowDisplayName)
+        lastRunStartedAt = try container.decodeIfPresent(Date.self, forKey: .lastRunStartedAt)
         providerSessionID = try container.decodeIfPresent(String.self, forKey: .providerSessionID)
         providerCleanupHandle = try container.decodeIfPresent(ProviderConversationCleanupHandle.self, forKey: .providerCleanupHandle)
         autoEditEnabled = try container.decode(Bool.self, forKey: .autoEditEnabled)
         // Additive and `decodeIfPresent`: every session written before version 8 decodes as off.
         // Fresh live sessions now start on, but restore deliberately preserves this legacy value.
-        autoWakeOnOversightUpdates = try container.decodeIfPresent(
-            Bool.self,
-            forKey: .autoWakeOnOversightUpdates
-        ) ?? false
-        agentSessionLinkAutoWakeTargetSessionIDs = try container.decodeIfPresent(
-            Set<UUID>.self,
-            forKey: .agentSessionLinkAutoWakeTargetSessionIDs
-        ) ?? []
-        routineWakeIntervalEnabled = try container.decodeIfPresent(Bool.self, forKey: .routineWakeIntervalEnabled) ?? false
-        routineWakeIntervalSeconds = try AgentSessionLinkRoutineWakeInterval.normalized(
-            container.decodeIfPresent(Int.self, forKey: .routineWakeIntervalSeconds)
-                ?? AgentSessionLinkRoutineWakeInterval.defaultSeconds
-        )
-        periodicIdleWakeEnabled = try container.decodeIfPresent(Bool.self, forKey: .periodicIdleWakeEnabled) ?? false
-        periodicIdleWakeIntervalSeconds = try AgentSessionLinkPeriodicWakeInterval.normalized(
-            container.decodeIfPresent(Int.self, forKey: .periodicIdleWakeIntervalSeconds)
-                ?? AgentSessionLinkPeriodicWakeInterval.defaultSeconds
-        )
+        let wakePreferences = try AgentSessionWakePreferences(from: decoder)
+        autoWakeOnOversightUpdates = wakePreferences.autoWakeOnOversightUpdates
+        agentSessionLinkAutoWakeTargetSessionIDs = wakePreferences.agentSessionLinkAutoWakeTargetSessionIDs
+        routineWakeIntervalEnabled = wakePreferences.routineWakeIntervalEnabled
+        routineWakeIntervalSeconds = wakePreferences.routineWakeIntervalSeconds
+        periodicIdleWakeEnabled = wakePreferences.periodicIdleWakeEnabled
+        periodicIdleWakeIntervalSeconds = wakePreferences.periodicIdleWakeIntervalSeconds
         providerTokenUsageByTurn = try container.decodeIfPresent([AgentTokenUsagePersist].self, forKey: .providerTokenUsageByTurn) ?? []
         automationTurnAudit = try AgentAutomationTurnAudit.retain(
             container.decodeIfPresent([AgentAutomationTurnAudit].self, forKey: .automationTurnAudit) ?? []
         )
         codexConversationID = try container.decodeIfPresent(String.self, forKey: .codexConversationID)
         codexRolloutPath = try container.decodeIfPresent(String.self, forKey: .codexRolloutPath)
+        // Lenient: an unrecognized mode is treated as unknown rather than failing the session.
+        let rawInstructionMode: String? = try? container.decodeIfPresent(String.self, forKey: .codexInstructionMode)
+        codexInstructionMode = rawInstructionMode.flatMap(CodexThreadInstructionMode.init(rawValue:))
         codexModel = try container.decodeIfPresent(String.self, forKey: .codexModel)
         codexReasoningEffort = try container.decodeIfPresent(String.self, forKey: .codexReasoningEffort)
         codexContextWindow = try container.decodeIfPresent(Int.self, forKey: .codexContextWindow)
         codexLastTotalTokens = try container.decodeIfPresent(Int.self, forKey: .codexLastTotalTokens)
         codexTotalTotalTokens = try container.decodeIfPresent(Int.self, forKey: .codexTotalTotalTokens)
         codexMcpSessionKey = try container.decodeIfPresent(String.self, forKey: .codexMcpSessionKey)
+        contextWindowCapacity = try? container.decodeIfPresent(AgentContextWindowCapacity.self, forKey: .contextWindowCapacity)
+        claudeWakeCompactionSpentConversation = try? container.decodeIfPresent(String.self, forKey: .claudeWakeCompactionSpentConversation)
         parentSessionID = try container.decodeIfPresent(UUID.self, forKey: .parentSessionID)
         createdByOverseerSessionID = try container.decodeIfPresent(UUID.self, forKey: .createdByOverseerSessionID)
+        organizationalParentID = try container.decodeIfPresent(UUID.self, forKey: .organizationalParentID)
+        delegationScopeID = try container.decodeIfPresent(UUID.self, forKey: .delegationScopeID)
+        pendingHandoffProviderSwitchDelivery = try container.decodeIfPresent(AgentProviderSwitchDelivery.self, forKey: .pendingHandoffProviderSwitchDelivery)
         pendingHandoffPayload = try container.decodeIfPresent(String.self, forKey: .pendingHandoffPayload)
+        pendingHandoffAwaitsLocalClaudeOverflowInput = try container.decodeIfPresent(Bool.self, forKey: .pendingHandoffAwaitsLocalClaudeOverflowInput)
         pendingHandoffCreatedAt = try container.decodeIfPresent(Date.self, forKey: .pendingHandoffCreatedAt)
         pendingHandoffSourceItemID = try container.decodeIfPresent(UUID.self, forKey: .pendingHandoffSourceItemID)
         pendingHandoffDefersProviderLockUntilSend = try container.decodeIfPresent(Bool.self, forKey: .pendingHandoffDefersProviderLockUntilSend) ?? false
+        if container.contains(.pendingHandoffExecutionLocationFailure),
+           try !container.decodeNil(forKey: .pendingHandoffExecutionLocationFailure)
+        {
+            // Unknown/future marker shapes and malformed values are still evidence of incomplete
+            // execution preparation. Decode them as blocked, never as an ordinary unbound session.
+            let reason = try? container.decode(String.self, forKey: .pendingHandoffExecutionLocationFailure)
+            pendingHandoffExecutionLocationFailure = reason?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+                ? reason : Self.incompleteHandoffExecutionLocationMessage
+        } else {
+            pendingHandoffExecutionLocationFailure = nil
+        }
         if container.contains(.selfCompactState), try !(container.decodeNil(forKey: .selfCompactState)) {
             do {
                 var restored = try container.decode(AgentSelfCompactState.self, forKey: .selfCompactState)
@@ -616,6 +743,48 @@ extension AgentSession {
                 policy: .canonical,
                 compact: false
             )
+        )
+    }
+}
+
+/// Shared additive wake-preference decoding for durable payloads and metadata indexes.
+/// Missing legacy fields remain off even though fresh live sessions may default on.
+struct AgentSessionWakePreferences: Decodable {
+    let autoWakeOnOversightUpdates: Bool
+    let agentSessionLinkAutoWakeTargetSessionIDs: Set<UUID>
+    let routineWakeIntervalEnabled: Bool
+    let routineWakeIntervalSeconds: Int
+    let periodicIdleWakeEnabled: Bool
+    let periodicIdleWakeIntervalSeconds: Int
+
+    private enum CodingKeys: String, CodingKey {
+        case autoWakeOnOversightUpdates
+        case agentSessionLinkAutoWakeTargetSessionIDs
+        case routineWakeIntervalEnabled
+        case routineWakeIntervalSeconds
+        case periodicIdleWakeEnabled
+        case periodicIdleWakeIntervalSeconds
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        autoWakeOnOversightUpdates = try container.decodeIfPresent(
+            Bool.self,
+            forKey: .autoWakeOnOversightUpdates
+        ) ?? false
+        agentSessionLinkAutoWakeTargetSessionIDs = try container.decodeIfPresent(
+            Set<UUID>.self,
+            forKey: .agentSessionLinkAutoWakeTargetSessionIDs
+        ) ?? []
+        routineWakeIntervalEnabled = try container.decodeIfPresent(Bool.self, forKey: .routineWakeIntervalEnabled) ?? false
+        routineWakeIntervalSeconds = try AgentSessionLinkRoutineWakeInterval.normalized(
+            container.decodeIfPresent(Int.self, forKey: .routineWakeIntervalSeconds)
+                ?? AgentSessionLinkRoutineWakeInterval.defaultSeconds
+        )
+        periodicIdleWakeEnabled = try container.decodeIfPresent(Bool.self, forKey: .periodicIdleWakeEnabled) ?? false
+        periodicIdleWakeIntervalSeconds = try AgentSessionLinkPeriodicWakeInterval.normalized(
+            container.decodeIfPresent(Int.self, forKey: .periodicIdleWakeIntervalSeconds)
+                ?? AgentSessionLinkPeriodicWakeInterval.defaultSeconds
         )
     }
 }

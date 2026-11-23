@@ -1,4 +1,6 @@
 import Foundation
+import RepoPromptAIContracts
+import RepoPromptSettingsCore
 import SwiftUI
 
 // MARK: - Settings Managing Protocol

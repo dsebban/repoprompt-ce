@@ -1,5 +1,7 @@
 import Foundation
 import MCP
+import RepoPromptAIContracts
+import RepoPromptDomainRuntime
 
 @MainActor
 enum AgentExternalMCPRunStarter {
@@ -8,8 +10,8 @@ enum AgentExternalMCPRunStarter {
         let delivery: AgentModeViewModel.MCPInstructionDispatch
     }
 
-    typealias RequestMetadata = MCPServerViewModel.RequestMetadata
-    typealias BindCurrentRequestToTab = (_ tabID: UUID, _ metadata: RequestMetadata) async throws -> Void
+    typealias RequestMetadata = MCPRequestMetadata
+    typealias BindCurrentRequestToTab = (_ tabID: UUID, _ metadata: MCPRequestMetadata, _ startExpiry: AgentRunStartExpiry?) async throws -> Void
     typealias DispatchInstruction = @MainActor (
         _ sessionID: UUID,
         _ tabID: UUID,
@@ -43,7 +45,7 @@ enum AgentExternalMCPRunStarter {
     static func startPreservingCallerBinding(
         target: AgentModeViewModel.MCPSessionTarget,
         message: String,
-        metadata: RequestMetadata,
+        metadata: MCPRequestMetadata,
         agentModeVM: AgentModeViewModel,
         agentRaw: String?,
         modelRaw: String?,
@@ -53,7 +55,10 @@ enum AgentExternalMCPRunStarter {
         expectedParentSessionID: UUID? = nil,
         oracleReviewSource: AgentRunOracleReviewSource? = nil,
         preserveRoutedInitialEffort: Bool = false,
-        dispatchInstruction: DispatchInstruction? = nil
+        dispatchInstruction: DispatchInstruction? = nil,
+        startExpiry: AgentRunStartExpiry? = nil,
+        remoteAttachments: [AgentFileAttachment]? = nil,
+        workspaceAuthority: AgentModeViewModel.MCPWorkspaceTargetAuthority? = nil
     ) async throws -> StartOutcome {
         try await startWithBindingDisposition(
             target: target,
@@ -69,14 +74,17 @@ enum AgentExternalMCPRunStarter {
             expectedParentSessionID: expectedParentSessionID,
             oracleReviewSource: oracleReviewSource,
             preserveRoutedInitialEffort: preserveRoutedInitialEffort,
-            dispatchInstruction: dispatchInstruction
+            dispatchInstruction: dispatchInstruction,
+            startExpiry: startExpiry,
+            remoteAttachments: remoteAttachments,
+            workspaceAuthority: workspaceAuthority
         )
     }
 
     static func startApplyingRequestBindingPolicy(
         target: AgentModeViewModel.MCPSessionTarget,
         message: String,
-        metadata: RequestMetadata,
+        metadata: MCPRequestMetadata,
         bindCurrentRequestToTab: @escaping BindCurrentRequestToTab,
         agentModeVM: AgentModeViewModel,
         agentRaw: String?,
@@ -87,7 +95,8 @@ enum AgentExternalMCPRunStarter {
         expectedParentSessionID: UUID? = nil,
         oracleReviewSource: AgentRunOracleReviewSource? = nil,
         preserveRoutedInitialEffort: Bool = false,
-        dispatchInstruction: DispatchInstruction? = nil
+        dispatchInstruction: DispatchInstruction? = nil,
+        startExpiry: AgentRunStartExpiry? = nil
     ) async throws -> StartOutcome {
         try await startWithBindingDisposition(
             target: target,
@@ -103,14 +112,15 @@ enum AgentExternalMCPRunStarter {
             expectedParentSessionID: expectedParentSessionID,
             oracleReviewSource: oracleReviewSource,
             preserveRoutedInitialEffort: preserveRoutedInitialEffort,
-            dispatchInstruction: dispatchInstruction
+            dispatchInstruction: dispatchInstruction,
+            startExpiry: startExpiry
         )
     }
 
     private static func startWithBindingDisposition(
         target: AgentModeViewModel.MCPSessionTarget,
         message: String,
-        metadata: RequestMetadata,
+        metadata: MCPRequestMetadata,
         bindingDisposition: RequestBindingDisposition,
         agentModeVM: AgentModeViewModel,
         agentRaw: String?,
@@ -121,7 +131,10 @@ enum AgentExternalMCPRunStarter {
         expectedParentSessionID: UUID?,
         oracleReviewSource: AgentRunOracleReviewSource?,
         preserveRoutedInitialEffort: Bool,
-        dispatchInstruction: DispatchInstruction?
+        dispatchInstruction: DispatchInstruction?,
+        startExpiry: AgentRunStartExpiry?,
+        remoteAttachments: [AgentFileAttachment]? = nil,
+        workspaceAuthority: AgentModeViewModel.MCPWorkspaceTargetAuthority? = nil
     ) async throws -> StartOutcome {
         let resolvedModel: String?
         let resolvedEffort: String?
@@ -149,16 +162,60 @@ enum AgentExternalMCPRunStarter {
                 "workflowName": workflow?.displayName ?? "nil"
             ])
         #endif
-        try await agentModeVM.mcpActivateControlContext(
-            forTabID: target.tabID,
-            sessionID: sessionID,
-            originatingConnectionID: metadata.connectionID,
-            taskLabelKind: taskLabelKind,
-            startPending: true
-        )
-
-        // All failures after activation must clean up MCP control context and session store.
+        func requireWorkspaceAuthority() throws {
+            if let workspaceAuthority {
+                try agentModeVM.requireCurrentMCPWorkspaceTarget(
+                    workspaceAuthority.target,
+                    expectedWorkspaceID: workspaceAuthority.expectedWorkspaceID,
+                    allowMatchingControlledSession: workspaceAuthority.allowMatchingControlledSession
+                )
+            }
+        }
+        try requireWorkspaceAuthority()
+        // A fresh target remains creation-owned through control, model and request setup.
+        // Only the complete initial configuration may cross the first durable-save boundary.
+        let ownedActivation: AgentModeViewModel.AgentMCPControlContext
         do {
+            ownedActivation = try await agentModeVM.mcpActivateControlContext(
+                forTabID: target.tabID,
+                sessionID: sessionID,
+                originatingConnectionID: metadata.connectionID,
+                taskLabelKind: taskLabelKind,
+                startPending: true,
+                creationHandle: target.creationHandle
+            )
+        } catch {
+            // Activation owns rollback of its registration. Do not tear down a different
+            // context if this attempt failed before returning an owned activation.
+            agentModeVM.failSessionCreation(
+                target.creationHandle,
+                message: "This session did not finish preparing its first run. Create a new session."
+            )
+            throw error
+        }
+
+        // All failures after activation may clean up only this exact inactive producer.
+        let activatedSession = agentModeVM.session(for: target.tabID, createIfNeeded: false)
+        do {
+            try startExpiry?.recordActivation(sessionID: sessionID, tabID: target.tabID)
+            guard let activatedSession,
+                  activatedSession.activeAgentSessionID == sessionID,
+                  activatedSession.mcpControlContext == ownedActivation,
+                  activatedSession.mcpFollowUpRunPending
+            else {
+                throw MCPError.invalidParams("The pending agent start was withdrawn or replaced during activation.")
+            }
+            let pendingStartFence = AgentRunStartStopFence(session: activatedSession)
+            func requirePendingStart() throws {
+                try requireWorkspaceAuthority()
+                guard agentModeVM.session(for: target.tabID, createIfNeeded: false) === activatedSession,
+                      activatedSession.activeAgentSessionID == sessionID,
+                      activatedSession.mcpControlContext == ownedActivation,
+                      pendingStartFence.permitsStart(of: activatedSession)
+                else {
+                    throw MCPError.invalidParams("The pending agent start was withdrawn or replaced before dispatch.")
+                }
+            }
             if let oracleReviewSource {
                 try agentModeVM.mcpStageAgentRunOracleReviewSource(
                     oracleReviewSource,
@@ -171,7 +228,10 @@ enum AgentExternalMCPRunStarter {
                 tabID: target.tabID,
                 agentRaw: agentRaw,
                 modelRaw: resolvedModel,
-                reasoningEffortRaw: resolvedEffort
+                reasoningEffortRaw: resolvedEffort,
+                requireInactiveRunState: true,
+                workspaceAuthority: workspaceAuthority,
+                creationHandle: target.creationHandle
             )
             switch bindingDisposition {
             case .preserveCallerBinding:
@@ -183,7 +243,7 @@ enum AgentExternalMCPRunStarter {
                     ])
                 #endif
             case let .applyRequestBindingPolicy(bindCurrentRequestToTab):
-                try await bindCurrentRequestToTab(target.tabID, metadata)
+                try await bindCurrentRequestToTab(target.tabID, metadata, startExpiry)
                 #if DEBUG
                     agentModeVM.perfRecorder.event("mcp.routing.externalRunStarterBoundRequest", tabID: target.tabID, fields: [
                         "sessionID": sessionID.uuidString,
@@ -193,9 +253,16 @@ enum AgentExternalMCPRunStarter {
                 #endif
             }
 
-            guard agentModeVM.session(for: target.tabID, createIfNeeded: false) != nil else {
-                throw MCPError.internalError("Failed to resolve target agent session.")
+            try Task.checkCancellation()
+            try requirePendingStart()
+            if let startExpiry, startExpiry.expiredBeforeActivation {
+                throw startExpiry.timeoutError
             }
+            guard await agentModeVM.commitConfiguredSessionCreation(target: target) else {
+                throw MCPError.internalError("Failed to persist the configured agent session before starting it.")
+            }
+            try Task.checkCancellation()
+            try requirePendingStart()
 
             let delivery: AgentModeViewModel.MCPInstructionDispatch = if let dispatchInstruction {
                 try await dispatchInstruction(sessionID, target.tabID, message, workflow, agentModeVM)
@@ -205,7 +272,9 @@ enum AgentExternalMCPRunStarter {
                     text: message,
                     allowStartingRun: true,
                     workflow: workflow,
-                    preserveRoutedInitialEffort: preserveRoutedInitialEffort
+                    preserveRoutedInitialEffort: preserveRoutedInitialEffort,
+                    remoteAttachments: remoteAttachments,
+                    validateInitialStart: requirePendingStart
                 )
             }
 
@@ -219,10 +288,19 @@ enum AgentExternalMCPRunStarter {
             #endif
             return StartOutcome(snapshot: snapshot, delivery: delivery)
         } catch {
-            await agentModeVM.mcpDeactivateControlContext(
-                sessionID: sessionID,
-                cleanupSessionStore: true
+            agentModeVM.failSessionCreation(
+                target.creationHandle,
+                message: "This session did not finish preparing its first run. Create a new session."
             )
+            if let activatedSession,
+               agentModeVM.session(for: target.tabID, createIfNeeded: false) === activatedSession,
+               activatedSession.mcpControlContext == ownedActivation
+            {
+                _ = await agentModeVM.mcpDeactivateOwnedControlContext(
+                    sessionID: sessionID,
+                    expectedContext: ownedActivation
+                )
+            }
             throw error
         }
     }
@@ -231,7 +309,7 @@ enum AgentExternalMCPRunStarter {
         sessionID: UUID,
         agentModeVM: AgentModeViewModel
     ) async -> AgentRunMCPSnapshot {
-        guard let registration = agentModeVM.mcpRegistration(sessionID: sessionID) else {
+        guard let registration = agentModeVM.mcpRuntime.registration(sessionID: sessionID) else {
             return .expired(sessionID: sessionID)
         }
         if let liveSnapshot = agentModeVM.mcpSnapshot(registration: registration) {

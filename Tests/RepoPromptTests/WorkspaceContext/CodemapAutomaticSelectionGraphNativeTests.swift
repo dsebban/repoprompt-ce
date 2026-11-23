@@ -1,8 +1,1209 @@
 import Foundation
+import MCP
 @testable import RepoPromptApp
+import RepoPromptPersistence
+@testable import RepoPromptWorkspaceContext
 import XCTest
 
 final class CodemapAutomaticSelectionGraphNativeTests: XCTestCase {
+    func testEnabledStartupKeepsDiscoveryPresentation() async throws {
+        let workspace = try PlainWorkspaceFixture(name: #function)
+        let fixture = try CodemapStoreFixture(name: #function, forbidCodeMapGitProcesses: true)
+        let store = fixture.makeProductionStore(nonGitCodeMapsEnabled: true)
+        let gate = TestReleaseFence(name: "enabled root startup")
+        await store.setCodemapGraphIndexBuildStartHandlerForTesting { _ in await gate.enterAndWait() }
+        let loaded = try await store.loadRoot(path: workspace.rootURL.path)
+        addTeardownBlock {
+            gate.release()
+            await store.unloadRoot(id: loaded.id)
+            await fixture.shutdown()
+            workspace.cleanup()
+        }
+        let entered = await gate.waitUntilEntered(timeout: 10)
+        XCTAssertTrue(entered)
+        let status = await store.codemapRootStatusSnapshot(rootID: loaded.id)
+        let snapshot = try XCTUnwrap(status)
+        XCTAssertFalse(snapshot.isNonGitCodeMapsPolicyDisabled)
+        let presentation = AgentWorkspaceCodemapPresentation.make(snapshot)
+        XCTAssertNotEqual(presentation.state, .unavailable)
+        XCTAssertTrue(presentation.showsProgress)
+        let starting = WorkspaceCodemapRootStatusSnapshot(
+            rootEpoch: snapshot.rootEpoch, availability: .notInitialized,
+            isGenerationSuspended: false, isNonGitCodeMapsPolicyDisabled: false,
+            coverage: snapshot.coverage, graphRevision: snapshot.graphRevision,
+            appliedGeneration: snapshot.appliedGeneration, observedGeneration: snapshot.observedGeneration,
+            updatesPending: snapshot.updatesPending, reconciliationAttempt: snapshot.reconciliationAttempt,
+            reconciliationDeadlineUptimeNanoseconds: snapshot.reconciliationDeadlineUptimeNanoseconds,
+            commitCadence: snapshot.commitCadence, diagnostics: snapshot.diagnostics,
+            unavailableReason: nil, graphIndexBudget: nil
+        )
+        XCTAssertEqual(AgentWorkspaceCodemapPresentation.make(starting).statusText, "Preparing…")
+        XCTAssertEqual(AgentWorkspaceCodemapPresentation.make(nil).statusText, "Preparing…")
+        gate.release()
+    }
+
+    func testPolicyChangesPublishWhilePausedWithoutIndexWork() async throws {
+        let workspace = try PlainWorkspaceFixture(name: #function)
+        let fixture = try CodemapStoreFixture(name: #function, forbidCodeMapGitProcesses: true)
+        let store = fixture.makeProductionStore(nonGitCodeMapsEnabled: false)
+        let loaded = try await store.loadRoot(path: workspace.rootURL.path)
+        let updates = CodemapLockedValues<WorkspaceCodemapRootStatusUpdate>()
+        let stream = await store.codemapRootStatusUpdates()
+        let observer = Task { for await update in stream {
+            updates.append(update)
+        } }
+        addTeardownBlock {
+            observer.cancel()
+            await store.unloadRoot(id: loaded.id)
+            await fixture.shutdown()
+            workspace.cleanup()
+        }
+        _ = await store.setCodemapGenerationSuspended(rootID: loaded.id, suspended: true)
+        await store.setNonGitCodeMapsEnabled(true)
+        try await AsyncTestWait.waitUntil("enabled policy delivered while paused", timeout: 10) {
+            updates.values.last?.roots.contains { $0.rootEpoch.rootID == loaded.id && !$0.isNonGitCodeMapsPolicyDisabled && $0.isGenerationSuspended } == true
+        }
+        let revision = updates.values.last?.revision ?? 0
+        await store.setNonGitCodeMapsEnabled(false)
+        try await AsyncTestWait.waitUntil("disabled policy delivered while paused", timeout: 10) {
+            guard let latest = updates.values.last, latest.revision > revision else { return false }
+            return latest.roots.contains { $0.rootEpoch.rootID == loaded.id && $0.isNonGitCodeMapsPolicyDisabled && $0.isGenerationSuspended }
+        }
+        let engine = try fixture.runtime().bindingEngine()
+        let accounting = await engine.accounting()
+        XCTAssertTrue(accounting.graphIndexRoots.isEmpty)
+        XCTAssertTrue(fixture.builtSourceTexts.values.isEmpty)
+    }
+
+    func testEmptyPlainRootWithNonGitDisabledDoesNotAdvertiseActivePreparation() async throws {
+        let workspace = try PlainWorkspaceFixture(name: #function)
+        let fixture = try CodemapStoreFixture(name: #function, forbidCodeMapGitProcesses: true)
+        let store = fixture.makeProductionStore(nonGitCodeMapsEnabled: false)
+        let loaded = try await store.loadRoot(path: workspace.rootURL.path)
+        addTeardownBlock {
+            await store.unloadRoot(id: loaded.id)
+            await fixture.shutdown()
+            workspace.cleanup()
+        }
+        let epochs = await store.codemapRootEpochs()
+        let rootEpoch = try XCTUnwrap(epochs[loaded.id])
+        let phase = await store.codemapGraphIndexBuildLaunchPhaseForTesting(rootEpoch: rootEpoch)
+        let engine = try fixture.runtime().bindingEngine()
+        let accounting = await engine.accounting()
+        XCTAssertNil(phase)
+        XCTAssertTrue(accounting.graphIndexRoots.isEmpty)
+        XCTAssertTrue(fixture.builtSourceTexts.values.isEmpty)
+        XCTAssertTrue(fixture.codeMapGitProcessAttempts.values.isEmpty)
+        let status = await store.codemapRootStatusSnapshot(rootID: loaded.id)
+        let snapshot = try XCTUnwrap(status)
+        XCTAssertTrue(snapshot.isNonGitCodeMapsPolicyDisabled)
+        XCTAssertEqual(snapshot.availability, .notInitialized)
+        XCTAssertNil(snapshot.unavailableReason)
+        let presentation = AgentWorkspaceCodemapPresentation.make(snapshot)
+        XCTAssertEqual(presentation.statusText, "Unavailable")
+        XCTAssertFalse(presentation.canToggle)
+        let summary = AgentWorkspaceCodemapSummary.make([presentation])
+        XCTAssertFalse(
+            presentation.showsProgress || summary.showsIndeterminateProgress,
+            "No work was admitted, but root=\(presentation.statusText), active=\(presentation.isActivelyMapping), summary=\(summary.preSealProgressText)"
+        )
+    }
+
+    func testEmptyPlainRootWithNonGitEnabledCompletesAndIndexesLaterFile() async throws {
+        let workspace = try PlainWorkspaceFixture(name: #function)
+        let fixture = try CodemapStoreFixture(name: #function, forbidCodeMapGitProcesses: true)
+        let store = fixture.makeProductionStore()
+        let loaded = try await store.loadRoot(path: workspace.rootURL.path)
+        addTeardownBlock {
+            await store.unloadRoot(id: loaded.id)
+            await fixture.shutdown()
+            workspace.cleanup()
+        }
+        let engine = try fixture.runtime().bindingEngine()
+        let completed = try await waitForGraphCompletion(engine: engine, rootID: loaded.id, timeout: .seconds(30))
+        XCTAssertEqual(completed.progress.counts.processedCandidateCount, 0)
+        XCTAssertNotNil(completed.progress.catalogCompletion)
+        let empty = try await requireReadySnapshot(engine: engine, rootEpoch: completed.rootEpoch)
+        XCTAssertTrue(empty.snapshot.coverage.isComplete)
+        XCTAssertEqual(empty.snapshot.coverage.supportedCount, 0)
+        XCTAssertTrue(empty.snapshot.nodesByFileID.isEmpty)
+        try await AsyncTestWait.waitUntil("empty filesystem graph status is ready", timeout: 10) {
+            await store.codemapRootStatusSnapshot(rootID: loaded.id)?.availability == .ready
+        }
+        let status = await store.codemapRootStatusSnapshot(rootID: loaded.id)
+        let presentation = AgentWorkspaceCodemapPresentation.make(status)
+        XCTAssertEqual(presentation.statusText, "Mapped")
+        XCTAssertFalse(presentation.showsProgress)
+        XCTAssertFalse(AgentWorkspaceCodemapSummary.make([presentation]).showsIndeterminateProgress)
+
+        try workspace.write("export interface LaterType { id: string }\n", to: "Later.ts")
+        await store.replayObservedFileSystemDeltas(rootID: loaded.id, deltas: [.fileAdded("Later.ts")])
+        let files = await store.files(inRoot: loaded.id)
+        let file = try XCTUnwrap(files.first { $0.standardizedRelativePath == "Later.ts" })
+        let updated = try await waitForReadySnapshot(
+            engine: engine, rootEpoch: completed.rootEpoch, "later file contributes definitions"
+        ) { snapshot in
+            snapshot.snapshot.coverage.isComplete && Self.definitions(in: snapshot, fileID: file.id) == ["LaterType"]
+        }
+        XCTAssertEqual(definitions(in: updated, fileID: file.id), ["LaterType"])
+        XCTAssertTrue(fixture.codeMapGitProcessAttempts.values.isEmpty)
+    }
+
+    func testEmptyUnbornGitRootCompletesWithoutNonGitOptIn() async throws {
+        let repository = try ReviewGitRepositoryFixture(name: #function)
+        let rootURL = repository.sandbox.appendingPathComponent("root", isDirectory: true)
+        try repository.runGit(
+            ["-c", "init.defaultBranch=main", "init", "--quiet", rootURL.path], at: repository.sandbox
+        )
+        XCTAssertThrowsError(try repository.runGit(["rev-parse", "--verify", "HEAD"], at: rootURL))
+        let fixture = try CodemapStoreFixture(name: #function)
+        let store = fixture.makeProductionStore(nonGitCodeMapsEnabled: false)
+        let loaded = try await store.loadRoot(path: rootURL.path)
+        addTeardownBlock {
+            await store.unloadRoot(id: loaded.id)
+            await fixture.shutdown()
+            repository.cleanup()
+        }
+        let files = await store.files(inRoot: loaded.id)
+        XCTAssertTrue(files.isEmpty)
+        let engine = try fixture.runtime().bindingEngine()
+        let completed = try await waitForGraphCompletion(engine: engine, rootID: loaded.id, timeout: .seconds(30))
+        XCTAssertEqual(completed.progress.counts.processedCandidateCount, 0)
+        XCTAssertNotNil(completed.progress.catalogCompletion)
+        let empty = try await requireReadySnapshot(engine: engine, rootEpoch: completed.rootEpoch)
+        XCTAssertTrue(empty.snapshot.coverage.isComplete)
+        XCTAssertEqual(empty.snapshot.coverage.supportedCount, 0)
+        XCTAssertTrue(empty.snapshot.nodesByFileID.isEmpty)
+        try await AsyncTestWait.waitUntil("empty unborn Git graph status is ready", timeout: 10) {
+            await store.codemapRootStatusSnapshot(rootID: loaded.id)?.availability == .ready
+        }
+        let status = await store.codemapRootStatusSnapshot(rootID: loaded.id)
+        let presentation = AgentWorkspaceCodemapPresentation.make(status)
+        XCTAssertEqual(presentation.statusText, "Mapped")
+        XCTAssertFalse(presentation.showsProgress)
+        XCTAssertFalse(AgentWorkspaceCodemapSummary.make([presentation]).showsIndeterminateProgress)
+        XCTAssertTrue(fixture.builtSourceTexts.values.isEmpty)
+    }
+
+    func testEmptyPlainRootPauseEnableAndReloadWorkarounds() async throws {
+        let workspace = try PlainWorkspaceFixture(name: #function)
+        let fixture = try CodemapStoreFixture(name: #function, forbidCodeMapGitProcesses: true)
+        let defaults = try XCTUnwrap(EmptyRootPauseDefaults(suiteName: "EmptyRootPause-\(UUID().uuidString)"))
+        let store = fixture.makeProductionStore(
+            nonGitCodeMapsEnabled: false, pausePolicy: WorkspaceCodemapRootPausePolicy(defaults: defaults)
+        )
+        let loaded = try await store.loadRoot(path: workspace.rootURL.path)
+        addTeardownBlock {
+            await store.unloadRoot(id: loaded.id)
+            await fixture.shutdown()
+            workspace.cleanup()
+        }
+        _ = await store.setCodemapGenerationSuspended(rootID: loaded.id, suspended: true)
+        let pausedStatus = await store.codemapRootStatusSnapshot(rootID: loaded.id)
+        let paused = AgentWorkspaceCodemapPresentation.make(pausedStatus)
+        XCTAssertEqual(paused.statusText, "Paused")
+        XCTAssertFalse(paused.showsProgress)
+        XCTAssertFalse(AgentWorkspaceCodemapSummary.make([paused]).showsIndeterminateProgress)
+        _ = await store.setCodemapGenerationSuspended(rootID: loaded.id, suspended: false)
+        let resumedStatus = await store.codemapRootStatusSnapshot(rootID: loaded.id)
+        XCTAssertEqual(AgentWorkspaceCodemapPresentation.make(resumedStatus).statusText, "Unavailable")
+
+        await store.unloadRoot(id: loaded.id)
+        let reloaded = try await store.loadRoot(path: workspace.rootURL.path)
+        addTeardownBlock { await store.unloadRoot(id: reloaded.id) }
+        let reloadedStatus = await store.codemapRootStatusSnapshot(rootID: reloaded.id)
+        XCTAssertFalse(AgentWorkspaceCodemapPresentation.make(reloadedStatus).showsProgress)
+        try workspace.write("export interface EnabledLaterType { id: string }\n", to: "Later.ts")
+        await store.replayObservedFileSystemDeltas(rootID: reloaded.id, deltas: [.fileAdded("Later.ts")])
+        let addedStatus = await store.codemapRootStatusSnapshot(rootID: reloaded.id)
+        XCTAssertEqual(AgentWorkspaceCodemapPresentation.make(addedStatus).statusText, "Unavailable")
+        let engine = try fixture.runtime().bindingEngine()
+        let beforeEnable = await engine.accounting()
+        XCTAssertTrue(beforeEnable.graphIndexRoots.isEmpty)
+        XCTAssertTrue(fixture.builtSourceTexts.values.isEmpty)
+
+        await store.setNonGitCodeMapsEnabled(true)
+        let completed = try await waitForGraphCompletion(engine: engine, rootID: reloaded.id, timeout: .seconds(30))
+        let files = await store.files(inRoot: reloaded.id)
+        let file = try XCTUnwrap(files.first { $0.standardizedRelativePath == "Later.ts" })
+        let snapshot = try await requireReadySnapshot(engine: engine, rootEpoch: completed.rootEpoch)
+        XCTAssertEqual(definitions(in: snapshot, fileID: file.id), ["EnabledLaterType"])
+        XCTAssertTrue(fixture.codeMapGitProcessAttempts.values.isEmpty)
+    }
+
+    func testPausedRootSurvivesReloadAndGlobalOverrideWithoutAdmittingWork() async throws {
+        let workspace = try PlainWorkspaceFixture(name: #function)
+        try workspace.write("struct Feature {}\n", to: "Feature.swift")
+        let suite = "CodemapPauseTests-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let policy = WorkspaceCodemapRootPausePolicy(defaults: defaults)
+        policy.setPaused(true, rootPath: workspace.rootURL.path)
+        let fixture = try CodemapStoreFixture(name: #function, forbidCodeMapGitProcesses: true)
+        let store = fixture.makeProductionStore(pausePolicy: policy)
+        let loaded = try await store.loadRoot(path: workspace.rootURL.path)
+        await store.unloadRoot(id: loaded.id)
+        // Reconstruct both the policy and store, as on application restart.
+        let restoredPolicy = WorkspaceCodemapRootPausePolicy(defaults: defaults)
+        let restored = fixture.makeProductionStore(pausePolicy: restoredPolicy)
+        let reloaded = try await restored.loadRoot(path: workspace.rootURL.path)
+        addTeardownBlock {
+            await restored.unloadRoot(id: reloaded.id)
+            await fixture.shutdown()
+            workspace.cleanup()
+        }
+        XCTAssertNotEqual(loaded.id, reloaded.id)
+        let status = await restored.codemapRootStatusSnapshot(rootID: reloaded.id)
+        XCTAssertEqual(status?.isGenerationSuspended, true)
+        let files = await restored.files(inRoot: reloaded.id)
+        let result = try await restored.queryCodemapStructureGraphs(
+            seedFileIDs: files.map(\.id), direction: nil, maximumDepth: 1,
+            budget: Self.graphOnlyStructureBudget, rootScope: .allLoaded
+        )
+        XCTAssertEqual(result.status, .unavailable)
+        XCTAssertEqual(result.roots.first?.issues.first?.code, "root_paused")
+        let dto = await Self.structureDTO(result)
+        XCTAssertNil(dto.retry)
+        XCTAssertTrue(try Self.formattedStructure(dto).contains("paused"))
+        let admission = await restored.prioritizeCodemapGraphIndexNow(rootID: reloaded.id)
+        XCTAssertEqual(admission, .unavailable)
+        await restored.setCodeMapsGloballyDisabled(true)
+        let globallyDisabled = try await restored.queryCodemapStructureGraphs(
+            seedFileIDs: files.map(\.id), direction: nil, maximumDepth: 1,
+            budget: Self.graphOnlyStructureBudget, rootScope: .allLoaded
+        )
+        XCTAssertEqual(globallyDisabled.roots.first?.issues.first?.code, "codemaps_disabled")
+        await restored.setCodeMapsGloballyDisabled(false)
+        XCTAssertTrue(restoredPolicy.isPaused(rootPath: workspace.rootURL.path))
+        XCTAssertTrue(fixture.builtSourceTexts.values.isEmpty)
+        _ = await restored.setCodemapGenerationSuspended(rootID: reloaded.id, suspended: false)
+        let engine = try fixture.runtime().bindingEngine()
+        _ = try await waitForGraphCompletion(engine: engine, rootID: reloaded.id)
+        XCTAssertFalse(WorkspaceCodemapRootPausePolicy(defaults: defaults).isPaused(rootPath: workspace.rootURL.path))
+    }
+
+    func testPausePreferenceIsKeyedByStandardizedPathAndNotMigratedAcrossPaths() throws {
+        let suite = "CodemapPausePathIdentityTests-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let policy = WorkspaceCodemapRootPausePolicy(defaults: defaults)
+        let base = "/rpce-pause-identity-\(UUID().uuidString)"
+        let original = base + "/original"
+        let moved = base + "/moved"
+        let pausedDestination = base + "/paused-destination"
+
+        policy.setPaused(true, rootPath: original)
+        policy.setPaused(true, rootPath: pausedDestination)
+
+        // A different spelling of the same path resolves to the same preference.
+        XCTAssertTrue(policy.isPaused(rootPath: base + "/./original/"))
+        // A renamed/moved directory is a new path with its own (default unpaused) preference.
+        XCTAssertFalse(policy.isPaused(rootPath: moved))
+        // A destination that was already paused stays paused.
+        XCTAssertTrue(policy.isPaused(rootPath: pausedDestination))
+
+        // Changing the new path's preference never touches the retained entries of other paths.
+        policy.setPaused(true, rootPath: moved)
+        policy.setPaused(false, rootPath: moved)
+        let reloaded = WorkspaceCodemapRootPausePolicy(defaults: defaults)
+        XCTAssertFalse(reloaded.isPaused(rootPath: moved))
+        XCTAssertTrue(reloaded.isPaused(rootPath: original))
+        XCTAssertTrue(reloaded.isPaused(rootPath: pausedDestination))
+
+        // Resume on the original path clears only its own entry.
+        policy.setPaused(false, rootPath: original)
+        XCTAssertFalse(policy.isPaused(rootPath: original))
+        XCTAssertTrue(policy.isPaused(rootPath: pausedDestination))
+    }
+
+    func testUnsupportedSeedsAreNonRetryableAndDoNotHideSupportedResults() async throws {
+        let workspace = try PlainWorkspaceFixture(name: #function)
+        try workspace.write("struct Feature {}\n", to: "Feature.swift")
+        try workspace.write("# Documentation\n", to: "README.md")
+        try workspace.write("a\tb\n", to: "data.tsv")
+        let fixture = try CodemapStoreFixture(name: #function, forbidCodeMapGitProcesses: true)
+        let store = fixture.makeProductionStore()
+        let loaded = try await store.loadRoot(path: workspace.rootURL.path)
+        addTeardownBlock {
+            await store.unloadRoot(id: loaded.id)
+            await fixture.shutdown()
+            workspace.cleanup()
+        }
+        let files = await store.files(inRoot: loaded.id)
+        let unsupported = files.filter { $0.standardizedRelativePath != "Feature.swift" }
+        let pending = try await store.queryCodemapStructureGraphs(
+            seedFileIDs: unsupported.map(\.id), direction: nil, maximumDepth: 1,
+            budget: Self.graphOnlyStructureBudget, rootScope: .allLoaded
+        )
+        XCTAssertEqual(pending.status, .unavailable)
+        XCTAssertEqual(pending.issues.count, 2)
+        XCTAssertTrue(pending.roots.isEmpty)
+        XCTAssertTrue(pending.issues.allSatisfy { $0.code == "unsupported_file_type" && !$0.retryable })
+        let unsupportedDTO = await Self.structureDTO(pending)
+        XCTAssertNil(unsupportedDTO.retry)
+        let engine = try fixture.runtime().bindingEngine()
+        _ = try await waitForGraphCompletion(engine: engine, rootID: loaded.id)
+        let mixed = try await store.queryCodemapStructureGraphs(
+            seedFileIDs: files.map(\.id), direction: nil, maximumDepth: 1,
+            budget: Self.graphOnlyStructureBudget, rootScope: .allLoaded
+        )
+        XCTAssertEqual(mixed.status, .partial)
+        XCTAssertEqual(mixed.roots.flatMap(\.nodes).count, 1)
+        XCTAssertEqual(mixed.issues.count, 2)
+        let dto = await Self.structureDTO(mixed)
+        XCTAssertNil(dto.retry)
+        XCTAssertTrue(try Self.formattedStructure(dto).contains("does not support Code Maps"))
+    }
+
+    func testGraphRetriesExhaustWithoutCheckpointAndOnlyExplicitRetryRestarts() async throws {
+        for failAfterPageAcceptance in [false, true] {
+            let workspace = try PlainWorkspaceFixture(name: #function)
+            try workspace.write("struct Feature {}\n", to: "Feature.swift")
+            let recover = CodemapLockedValues<Bool>()
+            let events = CodemapLockedValues<WorkspaceCodemapBindingEngineHookEvent>()
+            let fixture = try CodemapStoreFixture(
+                name: #function,
+                enginePolicy: .init(
+                    graphIndexRetryInitialMilliseconds: 1,
+                    graphIndexRetryMaximumMilliseconds: 1,
+                    graphIndexRetryJitterPercent: 0,
+                    maximumGraphIndexConsecutiveRetryCount: 2
+                ),
+                engineHooks: .init(event: { events.append($0) }),
+                catalogTransform: { client in
+                    WorkspaceCodemapBindingCatalogClient(
+                        client.resolveManifestBinding,
+                        readGraphIndexCatalogPage: { request in
+                            if !failAfterPageAcceptance, recover.values.last != true {
+                                return .unavailable(.catalogUnavailable)
+                            }
+                            return await client.readGraphIndexCatalogPage(request)
+                        },
+                        revalidateGraphIndexCatalogToken: { epoch, token in
+                            if failAfterPageAcceptance, recover.values.last != true {
+                                return .unavailable(.catalogUnavailable)
+                            }
+                            return await client.revalidateGraphIndexCatalogToken(epoch, token)
+                        },
+                        publishMarkerReadiness: client.publishMarkerReadiness,
+                        reportRootAuthorityInvalidated: client.reportRootAuthorityInvalidated
+                    )
+                },
+                forbidCodeMapGitProcesses: true
+            )
+            let store = fixture.makeProductionStore()
+            let loaded = try await store.loadRoot(path: workspace.rootURL.path)
+            addTeardownBlock {
+                await store.unloadRoot(id: loaded.id)
+                await fixture.shutdown()
+                workspace.cleanup()
+            }
+            let engine = try fixture.runtime().bindingEngine()
+            try await AsyncTestWait.waitUntil("graph retry terminal reaches store", timeout: 30) {
+                await store.codemapRootStatusSnapshot(rootID: loaded.id)?.unavailableReason == .retryExhausted
+            }
+            let status = await store.codemapRootStatusSnapshot(rootID: loaded.id)
+            XCTAssertTrue(AgentWorkspaceCodemapPresentation.make(status).canRetry)
+            XCTAssertFalse(AgentWorkspaceCodemapPresentation.make(status).isActivelyMapping)
+            let accounting = await engine.accounting()
+            let root = try XCTUnwrap(accounting.graphIndexRoots.first)
+            XCTAssertEqual(root.phase, .retryExhausted)
+            XCTAssertEqual(root.retryAttempt, 2)
+            XCTAssertNil(root.progress.catalogCompletion)
+            XCTAssertEqual(events.values.count(where: { $0.kind == .graphIndexRetry && $0.graphIndexPhase == .suspendedBusy }), 2)
+            let files = await store.files(inRoot: loaded.id)
+            let result = try await store.queryCodemapStructureGraphs(
+                seedFileIDs: files.map(\.id), direction: nil, maximumDepth: 1,
+                budget: Self.graphOnlyStructureBudget, rootScope: .allLoaded
+            )
+            let dto = await Self.structureDTO(result)
+            XCTAssertEqual(dto.roots.first?.index.reason, "graph_retry_exhausted")
+            XCTAssertNil(dto.retry)
+            recover.append(true)
+            _ = await engine.scheduleGraphIndex(rootEpoch: root.rootEpoch)
+            let stillStopped = await engine.accounting().graphIndexRoots.first
+            XCTAssertEqual(stillStopped?.phase, .retryExhausted)
+            _ = await store.prioritizeCodemapGraphIndexNow(rootID: loaded.id)
+            _ = try await waitForGraphCompletion(engine: engine, rootID: loaded.id)
+            try await AsyncTestWait.waitUntil("explicit retry clears terminal status", timeout: 30) {
+                await store.codemapRootStatusSnapshot(rootID: loaded.id)?.unavailableReason == nil
+            }
+        }
+    }
+
+    func testSuccessfulPageCheckpointsResetConsecutiveRetryBudget() async throws {
+        let workspace = try PlainWorkspaceFixture(name: #function)
+        try workspace.write("struct First {}\n", to: "A.swift")
+        try workspace.write("struct Second {}\n", to: "B.swift")
+        let reads = CodemapLockedValues<Bool>()
+        let events = CodemapLockedValues<WorkspaceCodemapBindingEngineHookEvent>()
+        let fixture = try CodemapStoreFixture(
+            name: #function,
+            enginePolicy: .init(
+                maximumGraphIndexCatalogPageEntryCount: 1,
+                maximumGraphIndexBatchCandidateCount: 1,
+                graphIndexRetryInitialMilliseconds: 1,
+                graphIndexRetryMaximumMilliseconds: 1,
+                graphIndexRetryJitterPercent: 0,
+                maximumGraphIndexConsecutiveRetryCount: 2
+            ),
+            engineHooks: .init(event: { events.append($0) }),
+            catalogTransform: { client in
+                WorkspaceCodemapBindingCatalogClient(
+                    client.resolveManifestBinding,
+                    readGraphIndexCatalogPage: { request in
+                        reads.append(true)
+                        if reads.values.count % 3 != 0 { return .unavailable(.catalogUnavailable) }
+                        return await client.readGraphIndexCatalogPage(request)
+                    },
+                    revalidateGraphIndexCatalogToken: client.revalidateGraphIndexCatalogToken,
+                    publishMarkerReadiness: client.publishMarkerReadiness,
+                    reportRootAuthorityInvalidated: client.reportRootAuthorityInvalidated
+                )
+            },
+            forbidCodeMapGitProcesses: true
+        )
+        let store = fixture.makeProductionStore()
+        let loaded = try await store.loadRoot(path: workspace.rootURL.path)
+        addTeardownBlock {
+            await store.unloadRoot(id: loaded.id)
+            await fixture.shutdown()
+            workspace.cleanup()
+        }
+        let engine = try fixture.runtime().bindingEngine()
+        let completed = try await waitForGraphCompletion(engine: engine, rootID: loaded.id)
+        XCTAssertEqual(completed.retryAttempt, 0)
+        XCTAssertGreaterThan(events.values.count(where: { $0.kind == .graphIndexRetry }), 2)
+        XCTAssertEqual(completed.progress.counts.processedCandidateCount, 2)
+    }
+
+    func testBudgetLimitedGraphProjectsAsTerminalWithoutRetry() async throws {
+        let repository = try ReviewGitRepositoryFixture(name: #function)
+        let rootURL = try repository.makeRepository(
+            named: "root", files: ["Sources/Feature.swift": "struct Feature {}\n"]
+        )
+        let fixture = try CodemapStoreFixture(
+            name: #function,
+            enginePolicy: WorkspaceCodemapBindingEnginePolicy(
+                maximumRetainedSourceByteCountPerRoot: 1
+            )
+        )
+        let store = fixture.makeStore()
+        let loaded = try await store.loadRoot(path: rootURL.path)
+        addTeardownBlock {
+            await store.unloadRoot(id: loaded.id)
+            await fixture.shutdown()
+            repository.cleanup()
+        }
+        let engine = try fixture.runtime().bindingEngine()
+        _ = await store.prioritizeCodemapGraphIndexNow(rootID: loaded.id)
+        let epochs = await store.codemapRootEpochs()
+        let rootEpoch = try XCTUnwrap(epochs[loaded.id])
+        _ = try await waitForBudgetStop(engine: engine, rootEpoch: rootEpoch)
+        XCTAssertTrue(fixture.builtSourceTexts.values.isEmpty, "Budget projection must not depend on parsing latency")
+        // Observe the public subscription, not just an engine diagnostic. Terminal work must
+        // take precedence over honest incomplete coverage, and must not offer an ineffective retry.
+        try await AsyncTestWait.waitUntil("budget terminal reaches public status", timeout: 30) {
+            await store.currentCodemapRootStatusUpdate().roots.first?.availability == .unavailable
+        }
+        let update = await store.currentCodemapRootStatusUpdate()
+        let snapshot = try XCTUnwrap(update.roots.first)
+        XCTAssertEqual(snapshot.unavailableReason, .budgetLimited)
+        XCTAssertNotEqual(snapshot.coverage?.isComplete, true)
+        let budget = try XCTUnwrap(snapshot.graphIndexBudget)
+        XCTAssertEqual(budget.dimension, .retainedSourceBytes)
+        XCTAssertEqual(budget.limit, 1)
+        XCTAssertGreaterThan(budget.attempted, budget.limit)
+        let stream = await engine.graphIndexExecutionUpdates(rootEpoch: rootEpoch)
+        var iterator = stream.makeAsyncIterator()
+        let replayed = await iterator.next()
+        XCTAssertEqual(replayed, .budgetLimited(budget))
+        let retry = await store.prioritizeCodemapGraphIndexNow(rootID: loaded.id)
+        XCTAssertEqual(retry, .unavailable)
+        let presentation = AgentWorkspaceCodemapPresentation.make(snapshot)
+        XCTAssertFalse(presentation.isActivelyMapping)
+        XCTAssertFalse(presentation.showsProgress)
+        XCTAssertFalse(presentation.canRetry)
+        XCTAssertEqual(presentation.statusText, "Indexing limit reached")
+        XCTAssertEqual(presentation.tooltip, budget.terminalMessage)
+
+        let files = await store.files(inRoot: loaded.id)
+        let file = try XCTUnwrap(files.first)
+        let result = try await store.queryCodemapStructureGraphs(
+            seedFileIDs: [file.id],
+            direction: nil,
+            maximumDepth: 1,
+            budget: Self.graphOnlyStructureBudget,
+            rootScope: .allLoaded
+        )
+        XCTAssertEqual(result.status, .unavailable)
+        let issue = try XCTUnwrap(result.roots.first?.issues.first { $0.code == "graph_budget_exhausted" })
+        XCTAssertFalse(issue.retryable)
+        XCTAssertNil(issue.retryAfterMilliseconds)
+        XCTAssertEqual(issue.attempted, Int(clamping: budget.attempted))
+        XCTAssertEqual(issue.limit, 1)
+        XCTAssertFalse(result.roots.flatMap(\.issues).contains { $0.code == "graph_indexing" || $0.code == "seed_pending" })
+        let dto = await Self.structureDTO(result)
+        XCTAssertEqual(dto.roots.first?.index.state, .stopped)
+        XCTAssertEqual(dto.roots.first?.index.reason, "graph_budget_exhausted")
+        XCTAssertNil(dto.retry)
+
+        // Exercise the existing store projection seam independently of worker-recovery policy.
+        let workerStateAccepted = await store.debugSetCodemapGraphIndexExecutionStateForTesting(rootID: loaded.id, state: .exhausted)
+        XCTAssertTrue(workerStateAccepted)
+        let workerStatus = await store.codemapRootStatusSnapshot(rootID: loaded.id)
+        XCTAssertEqual(workerStatus?.unavailableReason, .workerRecoveryExhausted)
+        XCTAssertTrue(AgentWorkspaceCodemapPresentation.make(workerStatus).canRetry)
+        let workerResult = try await store.queryCodemapStructureGraphs(
+            seedFileIDs: [file.id], direction: nil, maximumDepth: 1,
+            budget: Self.graphOnlyStructureBudget, rootScope: .allLoaded
+        )
+        let workerDTO = await Self.structureDTO(workerResult)
+        XCTAssertEqual(workerDTO.roots.first?.index.state, .stopped)
+        XCTAssertEqual(workerDTO.roots.first?.index.reason, "graph_worker_recovery_exhausted")
+        XCTAssertNil(workerDTO.retry)
+        _ = await store.debugSetCodemapGraphIndexExecutionStateForTesting(rootID: loaded.id, state: .budgetLimited(budget))
+
+        // A genuinely new catalog generation can rebuild. The stopped generation must not
+        // remain sticky after the only supported candidate is removed.
+        try FileManager.default.removeItem(at: rootURL.appendingPathComponent("Sources/Feature.swift"))
+        await store.replayObservedFileSystemDeltas(rootID: loaded.id, deltas: [.fileRemoved("Sources/Feature.swift")])
+        _ = await store.setCodemapGenerationSuspended(rootID: loaded.id, suspended: true)
+        _ = await store.setCodemapGenerationSuspended(rootID: loaded.id, suspended: false)
+        _ = await store.prioritizeCodemapGraphIndexNow(rootID: loaded.id)
+        try await AsyncTestWait.waitUntil("explicit rebuild clears terminal execution", timeout: 120) {
+            await store.codemapRootStatusSnapshot(rootID: loaded.id)?.availability == .ready
+        }
+        let rebuilt = await store.codemapRootStatusSnapshot(rootID: loaded.id)
+        XCTAssertNil(rebuilt?.unavailableReason)
+        XCTAssertNil(rebuilt?.graphIndexBudget)
+    }
+
+    private func waitForBudgetStop(
+        engine: WorkspaceCodemapBindingEngine,
+        rootEpoch: WorkspaceCodemapRootEpoch
+    ) async throws -> WorkspaceCodemapGraphIndexBudget {
+        let stopped = expectation(description: "terminal execution budget notification")
+        let budgets = CodemapLockedValues<WorkspaceCodemapGraphIndexBudget>()
+        let observer = Task {
+            let stream = await engine.graphIndexExecutionUpdates(rootEpoch: rootEpoch)
+            for await state in stream {
+                if case let .budgetLimited(budget) = state {
+                    budgets.append(budget)
+                    stopped.fulfill()
+                    return
+                }
+            }
+        }
+        defer { observer.cancel() }
+        await fulfillment(of: [stopped], timeout: 120)
+        guard let budget = budgets.values.last else {
+            let accounting = await engine.accounting()
+            XCTFail("Missing terminal budget; graph roots: \(accounting.graphIndexRoots)")
+            throw GraphWaitError.timedOut
+        }
+        return budget
+    }
+
+    @MainActor
+    private static func structureDTO(
+        _ aggregate: WorkspaceCodemapStructureAggregateResult,
+        revalidation: [WorkspaceCodemapRootEpoch: WorkspaceCodemapStructureGraphRevalidationResult] = [:]
+    ) -> ToolResultDTOs.CodeStructureReplyDTO {
+        MCPCodeStructureRead.codeStructureReplyDTO(
+            aggregate: aggregate,
+            presentation: nil,
+            revalidation: revalidation,
+            includesSignatures: false,
+            budget: graphOnlyStructureBudget,
+            size: .medium,
+            worktreeScope: nil
+        )
+    }
+
+    func testBudgetStopPreservesFirstCommittedBatchInMCP() async throws {
+        let workspace = try PlainWorkspaceFixture(name: #function)
+        try workspace.write("export interface SmallType { id: string }\n", to: "src/A.ts")
+        // Names alone exceed the graph budget, without thousands of parser captures.
+        let largeSource = (0 ..< 12).map {
+            "export interface LargeType\($0)_\(String(repeating: "B", count: 512)) { id: string }"
+        }.joined(separator: "\n")
+        try workspace.write(largeSource, to: "src/B.ts")
+        let fixture = try CodemapStoreFixture(
+            name: #function,
+            enginePolicy: WorkspaceCodemapBindingEnginePolicy(
+                maximumGraphIndexBatchCandidateCount: 1,
+                maximumRetainedGraphIndexByteCountPerRoot: 4096
+            ),
+            forbidCodeMapGitProcesses: true
+        )
+        let store = fixture.makeProductionStore()
+        let loaded = try await store.loadRoot(path: workspace.rootURL.path)
+        addTeardownBlock {
+            await store.unloadRoot(id: loaded.id)
+            await fixture.shutdown()
+            workspace.cleanup()
+        }
+        let engine = try fixture.runtime().bindingEngine()
+        let epochs = await store.codemapRootEpochs()
+        let rootEpoch = try XCTUnwrap(epochs[loaded.id])
+        let stoppedBudget = try await waitForBudgetStop(engine: engine, rootEpoch: rootEpoch)
+        XCTAssertEqual(stoppedBudget.limit, 4096)
+        try await AsyncTestWait.waitUntil("public partial graph is terminal", timeout: 30) {
+            await store.codemapRootStatusSnapshot(rootID: loaded.id)?.unavailableReason == .budgetLimited
+        }
+        let files = await store.files(inRoot: loaded.id)
+        let first = try XCTUnwrap(files.first { $0.standardizedRelativePath == "src/A.ts" })
+        let aggregate = try await store.queryCodemapStructureGraphs(
+            seedFileIDs: files.map(\.id), direction: nil, maximumDepth: 1,
+            budget: Self.graphOnlyStructureBudget, rootScope: .allLoaded
+        )
+        XCTAssertEqual(aggregate.status, .partial)
+        XCTAssertEqual(aggregate.orderedNodeFileIDs, [first.id])
+        XCTAssertNotEqual(aggregate.roots.first?.coverage?.isComplete, true)
+        XCTAssertEqual(aggregate.roots.first?.executionStop?.reason, .budgetExhausted)
+        let dto = await Self.structureDTO(aggregate)
+        XCTAssertEqual(dto.status, .partial)
+        XCTAssertEqual(dto.roots.first?.index.state, .stopped)
+        XCTAssertEqual(dto.roots.first?.index.reason, "graph_budget_exhausted")
+        XCTAssertEqual(dto.summary.nodes, 1)
+        XCTAssertNil(dto.retry)
+        let output = try Self.formattedStructure(dto)
+        XCTAssertTrue(output.contains("indexing stopped; committed relationships remain available"))
+        XCTAssertFalse(output.contains("a retry may return more relationships"))
+    }
+
+    private static func formattedStructure(_ dto: ToolResultDTOs.CodeStructureReplyDTO) throws -> String {
+        let data = try JSONEncoder().encode(dto)
+        let value = try JSONDecoder().decode(Value.self, from: data)
+        return ToolOutputFormatter.formatCodeStructure(value: value).compactMap { content in
+            if case let .text(text, _, _) = content { return text }
+            return nil
+        }.joined(separator: "\n")
+    }
+
+    @MainActor
+    func testTerminalMCPDTOAndFormatterPreserveReasonsAndDoNotPromoteSeedsToRetryable() throws {
+        let cases: [(WorkspaceCodemapStructureStopReason, UInt64)] = [
+            (.budgetExhausted, 2), (.budgetExhausted, .max),
+            (.workerRecoveryExhausted, 0), (.retryExhausted, 0)
+        ]
+        for (reason, attempted) in cases {
+            for hasData in [false, true] {
+                let epoch = WorkspaceCodemapRootEpoch(rootID: UUID(), rootLifetimeID: UUID())
+                let fileID = UUID()
+                let budget: WorkspaceCodemapGraphIndexBudget? = reason == .budgetExhausted
+                    ? .init(dimension: .retainedSourceBytes, attempted: attempted, limit: attempted == .max ? .max - 1 : 1) : nil
+                let message = budget?.terminalMessage ?? "Indexing stopped: \(reason.rawValue). Use Code Map Retry."
+                let root = WorkspaceCodemapStructureRootResult(
+                    rootEpoch: epoch, rootDisplayName: "root", status: hasData ? .partial : .unavailable,
+                    coverage: nil, updatesPending: false,
+                    seeds: [.init(fileID: fileID, path: "root/Pending.ts", state: .notIndexed)],
+                    nodes: hasData ? [.init(fileID: UUID(), path: "root/Committed.ts", depth: 0, isSeed: true, reachedBy: [])] : [],
+                    edges: [], unresolved: [], truncation: nil,
+                    issues: [
+                        .init(
+                            code: "seed_not_indexed",
+                            phase: "graph_snapshot",
+                            path: "root/Pending.ts",
+                            retryable: false,
+                            retryAfterMilliseconds: nil,
+                            attempted: nil,
+                            limit: nil,
+                            message: "Seed is not indexed."
+                        ),
+                        .init(
+                            code: reason.rawValue,
+                            phase: "graph_index",
+                            path: nil,
+                            retryable: false,
+                            retryAfterMilliseconds: nil,
+                            attempted: budget.map { Int(clamping: $0.attempted) },
+                            limit: budget.map { Int(clamping: $0.limit) },
+                            message: message
+                        )
+                    ],
+                    receipt: nil, executionStop: .init(reason: reason, budget: budget)
+                )
+                let dto = Self.structureDTO(.init(status: root.status, roots: [root], issues: []))
+                XCTAssertEqual(dto.roots.first?.index.state, .stopped, reason.rawValue)
+                XCTAssertEqual(dto.roots.first?.index.reason, reason.rawValue)
+                XCTAssertEqual(dto.roots.first?.index.attempted, budget.map { Int(clamping: $0.attempted) })
+                XCTAssertEqual(dto.roots.first?.index.limit, budget.map { Int(clamping: $0.limit) })
+                XCTAssertNil(dto.retry)
+                XCTAssertTrue(dto.roots.flatMap(\.issues).allSatisfy { !$0.retryable && $0.retryAfterMilliseconds == nil })
+                let encoded = try JSONEncoder().encode(dto)
+                let decoded = try JSONDecoder().decode(ToolResultDTOs.CodeStructureReplyDTO.self, from: encoded)
+                XCTAssertEqual(decoded.roots.first?.index.state, .stopped)
+                XCTAssertEqual(decoded.roots.first?.index.reason, reason.rawValue)
+                let formatted = try Self.formattedStructure(decoded)
+                XCTAssertTrue(formatted.contains(message.trimmingCharacters(in: CharacterSet(charactersIn: "."))))
+                XCTAssertFalse(formatted.contains("a retry may return more relationships"))
+                XCTAssertFalse(formatted.contains("Retry shortly"))
+                if hasData {
+                    XCTAssertTrue(formatted.contains("indexing stopped; committed relationships remain available"))
+                    XCTAssertEqual(dto.summary.nodes, 1)
+                } else {
+                    XCTAssertTrue(formatted.components(separatedBy: "\n")[0].contains("unavailable"))
+                    XCTAssertFalse(formatted.components(separatedBy: "\n")[0].contains("Seed is not indexed"))
+                }
+                // Active incomplete roots still permit polling; only the explicit stop prevents it.
+                let active = WorkspaceCodemapStructureRootResult(
+                    rootEpoch: epoch, rootDisplayName: "root", status: hasData ? .partial : .pending,
+                    coverage: nil, updatesPending: true, seeds: root.seeds, nodes: root.nodes,
+                    edges: [], unresolved: [], truncation: nil, issues: [root.issues[0]], receipt: nil
+                )
+                let activeDTO = Self.structureDTO(.init(status: active.status, roots: [active], issues: []))
+                XCTAssertEqual(activeDTO.roots.first?.index.state, .indexing)
+                XCTAssertEqual(activeDTO.roots.first?.issues.first?.retryable, true)
+                XCTAssertEqual(activeDTO.retry?.retryable, true)
+                let invalidated = Self.structureDTO(
+                    .init(status: active.status, roots: [active], issues: []),
+                    revalidation: [epoch: .invalid(code: "graph_revalidation_failed", message: "Authority changed.")]
+                )
+                XCTAssertEqual(invalidated.roots.first?.index.state, .stopped)
+                XCTAssertEqual(invalidated.roots.first?.index.reason, "graph_revalidation_failed")
+                XCTAssertNil(invalidated.roots.first?.updatesPending)
+                XCTAssertNil(invalidated.retry)
+                if !hasData {
+                    let pending = WorkspaceCodemapStructureRootResult(
+                        rootEpoch: .init(rootID: UUID(), rootLifetimeID: UUID()), rootDisplayName: "active",
+                        status: .pending, coverage: nil, updatesPending: true,
+                        seeds: [.init(fileID: UUID(), path: "active/Pending.ts", state: .pending)],
+                        nodes: [], edges: [], unresolved: [], truncation: nil,
+                        issues: [.init(
+                            code: "graph_indexing",
+                            phase: "graph_snapshot",
+                            path: nil,
+                            retryable: true,
+                            retryAfterMilliseconds: 100,
+                            attempted: nil,
+                            limit: nil,
+                            message: "Still indexing."
+                        )],
+                        receipt: nil
+                    )
+                    let mixed = Self.structureDTO(.init(status: .pending, roots: [root, pending], issues: []))
+                    XCTAssertEqual(mixed.status, .pending)
+                    XCTAssertEqual(mixed.retry?.retryable, true)
+                    let mixedText = try Self.formattedStructure(mixed)
+                    XCTAssertTrue(mixedText.contains("Retry shortly for active roots only"))
+                    XCTAssertTrue(mixedText.contains("Stopped `root`"))
+                    XCTAssertTrue(mixedText.contains(message.trimmingCharacters(in: CharacterSet(charactersIn: "."))))
+                }
+            }
+        }
+    }
+
+    func testBudgetStoppedRootsRemainVisibleInSidebarSummary() {
+        func presentation(_ state: AgentWorkspaceCodemapPresentation.State, budget: WorkspaceCodemapGraphIndexBudget? = nil) -> AgentWorkspaceCodemapPresentation {
+            .init(
+                state: state,
+                isCatalogSealed: true,
+                classifiedCount: 1,
+                supportedCount: 2,
+                pendingCount: 1,
+                updatesPending: false,
+                graphRevision: 1,
+                graphIndexBudget: budget
+            )
+        }
+        let stopped = presentation(.unavailable, budget: .init(dimension: .retainedSourceBytes, attempted: 2, limit: 1))
+        for other in [presentation(.ready), presentation(.indexing), presentation(.paused), presentation(.recoveryExhausted)] {
+            let summary = AgentWorkspaceCodemapSummary.make([stopped, other])
+            XCTAssertNotEqual(summary.state, .ready)
+            XCTAssertEqual(summary.stoppedRootCount, 1)
+            XCTAssertTrue(summary.detailText.contains("1 stopped at indexing limit"))
+            XCTAssertFalse(summary.detailText.contains("All available roots mapped"))
+        }
+        XCTAssertTrue(AgentWorkspaceCodemapSummary.make([stopped]).detailText.contains("1 stopped at indexing limit"))
+        XCTAssertFalse(stopped.canRetry)
+        XCTAssertFalse(stopped.isActivelyMapping)
+    }
+
+    func testGlobalDisableGatesManifestPublicationAndCancelsWriterUntilReenabled() async throws {
+        let repository = try ReviewGitRepositoryFixture(name: #function)
+        let relativePath = "Sources/Feature.swift"
+        let rootURL = try repository.makeRepository(
+            named: "root", files: [relativePath: "struct InitialFeature {}\n"]
+        )
+        let disabled = CodemapLockedValues<Bool>()
+        disabled.append(true)
+        let publications = CodemapLockedValues<Int>()
+        let scans = CodemapLockedValues<Int>()
+        let cancelledWrites = CodemapLockedValues<Int>()
+        let armReaderRace = CodemapLockedValues<Bool>()
+        let pauseReader = CodemapLockedValues<Bool>()
+        let pausedWriterIDs = CodemapLockedValues<UUID>()
+        let cancelledReaders = CodemapLockedValues<Int>()
+        let readerGate = TestReleaseFence(name: "old writer setting read")
+        let armStoreFence = CodemapLockedValues<Bool>()
+        let cancelledStoreWrites = CodemapLockedValues<Int>()
+        let storeFence = TestReleaseFence(name: "store final suspension")
+        let beforeWrite = TestReleaseFence(name: "manifest publication admission")
+        let fixture = try CodemapStoreFixture(
+            name: #function,
+            engineHooks: WorkspaceCodemapBindingEngineHooks(
+                debugBeforeManifestStoreWrite: { _ in
+                    await beforeWrite.enterAndWait()
+                    if Task.isCancelled { cancelledWrites.append(1) }
+                },
+                event: { event in
+                    if event.kind == .manifestRevisionQueued, armReaderRace.takeFirst() != nil {
+                        pauseReader.append(true)
+                    }
+                }
+            ),
+            manifestStoreHooks: CodeMapRootManifestStoreHooks(
+                beforePublish: { publications.append(1) },
+                beforeMaintenanceLock: {
+                    XCTAssertNil(WorkspaceCodemapDebugReadContext.manifestWriterID, "writer read identity must not leak into store publication")
+                    if armStoreFence.takeFirst() != nil {
+                        // Keep publication suspended after cancellation removes its writer state.
+                        // The existing detached-fence pattern makes task return an explicit event.
+                        await withTaskCancellationHandler {
+                            await Task.detached { await storeFence.enterAndWait() }.value
+                        } onCancel: {
+                            cancelledStoreWrites.append(1)
+                        }
+                    }
+                },
+                scanStarted: { scans.append(1) }
+            ),
+            globalCodeMapsDisabled: {
+                let value = disabled.values.last ?? false
+                if let writerID = WorkspaceCodemapDebugReadContext.manifestWriterID,
+                   pauseReader.takeFirst() != nil
+                {
+                    pausedWriterIDs.append(writerID)
+                    // Only the actual writer may consume this pause; submission and store
+                    // readers share this closure but are not owned by writer cancellation.
+                    // Keep this one old setting read suspended through ON/OFF. The detached
+                    // fence is released explicitly; normal pre-write cancellation stays cooperative.
+                    await withTaskCancellationHandler {
+                        await Task.detached { await readerGate.enterAndWait() }.value
+                    } onCancel: {
+                        cancelledReaders.append(1)
+                    }
+                }
+                return value
+            }
+        )
+        let store = fixture.makeStore(codeMapsGloballyDisabled: true)
+        let loaded = try await store.loadRoot(path: rootURL.path)
+        addTeardownBlock {
+            readerGate.release()
+            storeFence.release()
+            beforeWrite.release()
+            await store.unloadRoot(id: loaded.id)
+            await fixture.shutdown()
+            repository.cleanup()
+        }
+        let engine = try fixture.runtime().bindingEngine()
+        let epochs = await store.codemapRootEpochs()
+        let rootEpoch = try XCTUnwrap(epochs[loaded.id])
+        let files = await store.files(inRoot: loaded.id)
+        let file = try XCTUnwrap(files.first { $0.standardizedRelativePath == relativePath })
+
+        // Await a real Git demand, not a time window. The persisted initial ON value must
+        // gate writer admission even before the production observer's first delivery.
+        _ = await store.requestCodemapArtifact(forFileID: file.id)
+        let initiallyDisabled = await engine.accounting()
+        XCTAssertEqual(initiallyDisabled.counters.manifestWriteBatches, 0)
+        XCTAssertEqual(publications.values.count, 0)
+        XCTAssertEqual(scans.values.count, 0)
+
+        armReaderRace.append(true)
+        disabled.append(false)
+        await engine.refreshGlobalCodeMapsDisabled()
+        await store.setCodeMapsGloballyDisabled(false)
+        let demand = Task {
+            _ = await store.prioritizeCodemapGraphIndexNow(rootID: loaded.id)
+            return await store.requestCodemapArtifact(forFileID: file.id)
+        }
+        addTeardownBlock {
+            readerGate.release()
+            beforeWrite.release()
+            demand.cancel()
+            _ = await demand.value
+        }
+        let readerEntered = await readerGate.waitUntilEntered(timeout: 30)
+        guard readerEntered else { return XCTFail("Enabled graph work must reach its writer setting read") }
+        let pausedWriterID = try XCTUnwrap(
+            pausedWriterIDs.values.first,
+            "The cancellation fixture must pause the manifest writer, not an unrelated settings reader"
+        )
+        disabled.append(true)
+        let disableDrain = Task { await engine.refreshGlobalCodeMapsDisabled() }
+        addTeardownBlock {
+            readerGate.release()
+            beforeWrite.release()
+            await disableDrain.value
+        }
+        try await AsyncTestWait.waitUntil("old writer is cancelled during its setting read", timeout: 30) {
+            !cancelledReaders.values.isEmpty
+        }
+        XCTAssertEqual(pausedWriterIDs.values, [pausedWriterID])
+        disabled.append(false)
+        await engine.refreshGlobalCodeMapsDisabled()
+        try "struct ReplacementFeature {}\n".write(
+            to: rootURL.appendingPathComponent(relativePath), atomically: true, encoding: .utf8
+        )
+        let replacement = Task {
+            await store.replayObservedFileSystemDeltas(
+                rootID: loaded.id, deltas: [.fileModified(relativePath, Date())]
+            )
+            _ = await store.prioritizeCodemapGraphIndexNow(rootID: loaded.id)
+            return await store.requestCodemapArtifact(forFileID: file.id)
+        }
+        addTeardownBlock {
+            readerGate.release()
+            beforeWrite.release()
+            replacement.cancel()
+            _ = await replacement.value
+        }
+        let entered = await beforeWrite.waitUntilEntered(timeout: 30)
+        guard entered else { return XCTFail("Replacement writer must reach persistence") }
+        readerGate.release()
+        await disableDrain.value
+        _ = await demand.value
+        XCTAssertTrue(cancelledWrites.values.isEmpty, "An old writer must not cancel its OFF-era replacement")
+
+        disabled.append(true)
+        await engine.refreshGlobalCodeMapsDisabled()
+        _ = await replacement.value
+        XCTAssertFalse(cancelledWrites.values.isEmpty, "The admitted writer must be cancelled")
+        XCTAssertEqual(publications.values.count, 0, "Recheck after the DEBUG suspension")
+        XCTAssertEqual(scans.values.count, 0)
+        beforeWrite.release()
+
+        // The engine gate is not enough: ON can arrive during the store's own last hook.
+        disabled.append(false)
+        await engine.refreshGlobalCodeMapsDisabled()
+        armStoreFence.append(true)
+        try "struct StoreSuspendedFeature {}\n".write(
+            to: rootURL.appendingPathComponent(relativePath), atomically: true, encoding: .utf8
+        )
+        let storeDemand = Task {
+            await store.replayObservedFileSystemDeltas(
+                rootID: loaded.id, deltas: [.fileModified(relativePath, Date())]
+            )
+            _ = await store.prioritizeCodemapGraphIndexNow(rootID: loaded.id)
+            return await store.requestCodemapArtifact(forFileID: file.id)
+        }
+        addTeardownBlock {
+            storeFence.release()
+            storeDemand.cancel()
+            _ = await storeDemand.value
+        }
+        let storeEntered = await storeFence.waitUntilEntered(timeout: 30)
+        guard storeEntered else { return XCTFail("Writer must reach the store suspension") }
+        let publishing = await engine.debugManifestWriterActivity(rootEpoch: rootEpoch)
+        XCTAssertTrue(publishing.accountingComplete)
+        XCTAssertFalse(publishing.quiescenceConfirmed)
+        XCTAssertGreaterThan(publishing.liveTaskCount, 0)
+        XCTAssertEqual(publishing.omittedLiveTaskCount, 0)
+        let publishingTask = try XCTUnwrap(publishing.tasks.first {
+            $0.rootEpoch == rootEpoch && $0.phase == "awaiting_publication"
+        })
+        XCTAssertNotNil(publishingTask.batchID)
+        XCTAssertNotNil(publishingTask.origin)
+        XCTAssertNotNil(publishingTask.batchStartedUptimeNanoseconds)
+
+        disabled.append(true)
+        let storeDisableDrain = Task { await engine.refreshGlobalCodeMapsDisabled() }
+        addTeardownBlock {
+            storeFence.release()
+            await storeDisableDrain.value
+        }
+        try await AsyncTestWait.waitUntil("publication task cancelled while store fence remains held", timeout: 30) {
+            !cancelledStoreWrites.values.isEmpty
+        }
+        let draining = await engine.debugManifestWriterActivity(rootEpoch: rootEpoch)
+        XCTAssertEqual(draining.engineInstanceID, publishing.engineInstanceID)
+        XCTAssertTrue(draining.accountingComplete)
+        XCTAssertEqual(draining.namespaceCount, 0, "Cancellation has removed the writer dictionary")
+        XCTAssertGreaterThan(draining.liveTaskCount, 0, "The suspended task still owns publication work")
+        XCTAssertFalse(draining.quiescenceConfirmed, "An empty dictionary does not prove task completion")
+        let drainingTask = try XCTUnwrap(draining.tasks.first { $0.writerID == publishingTask.writerID })
+        XCTAssertEqual(drainingTask.rootEpoch, rootEpoch)
+        XCTAssertEqual(drainingTask.batchID, publishingTask.batchID)
+        XCTAssertEqual(drainingTask.phase, "awaiting_publication")
+        XCTAssertEqual(drainingTask.taskStartedUptimeNanoseconds, publishingTask.taskStartedUptimeNanoseconds)
+
+        storeFence.release()
+        await storeDisableDrain.value
+        _ = await storeDemand.value
+        let drained = await engine.debugManifestWriterActivity(rootEpoch: rootEpoch)
+        XCTAssertEqual(drained.engineInstanceID, publishing.engineInstanceID)
+        XCTAssertTrue(drained.accountingComplete)
+        XCTAssertEqual(drained.liveTaskCount, 0)
+        XCTAssertEqual(drained.namespaceCount, 0)
+        XCTAssertEqual(drained.tasks.count, 0)
+        XCTAssertTrue(drained.quiescenceConfirmed, "Quiescence follows the writer task's actual return")
+        XCTAssertEqual(publications.values.count, 0)
+        XCTAssertEqual(scans.values.count, 0, "ON during the store suspension must not enter reconciliation")
+
+        disabled.append(false)
+        await engine.refreshGlobalCodeMapsDisabled()
+        try "struct ResumedFeature {}\n".write(
+            to: rootURL.appendingPathComponent(relativePath), atomically: true, encoding: .utf8
+        )
+        await store.replayObservedFileSystemDeltas(
+            rootID: loaded.id, deltas: [.fileModified(relativePath, Date())]
+        )
+        _ = await store.prioritizeCodemapGraphIndexNow(rootID: loaded.id)
+        _ = await store.requestCodemapArtifact(forFileID: file.id)
+        try await AsyncTestWait.waitUntil("reenabled writer publishes", timeout: 30) {
+            !publications.values.isEmpty && !scans.values.isEmpty
+        }
+    }
+
+    func testGlobalDisableCancelsDiscoveryAndIndexingAcrossStoresAndPreservesManualPause() async throws {
+        let repository = try ReviewGitRepositoryFixture(name: #function)
+        let firstRoot = try repository.makeRepository(
+            named: "first", files: ["Sources/First.swift": "struct FirstWindowType {}\n"]
+        )
+        let secondRoot = try repository.makeRepository(
+            named: "second", files: ["Sources/Second.swift": "struct SecondWindowType {}\n"]
+        )
+        let disabled = CodemapLockedValues<Bool>()
+        disabled.append(true)
+        let discovery = TestReleaseFence(name: "first window catalog discovery")
+        let indexing = TestReleaseFence(name: "second window artifact indexing")
+        let discoveryCancelled = CodemapLockedValues<Bool>()
+        let indexingCancelled = CodemapLockedValues<Bool>()
+        let fixture = try CodemapStoreFixture(
+            name: #function,
+            globalCodeMapsDisabled: { disabled.values.last ?? false },
+            beforeArtifactBuild: { text in
+                if text.contains("SecondWindowType") {
+                    await indexing.enterAndWait()
+                    indexingCancelled.append(Task.isCancelled)
+                }
+            }
+        )
+        let first = fixture.makeStore(codeMapsGloballyDisabled: true)
+        let second = fixture.makeStore(codeMapsGloballyDisabled: true)
+        await first.setCodemapGraphIndexCatalogBuildHandlerForTesting { _ in
+            await discovery.enterAndWait()
+            discoveryCancelled.append(Task.isCancelled)
+        }
+        let loadedFirst = try await first.loadRoot(path: firstRoot.path)
+        let loadedSecond = try await second.loadRoot(path: secondRoot.path)
+        addTeardownBlock {
+            discovery.release()
+            indexing.release()
+            await first.unloadRoot(id: loadedFirst.id)
+            await second.unloadRoot(id: loadedSecond.id)
+            await fixture.shutdown()
+            repository.cleanup()
+        }
+        let state = try await fixture.manifestWriterSessionState()
+        XCTAssertEqual(state.nextSequence, 1)
+        XCTAssertEqual(state.activeCount, 0)
+        XCTAssertTrue(fixture.builtSourceTexts.values.isEmpty)
+        let firstDisabled = await first.currentCodemapRootStatusUpdate()
+        let secondDisabled = await second.currentCodemapRootStatusUpdate()
+        XCTAssertTrue(firstDisabled.roots.allSatisfy(\.isGenerationSuspended))
+        XCTAssertTrue(secondDisabled.roots.allSatisfy(\.isGenerationSuspended))
+
+        disabled.append(false)
+        let engine = try fixture.runtime().bindingEngine()
+        await engine.refreshGlobalCodeMapsDisabled()
+        await first.setCodeMapsGloballyDisabled(false, settingsRevision: 1)
+        await second.setCodeMapsGloballyDisabled(false, settingsRevision: 1)
+        let discoveryEntered = await discovery.waitUntilEntered(timeout: 30)
+        let indexingEntered = await indexing.waitUntilEntered(timeout: 30)
+        guard discoveryEntered, indexingEntered else { return XCTFail("Both windows must admit real work") }
+        disabled.append(true)
+        await engine.refreshGlobalCodeMapsDisabled()
+        await first.setCodeMapsGloballyDisabled(true, settingsRevision: 3)
+        await second.setCodeMapsGloballyDisabled(true, settingsRevision: 3)
+        try await AsyncTestWait.waitUntil("global disable cancels suspended catalog discovery", timeout: 30) {
+            discoveryCancelled.values.contains(true)
+        }
+        let coordinator = try fixture.runtime().coordinator
+        try await AsyncTestWait.waitUntil("global disable detaches the indexing waiter", timeout: 30) {
+            let accounting = await coordinator.accounting()
+            return accounting.waiterCount == 0 && accounting.counters.lastWaiterCancellations > 0
+        }
+        // An already-admitted shared artifact transaction is intentionally non-preemptive.
+        // ON cancels its graph owner, but the coordinator must finish its durable transaction.
+        XCTAssertTrue(indexingCancelled.values.isEmpty)
+        await first.setCodeMapsGloballyDisabled(false, settingsRevision: 2)
+        let staleDelivery = await first.currentCodemapRootStatusUpdate()
+        XCTAssertTrue(staleDelivery.roots.allSatisfy(\.isGenerationSuspended))
+        _ = await second.setCodemapGenerationSuspended(rootID: loadedSecond.id, suspended: true)
+        discovery.release()
+        indexing.release()
+        try await AsyncTestWait.waitUntil("admitted artifact transaction drains", timeout: 30) {
+            !indexingCancelled.values.isEmpty
+        }
+        XCTAssertEqual(indexingCancelled.values, [false])
+        await first.setCodemapGraphIndexCatalogBuildHandlerForTesting(nil)
+
+        disabled.append(false)
+        await engine.refreshGlobalCodeMapsDisabled()
+        await first.setCodeMapsGloballyDisabled(false, settingsRevision: 4)
+        await second.setCodeMapsGloballyDisabled(false, settingsRevision: 4)
+        _ = try await waitForGraphCompletion(engine: engine, rootID: loadedFirst.id)
+        let stillPaused = await second.currentCodemapRootStatusUpdate()
+        XCTAssertTrue(stillPaused.roots.allSatisfy(\.isGenerationSuspended))
+        _ = await second.setCodemapGenerationSuspended(rootID: loadedSecond.id, suspended: false)
+        _ = try await waitForGraphCompletion(engine: engine, rootID: loadedSecond.id)
+    }
+
+    func testGlobalReenableResumesWhenStoreAndEngineDeliveriesAreReordered() async throws {
+        let repository = try ReviewGitRepositoryFixture(name: #function)
+        let rootURL = try repository.makeRepository(
+            named: "root", files: ["Sources/Feature.swift": "struct ReenabledFeature {}\n"]
+        )
+        let disabled = CodemapLockedValues<Bool>()
+        disabled.append(false)
+        let fixture = try CodemapStoreFixture(
+            name: #function, globalCodeMapsDisabled: { disabled.values.last ?? false }
+        )
+        let store = fixture.makeStore()
+        let loaded = try await store.loadRoot(path: rootURL.path)
+        addTeardownBlock {
+            await store.unloadRoot(id: loaded.id)
+            await fixture.shutdown()
+            repository.cleanup()
+        }
+        let engine = try fixture.runtime().bindingEngine()
+        _ = try await waitForGraphCompletion(engine: engine, rootID: loaded.id)
+        let initial = await engine.accounting()
+
+        // The engine receives ON, but the store's ON delivery is held until after OFF.
+        // Its store flag therefore still says enabled even though its graph was cancelled.
+        disabled.append(true)
+        await engine.refreshGlobalCodeMapsDisabled()
+        disabled.append(false)
+        await store.setCodeMapsGloballyDisabled(false, settingsRevision: 2)
+        await store.setCodeMapsGloballyDisabled(true, settingsRevision: 1)
+        let enabled = await store.currentCodemapRootStatusUpdate()
+        XCTAssertFalse(enabled.roots.isEmpty)
+        XCTAssertTrue(enabled.roots.allSatisfy { !$0.isGenerationSuspended })
+        // Do not deliver the engine's OFF callback until work has actually resumed.
+        // Otherwise that callback would mask the independent-observer ordering bug.
+        _ = try await waitForGraphCompletion(engine: engine, rootID: loaded.id)
+        let resumed = await engine.accounting()
+        XCTAssertGreaterThan(resumed.counters.graphIndexRunsStarted, initial.counters.graphIndexRunsStarted)
+        await engine.refreshGlobalCodeMapsDisabled()
+
+        // Also cover the normal store ON transition followed by store OFF ahead of engine OFF.
+        disabled.append(true)
+        await store.setCodeMapsGloballyDisabled(true, settingsRevision: 3)
+        await engine.refreshGlobalCodeMapsDisabled()
+        disabled.append(false)
+        await store.setCodeMapsGloballyDisabled(false, settingsRevision: 4)
+        _ = try await waitForGraphCompletion(engine: engine, rootID: loaded.id)
+        let resumedAgain = await engine.accounting()
+        XCTAssertGreaterThan(resumedAgain.counters.graphIndexRunsStarted, resumed.counters.graphIndexRunsStarted)
+        await engine.refreshGlobalCodeMapsDisabled()
+    }
+
     func testPlainRootRequiresExplicitOptInAndRevokesOnDisable() async throws {
         let workspace = try PlainWorkspaceFixture(name: #function)
         try workspace.write("export interface OptedInType { id: string }\n", to: "src/OptedIn.ts")
@@ -178,11 +1379,29 @@ final class CodemapAutomaticSelectionGraphNativeTests: XCTestCase {
             in: betaRoot
         )
 
-        let fixture = try CodemapStoreFixture(name: #function, forbidCodeMapGitProcesses: true)
+        let overlay = WorkspaceCodemapLiveOverlay()
+        let indexGate = SiblingRootIndexReadGate()
+        let fixture = try CodemapStoreFixture(
+            name: #function,
+            catalogTransform: { client in
+                WorkspaceCodemapBindingCatalogClient(
+                    client.resolveManifestBinding,
+                    readGraphIndexCatalogPage: { request in
+                        await indexGate.waitIfArmed(rootID: request.rootEpoch.rootID)
+                        return await client.readGraphIndexCatalogPage(request)
+                    },
+                    revalidateGraphIndexCatalogToken: client.revalidateGraphIndexCatalogToken,
+                    publishMarkerReadiness: client.publishMarkerReadiness,
+                    reportRootAuthorityInvalidated: client.reportRootAuthorityInvalidated
+                )
+            },
+            overlay: overlay, forbidCodeMapGitProcesses: true
+        )
         let store = fixture.makeProductionStore()
         let loadedAlpha = try await store.loadRoot(path: alphaRoot.path)
         let loadedBeta = try await store.loadRoot(path: betaRoot.path)
         addTeardownBlock {
+            await indexGate.release()
             await store.unloadRoot(id: loadedAlpha.id)
             await store.unloadRoot(id: loadedBeta.id)
             await fixture.shutdown()
@@ -221,6 +1440,8 @@ final class CodemapAutomaticSelectionGraphNativeTests: XCTestCase {
         let betaBuildsBeforeEdit = fixture.builtSourceTexts.values
             .count(where: { $0.contains("BetaOnlyProps") })
 
+        let indexReadEntered = expectation(description: "Edited-root background index is held before its catalog read")
+        await indexGate.arm(rootID: loadedAlpha.id, entered: indexReadEntered)
         try workspace.write(
             "export interface AlphaReplacedProps {\n  id: string;\n}\n",
             to: "src/App.ts",
@@ -230,6 +1451,8 @@ final class CodemapAutomaticSelectionGraphNativeTests: XCTestCase {
             rootID: loadedAlpha.id,
             deltas: [.fileModified("src/App.ts", Date())]
         )
+
+        await fulfillment(of: [indexReadEntered], timeout: 10)
 
         // Structure for both roots after the edit. The edited root must show its new symbol; the
         // untouched sibling must still show its own and must not be rebuilt.
@@ -253,25 +1476,39 @@ final class CodemapAutomaticSelectionGraphNativeTests: XCTestCase {
             "An edit in one root must not rebuild the sibling root's identically named source"
         )
 
-        let replacedAlpha = try await waitForReadySnapshot(
-            engine: engine,
-            rootEpoch: alphaAccounting.rootEpoch,
-            "edited sibling root maps its new symbol"
-        ) { snapshot in
-            Self.definitions(in: snapshot, fileID: alphaFile.id) == ["AlphaReplacedProps"]
-        }
+        // presentation() has already released its operation-owned demand. That revokes the
+        // live ready slot; while the independent background index is held, the graph has no
+        // replacement contribution. A generation fence alone is therefore not an index join.
+        let afterDemandRelease = try await snapshotAfterOverlayPublication(
+            engine: engine, overlay: overlay, rootEpoch: alphaAccounting.rootEpoch
+        )
+        XCTAssertEqual(definitions(in: afterDemandRelease, fileID: alphaFile.id), [])
+        XCTAssertFalse(afterDemandRelease.snapshot.coverage.isComplete)
+        let heldRoots = await engine.accounting().graphIndexRoots
+        let heldAlpha = try XCTUnwrap(heldRoots.first { $0.rootEpoch == alphaAccounting.rootEpoch })
+        XCTAssertNotEqual(heldAlpha.phase, .complete, "The index join must not accept pre-edit completion")
+        await indexGate.release()
+        _ = try await waitForGraphCompletion(engine: engine, rootID: loadedAlpha.id)
+        let replacedAlpha = try await snapshotAfterOverlayPublication(
+            engine: engine, overlay: overlay, rootEpoch: alphaAccounting.rootEpoch
+        )
+        XCTAssertEqual(definitions(in: replacedAlpha, fileID: alphaFile.id), ["AlphaReplacedProps"])
         XCTAssertFalse(
             definitions(in: replacedAlpha, fileID: alphaFile.id).contains("AlphaOnlyProps")
         )
         XCTAssertNil(replacedAlpha.snapshot.nodesByFileID[betaFile.id])
 
-        let untouchedBeta = try await requireReadySnapshot(
-            engine: engine,
-            rootEpoch: betaAccounting.rootEpoch
+        let untouchedBeta = try await snapshotAfterOverlayPublication(
+            engine: engine, overlay: overlay, rootEpoch: betaAccounting.rootEpoch
         )
         XCTAssertEqual(definitions(in: untouchedBeta, fileID: betaFile.id), ["BetaOnlyProps"])
         XCTAssertTrue(untouchedBeta.snapshot.coverage.isComplete)
         XCTAssertNil(untouchedBeta.snapshot.nodesByFileID[alphaFile.id])
+        XCTAssertEqual(
+            fixture.builtSourceTexts.values.count(where: { $0.contains("BetaOnlyProps") }),
+            betaBuildsBeforeEdit,
+            "The completed edited-root index must not rebuild its sibling either"
+        )
         XCTAssertEqual(fixture.codeMapGitProcessAttempts.values, [])
     }
 
@@ -518,6 +1755,14 @@ final class CodemapAutomaticSelectionGraphNativeTests: XCTestCase {
         let exhaustedPresentation = AgentWorkspaceCodemapPresentation.make(exhaustedStatus)
         XCTAssertTrue(exhaustedPresentation.canRetry)
         XCTAssertFalse(exhaustedPresentation.isActivelyMapping)
+        let retryAggregate = try await store.queryCodemapStructureGraphs(
+            seedFileIDs: [replacedFile.id], direction: nil, maximumDepth: 1,
+            budget: Self.graphOnlyStructureBudget, rootScope: .allLoaded
+        )
+        let retryDTO = await Self.structureDTO(retryAggregate)
+        XCTAssertEqual(retryDTO.roots.first?.index.state, .stopped)
+        XCTAssertEqual(retryDTO.roots.first?.index.reason, "graph_retry_exhausted")
+        XCTAssertNil(retryDTO.retry)
         let fencedDemand = await store.requestCodemapArtifact(forFileID: replacedFile.id)
         guard case let .unavailable(fencedReason) = fencedDemand else {
             return XCTFail("Demand must not be admitted after catalog recovery exhausts")
@@ -736,6 +1981,14 @@ final class CodemapAutomaticSelectionGraphNativeTests: XCTestCase {
         // including the capability record whose release writes the epoch's tombstone.
         let quiescedRoot = try await store.loadRoot(path: workspace.rootURL.path)
         addTeardownBlock { await store.unloadRoot(id: quiescedRoot.id) }
+        // Pause is now a durable path preference, not an epoch-local flag. This new
+        // lifetime must explicitly resume before exercising the quiesced cleanup case.
+        let restoredPause = await store.codemapRootStatusSnapshot(rootID: quiescedRoot.id)
+        XCTAssertEqual(restoredPause?.isGenerationSuspended, true)
+        let resumedQuiescedRoot = await store.setCodemapGenerationSuspended(
+            rootID: quiescedRoot.id, suspended: false
+        )
+        XCTAssertEqual(resumedQuiescedRoot, .changed)
         _ = try await waitForGraphCompletion(engine: engine, rootID: quiescedRoot.id)
         let beforeQuiescedUnload = await engine.capabilitySnapshotForTesting()
         XCTAssertEqual(beforeQuiescedUnload.activeRecordCount, 1)
@@ -889,10 +2142,47 @@ final class CodemapAutomaticSelectionGraphNativeTests: XCTestCase {
         XCTAssertFalse(fixture.builtSourceTexts.values.contains { $0.contains("OuterBlobOnly") })
     }
 
+    /// Presentation readiness does not imply that the graph has committed its publication.
+    /// Wait for the captured overlay generation, not for particular symbols or full coverage:
+    /// a pending or incorrect slot at that generation must still fail the caller's assertions.
+    private func snapshotAfterOverlayPublication(
+        engine: WorkspaceCodemapBindingEngine,
+        overlay: WorkspaceCodemapLiveOverlay,
+        rootEpoch: WorkspaceCodemapRootEpoch
+    ) async throws -> WorkspaceCodemapGraphPinnedSnapshot {
+        let maybeGraph = await engine.selectionGraph(rootEpoch: rootEpoch)
+        let graph = try XCTUnwrap(maybeGraph)
+        // Subscribe before capturing the target so its commit cannot be missed.
+        let events = await graph.statusUpdates()
+        let maybeTarget = await overlay.graphContributionGeneration(rootEpoch: rootEpoch)
+        let target = try XCTUnwrap(maybeTarget)
+        let published = XCTestExpectation(description: "graph applies captured overlay generation")
+        let snapshots = CodemapLockedValues<WorkspaceCodemapGraphPinnedSnapshot>()
+        let observer = Task {
+            for await status in events {
+                if status.revocationReason != nil {
+                    published.fulfill()
+                    return
+                }
+                guard status.appliedGeneration >= target else { continue }
+                if case let .ready(snapshot) = await graph.latestSnapshot() {
+                    snapshots.append(snapshot)
+                }
+                published.fulfill()
+                return
+            }
+        }
+        defer { observer.cancel() }
+        await fulfillment(of: [published], timeout: 10)
+        return try XCTUnwrap(snapshots.values.last)
+    }
+
     private func waitForGraphCompletion(
         engine: WorkspaceCodemapBindingEngine,
         rootID: UUID,
-        timeout: Duration = .seconds(20)
+        timeout: Duration = .seconds(120),
+        file: StaticString = #filePath,
+        line: UInt = #line
     ) async throws -> WorkspaceCodemapBindingEngineGraphIndexRootAccounting {
         let clock = ContinuousClock()
         let deadline = clock.now.advanced(by: timeout)
@@ -905,6 +2195,9 @@ final class CodemapAutomaticSelectionGraphNativeTests: XCTestCase {
             }
             try await Task.sleep(for: .milliseconds(25))
         }
+        let roots = await engine.accounting().graphIndexRoots
+        let states = roots.map { "phase=\($0.phase) retries=\($0.retryAttempt)" }
+        XCTFail("Graph completion timed out: \(states)", file: file, line: line)
         throw GraphWaitError.timedOut
     }
 
@@ -1009,6 +2302,25 @@ final class CodemapAutomaticSelectionGraphNativeTests: XCTestCase {
     }
 }
 
+private final class EmptyRootPauseDefaults: UserDefaults, @unchecked Sendable {
+    private let lock = NSLock()
+    private var pausedKeys: Set<String> = []
+
+    override func bool(forKey defaultName: String) -> Bool {
+        lock.withLock { pausedKeys.contains(defaultName) }
+    }
+
+    override func set(_ value: Bool, forKey defaultName: String) {
+        lock.withLock {
+            if value { pausedKeys.insert(defaultName) } else { pausedKeys.remove(defaultName) }
+        }
+    }
+
+    override func removeObject(forKey defaultName: String) {
+        _ = lock.withLock { pausedKeys.remove(defaultName) }
+    }
+}
+
 private enum GraphWaitError: Error {
     case timedOut
     case snapshotPending
@@ -1053,5 +2365,33 @@ private final class PlainWorkspaceFixture: Sendable {
 
     func cleanup() {
         try? FileManager.default.removeItem(at: sandbox)
+    }
+}
+
+private actor SiblingRootIndexReadGate {
+    private var rootID: UUID?
+    private var entered: XCTestExpectation?
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func arm(rootID: UUID, entered: XCTestExpectation) {
+        self.rootID = rootID
+        self.entered = entered
+    }
+
+    func waitIfArmed(rootID: UUID) async {
+        guard self.rootID == rootID else { return }
+        entered?.fulfill()
+        entered = nil
+        await withCheckedContinuation { waiters.append($0) }
+    }
+
+    func release() {
+        rootID = nil
+        entered = nil
+        let pending = waiters
+        waiters.removeAll()
+        for waiter in pending {
+            waiter.resume()
+        }
     }
 }

@@ -1,6 +1,9 @@
 import Foundation
 import MCP
+import RepoPromptFileSystem
 import RepoPromptFoundation
+import RepoPromptSettingsCore
+import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
 
 extension MCPServerViewModel {
@@ -58,11 +61,13 @@ extension MCPServerViewModel {
     /// Returns selection-aware workspace records for the resolved tab context snapshot.
     @MainActor
     func selectedRecordsForCurrentTabContext(
-        metadataOverride: RequestMetadata? = nil,
+        route routeResources: MCPHostRouteResources,
+        metadataOverride: MCPRequestMetadata? = nil,
         lookupContextOverride: WorkspaceLookupContext? = nil
     ) async throws -> [WorkspaceFileRecord] {
         do {
             let collections = try await selectionCollectionsForCurrentTabContext(
+                route: routeResources,
                 metadataOverride: metadataOverride,
                 lookupContextOverride: lookupContextOverride
             )
@@ -74,8 +79,8 @@ extension MCPServerViewModel {
 
     /// Returns the identifiers of files selected in the resolved tab context snapshot.
     @MainActor
-    func selectedRecordIDsForCurrentTabContext() async throws -> Set<UUID> {
-        let collections = try await selectionCollectionsForCurrentTabContext()
+    func selectedRecordIDsForCurrentTabContext(route routeResources: MCPHostRouteResources) async throws -> Set<UUID> {
+        let collections = try await selectionCollectionsForCurrentTabContext(route: routeResources)
         var ids = Set(collections.selected.map(\.entry.file.id))
         if effectiveMCPCodeMapUsage(promptVM.codeMapUsage) == .selected {
             ids.formUnion(collections.codemap.map(\.entry.file.id))
@@ -85,7 +90,7 @@ extension MCPServerViewModel {
 
     @MainActor
     func selectionCollections(
-        for context: TabContextSnapshot,
+        for context: MCPTabContextSnapshot,
         codeMapUsageOverride: CodeMapUsage? = nil,
         lookupContextOverride: WorkspaceLookupContext? = nil
     ) async -> SelectionReplyAssembler.SelectionCollections {
@@ -108,7 +113,7 @@ extension MCPServerViewModel {
     }
 
     @MainActor
-    func lookupContext(for context: TabContextSnapshot) async -> WorkspaceLookupContext {
+    func lookupContext(for context: MCPTabContextSnapshot) async -> WorkspaceLookupContext {
         if let authority = context.frozenFileToolAuthority,
            let workspaceManager
         {
@@ -133,15 +138,17 @@ extension MCPServerViewModel {
 
     @MainActor
     func selectionCollectionsForCurrentTabContext(
-        metadataOverride: RequestMetadata? = nil,
+        route routeResources: MCPHostRouteResources,
+        metadataOverride: MCPRequestMetadata? = nil,
         lookupContextOverride: WorkspaceLookupContext? = nil
     ) async throws -> SelectionReplyAssembler.SelectionCollections {
-        let metadata: RequestMetadata = if let metadataOverride {
+        let metadata: MCPRequestMetadata = if let metadataOverride {
             metadataOverride
         } else {
             await captureRequestMetadata()
         }
         let resolved = try resolveTabContextSnapshot(
+            route: routeResources,
             from: metadata,
             toolName: "selection",
             startMirroring: false
@@ -155,16 +162,18 @@ extension MCPServerViewModel {
 
     @MainActor
     func physicalSelectionForCurrentTabContext(
-        metadataOverride: RequestMetadata? = nil,
+        route routeResources: MCPHostRouteResources,
+        metadataOverride: MCPRequestMetadata? = nil,
         lookupContextOverride: WorkspaceLookupContext? = nil
     ) async throws -> StoredSelection {
         do {
-            let metadata: RequestMetadata = if let metadataOverride {
+            let metadata: MCPRequestMetadata = if let metadataOverride {
                 metadataOverride
             } else {
                 await captureRequestMetadata()
             }
             let resolved = try resolveTabContextSnapshot(
+                route: routeResources,
                 from: metadata,
                 toolName: "selection",
                 startMirroring: false

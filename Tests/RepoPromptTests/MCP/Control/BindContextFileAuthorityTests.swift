@@ -4,19 +4,196 @@ import MCP
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
 @testable import RepoPromptFoundation
+@testable import RepoPromptMCPServer
+import RepoPromptSettingsCore
+@testable import RepoPromptWorkspaceContext
 import XCTest
 
 #if DEBUG
     final class BindContextFileAuthorityTests: XCTestCase {
         @MainActor
+        func testRequestMetadataProjectsCapturedPacketWithoutLivePurposeRediscovery() async throws {
+            let fixture = try await makeFixture(rootPaths: [makeTemporaryRoot().path])
+            let metadata = MCPRequestMetadata(
+                connectionID: UUID(),
+                clientName: "Captured client",
+                windowID: fixture.window.windowID,
+                runPurpose: .agentModeRun,
+                tabContextHint: MCPTabContextHint(
+                    tabID: fixture.contextID,
+                    workspaceID: fixture.workspace.id,
+                    windowID: fixture.window.windowID
+                ),
+                invocationID: UUID(),
+                requestID: .string("captured-request")
+            )
+            let invocation = ToolInvocationContext.trustedLocal(toolName: "metadata_test", metadata: metadata)
+            let captured = await MCPInvocationContextBridge.withInvocation(invocation) {
+                await fixture.window.mcpServer.captureRequestMetadata()
+            }
+            XCTAssertEqual(captured.connectionID, metadata.connectionID)
+            XCTAssertEqual(captured.clientName, metadata.clientName)
+            XCTAssertEqual(captured.windowID, metadata.windowID)
+            XCTAssertEqual(captured.runPurpose, .agentModeRun)
+            XCTAssertEqual(captured.tabContextHint, metadata.tabContextHint)
+            XCTAssertEqual(captured.invocationID, metadata.invocationID)
+            XCTAssertEqual(captured.requestID, metadata.requestID)
+            XCTAssertNil(captured.explicitWindowRoutingHint)
+        }
+
+        @MainActor
+        func testCurrentTabContextRejectsAmbientConnectionWithoutCapturedInvocation() async throws {
+            let fixture = try await makeFixture(rootPaths: [makeTemporaryRoot().path])
+            try fixture.window.mcpServer.bindTabForConnection(
+                route: fixture.window.mcpServer.routeResources,
+                connectionID: fixture.connectionID,
+                clientName: "BindContextFileAuthorityTests",
+                tabID: fixture.contextID,
+                workspaceID: fixture.workspace.id,
+                windowID: fixture.window.windowID
+            )
+            do {
+                _ = try await ServerNetworkManager.currentConnectionIDTaskLocal.withValue(fixture.connectionID) {
+                    try await MCPInvocationContextBridge.currentTaskLocal.withValue(nil) {
+                        try await fixture.window.mcpServer.requireCurrentTabContext(route: fixture.window.mcpServer.routeResources, toolName: "metadata_test")
+                    }
+                }
+                XCTFail("Ambient connection affinity must not replace a captured invocation")
+            } catch let MCPError.invalidParams(message) {
+                XCTAssertEqual(message, "No active connection for metadata_test")
+            } catch {
+                XCTFail("Unexpected missing-invocation error: \(error)")
+            }
+        }
+
+        @MainActor
+        func testTabContextSnapshotPreservesDefaultsAndMutableCopyIsolation() {
+            let tabID = UUID()
+            let workspaceID = UUID()
+            let sessionID = UUID()
+            func snapshot(
+                activeAgentSessionID: UUID? = nil,
+                worktreeBindingState: AgentSessionWorktreeBindingState? = nil
+            ) -> MCPTabContextSnapshot {
+                MCPTabContextSnapshot(
+                    tabID: tabID,
+                    windowID: 41,
+                    workspaceID: workspaceID,
+                    promptText: "original",
+                    selection: StoredSelection(selectedPaths: ["Original.swift"]),
+                    selectedMetaPromptIDs: [],
+                    tabName: "Context",
+                    runID: nil,
+                    activeAgentSessionID: activeAgentSessionID,
+                    worktreeBindingState: worktreeBindingState,
+                    explicitlyBound: true
+                )
+            }
+            let original = snapshot()
+            XCTAssertFalse(original.usedAgentOutputAsPrompt)
+            XCTAssertEqual(original.selectionRevision, 0)
+            XCTAssertEqual(original.selectedContextBuilderPromptIDs, [])
+            XCTAssertEqual(original.readFileAutoSelectionGeneration, 0)
+            XCTAssertEqual(original.worktreeBindingState, .notApplicable)
+            XCTAssertNil(original.frozenFileToolAuthority)
+            XCTAssertNil(original.frozenLookupContext)
+            XCTAssertNil(original.contextBuilderReviewTargetResolution)
+            XCTAssertEqual(snapshot(activeAgentSessionID: sessionID).worktreeBindingState, .hydrated([]))
+            XCTAssertEqual(
+                snapshot(activeAgentSessionID: sessionID, worktreeBindingState: .unhydrated).worktreeBindingState,
+                .unhydrated
+            )
+
+            var copy = original
+            copy.promptText = "changed"
+            copy.selection = StoredSelection(selectedPaths: ["Changed.swift"])
+            copy.selectionRevision = 7
+            copy.readFileAutoSelectionGeneration = 9
+            copy.worktreeBindings = []
+            XCTAssertEqual(copy.worktreeBindingState, .hydrated([]))
+            XCTAssertEqual(copy.promptText, "changed")
+            XCTAssertEqual(copy.selection.selectedPaths, ["Changed.swift"])
+            XCTAssertEqual(copy.selectionRevision, 7)
+            XCTAssertEqual(copy.readFileAutoSelectionGeneration, 9)
+            XCTAssertEqual(original.promptText, "original")
+            XCTAssertEqual(original.selection.selectedPaths, ["Original.swift"])
+            XCTAssertEqual(original.selectionRevision, 0)
+            XCTAssertEqual(original.readFileAutoSelectionGeneration, 0)
+            XCTAssertEqual(original.worktreeBindingState, .notApplicable)
+            XCTAssertEqual(copy.tabID, original.tabID)
+            XCTAssertEqual(copy.workspaceID, original.workspaceID)
+            XCTAssertEqual(copy.explicitlyBound, original.explicitlyBound)
+        }
+
+        @MainActor
+        func testFrozenLookupReplacementInvalidatesOnlyTheChangedSnapshotCopy() async throws {
+            let fixture = try await makeFixture(rootPaths: [makeTemporaryRoot().path])
+            let authority = try await fixture.window.mcpServer.resolveFileToolAuthority(
+                route: fixture.window.mcpServer.routeResources,
+                tabID: fixture.contextID,
+                workspaceID: fixture.workspace.id
+            )
+            let original = MCPTabContextSnapshot(
+                tabID: fixture.contextID,
+                windowID: fixture.window.windowID,
+                workspaceID: fixture.workspace.id,
+                promptText: "",
+                selection: StoredSelection(),
+                selectedMetaPromptIDs: [],
+                tabName: "Context",
+                runID: nil,
+                frozenFileToolAuthority: authority,
+                explicitlyBound: true
+            )
+            var copy = original
+            copy.frozenLookupContext = authority.lookupContext
+            XCTAssertTrue(try XCTUnwrap(copy.frozenFileToolAuthority).hasSameRoutingAuthority(as: authority))
+            copy.frozenLookupContext = nil
+            XCTAssertNil(copy.frozenFileToolAuthority)
+            XCTAssertNil(copy.frozenLookupContext)
+            XCTAssertEqual(original.frozenLookupContext, authority.lookupContext)
+            XCTAssertTrue(try XCTUnwrap(original.frozenFileToolAuthority).hasSameRoutingAuthority(as: authority))
+        }
+
+        @MainActor
+        func testFrozenAuthorityCommitPropagatesOperationErrorAndFencesSupersededTicket() async throws {
+            let fixture = try await makeFixture(rootPaths: [makeTemporaryRoot().path])
+            let authority = try await fixture.window.mcpServer.resolveFileToolAuthority(
+                route: fixture.window.mcpServer.routeResources,
+                tabID: fixture.contextID,
+                workspaceID: fixture.workspace.id
+            )
+            var attempts = 0
+            do {
+                _ = try authority.performIfCurrent(workspaceManager: fixture.window.workspaceManager) {
+                    attempts += 1
+                    throw AffinityFailure.injected
+                }
+                XCTFail("A current-authority operation error must propagate")
+            } catch AffinityFailure.injected {
+                XCTAssertEqual(attempts, 1)
+            } catch {
+                XCTFail("Unexpected operation error: \(error)")
+            }
+            fixture.window.workspaceManager.republishReadyRootCatalogWithNextGenerationForTesting()
+            let performed = try authority.performIfCurrent(workspaceManager: fixture.window.workspaceManager) {
+                attempts += 1
+            }
+            XCTAssertFalse(performed)
+            XCTAssertEqual(attempts, 1, "A superseded ticket must not enter the mutation body")
+        }
+
+        @MainActor
         func testBindStoresAuthorityConsumedByNextFileOperation() async throws {
             let fixture = try await makeFixture(rootPaths: [makeTemporaryRoot().path])
             let authority = try await fixture.window.mcpServer.resolveFileToolAuthority(
+                route: fixture.window.mcpServer.routeResources,
                 tabID: fixture.contextID,
                 workspaceID: fixture.workspace.id
             )
 
             try fixture.window.mcpServer.bindTabForConnection(
+                route: fixture.window.mcpServer.routeResources,
                 connectionID: fixture.connectionID,
                 clientName: "BindContextFileAuthorityTests",
                 tabID: fixture.contextID,
@@ -25,6 +202,7 @@ import XCTest
                 frozenFileToolAuthority: authority
             )
             let consumed = try await fixture.window.mcpServer.requiredFileToolLookupContext(
+                route: fixture.window.mcpServer.routeResources,
                 from: metadata(for: fixture)
             )
 
@@ -36,10 +214,12 @@ import XCTest
         func testRepeatedBindRefreshesStoredAuthorityWithoutChangingRoute() async throws {
             let fixture = try await makeFixture(rootPaths: [makeTemporaryRoot().path])
             let first = try await fixture.window.mcpServer.resolveFileToolAuthority(
+                route: fixture.window.mcpServer.routeResources,
                 tabID: fixture.contextID,
                 workspaceID: fixture.workspace.id
             )
             try fixture.window.mcpServer.bindTabForConnection(
+                route: fixture.window.mcpServer.routeResources,
                 connectionID: fixture.connectionID,
                 clientName: nil,
                 tabID: fixture.contextID,
@@ -49,17 +229,20 @@ import XCTest
             )
             fixture.window.workspaceManager.republishReadyRootCatalogWithNextGenerationForTesting()
             let refreshed = try await fixture.window.mcpServer.resolveFileToolAuthority(
+                route: fixture.window.mcpServer.routeResources,
                 tabID: fixture.contextID,
                 workspaceID: fixture.workspace.id
             )
 
             fixture.window.mcpServer.updateBoundFileToolAuthority(
+                route: fixture.window.mcpServer.routeResources,
                 connectionID: fixture.connectionID,
                 tabID: fixture.contextID,
                 workspaceID: fixture.workspace.id,
                 authority: refreshed
             )
             let consumed = try await fixture.window.mcpServer.requiredFileToolLookupContext(
+                route: fixture.window.mcpServer.routeResources,
                 from: metadata(for: fixture)
             )
 
@@ -71,10 +254,12 @@ import XCTest
         func testFailedReplacementPreservesPriorBinding() async throws {
             let fixture = try await makeFixture(rootPaths: [makeTemporaryRoot().path])
             let authority = try await fixture.window.mcpServer.resolveFileToolAuthority(
+                route: fixture.window.mcpServer.routeResources,
                 tabID: fixture.contextID,
                 workspaceID: fixture.workspace.id
             )
             try fixture.window.mcpServer.bindTabForConnection(
+                route: fixture.window.mcpServer.routeResources,
                 connectionID: fixture.connectionID,
                 clientName: nil,
                 tabID: fixture.contextID,
@@ -83,10 +268,12 @@ import XCTest
                 frozenFileToolAuthority: authority
             )
             let prior = fixture.window.mcpServer.connectionBindingSnapshot(
+                route: fixture.window.mcpServer.routeResources,
                 forConnection: fixture.connectionID
             )
 
             XCTAssertThrowsError(try fixture.window.mcpServer.bindTabForConnection(
+                route: fixture.window.mcpServer.routeResources,
                 connectionID: fixture.connectionID,
                 clientName: nil,
                 tabID: UUID(),
@@ -96,6 +283,7 @@ import XCTest
             ))
 
             let retained = fixture.window.mcpServer.connectionBindingSnapshot(
+                route: fixture.window.mcpServer.routeResources,
                 forConnection: fixture.connectionID
             )
             XCTAssertEqual(retained.windowID, prior.windowID)
@@ -108,6 +296,7 @@ import XCTest
         func testSupersededCatalogRejectsPreviouslyIssuedAuthority() async throws {
             let fixture = try await makeFixture(rootPaths: [makeTemporaryRoot().path])
             let authority = try await fixture.window.mcpServer.resolveFileToolAuthority(
+                route: fixture.window.mcpServer.routeResources,
                 tabID: fixture.contextID,
                 workspaceID: fixture.workspace.id
             )
@@ -119,12 +308,13 @@ import XCTest
                     store: fixture.window.promptManager.workspaceFileContextStore
                 )
                 XCTFail("A superseded readiness ticket must not remain usable")
-            } catch let failure as MCPServerViewModel.FileToolAuthorityFailure {
+            } catch let failure as MCPFileToolAuthorityFailure {
                 XCTAssertEqual(failure, .superseded)
             }
 
             var enteredCommit = false
             let performed = try await fixture.window.mcpServer.performIfFileToolAuthorityIsCurrent(
+                route: fixture.window.mcpServer.routeResources,
                 authority,
                 tabID: fixture.contextID,
                 workspaceID: fixture.workspace.id
@@ -139,6 +329,7 @@ import XCTest
         func testCanonicalRootMutationAfterCaptureRejectsAuthority() async throws {
             let fixture = try await makeFixture(rootPaths: [makeTemporaryRoot().path])
             let authority = try await fixture.window.mcpServer.resolveFileToolAuthority(
+                route: fixture.window.mcpServer.routeResources,
                 tabID: fixture.contextID,
                 workspaceID: fixture.workspace.id
             )
@@ -157,7 +348,7 @@ import XCTest
                     store: fixture.window.promptManager.workspaceFileContextStore
                 )
                 XCTFail("A changed canonical root set must invalidate captured authority")
-            } catch let failure as MCPServerViewModel.FileToolAuthorityFailure {
+            } catch let failure as MCPFileToolAuthorityFailure {
                 XCTAssertEqual(failure, .mismatchedProjection)
             }
         }
@@ -167,10 +358,12 @@ import XCTest
             let prior = try await makeFixture(rootPaths: [makeTemporaryRoot().path])
             let replacement = try await makeFixture(rootPaths: [makeTemporaryRoot().path])
             let priorAuthority = try await prior.window.mcpServer.resolveFileToolAuthority(
+                route: prior.window.mcpServer.routeResources,
                 tabID: prior.contextID,
                 workspaceID: prior.workspace.id
             )
             try prior.window.mcpServer.bindTabForConnection(
+                route: prior.window.mcpServer.routeResources,
                 connectionID: prior.connectionID,
                 clientName: nil,
                 tabID: prior.contextID,
@@ -179,6 +372,7 @@ import XCTest
                 frozenFileToolAuthority: priorAuthority
             )
             let replacementAuthority = try await replacement.window.mcpServer.resolveFileToolAuthority(
+                route: replacement.window.mcpServer.routeResources,
                 tabID: replacement.contextID,
                 workspaceID: replacement.workspace.id
             )
@@ -207,13 +401,13 @@ import XCTest
                 XCTAssertTrue(error is AffinityFailure)
             }
 
-            let retained = prior.window.mcpServer.connectionBindingSnapshot(forConnection: prior.connectionID)
+            let retained = prior.window.mcpServer.connectionBindingSnapshot(route: prior.window.mcpServer.routeResources, forConnection: prior.connectionID)
             XCTAssertEqual(retained.windowID, prior.window.windowID)
             XCTAssertEqual(retained.workspaceID, prior.workspace.id)
             XCTAssertEqual(retained.tabID, prior.contextID)
-            let consumed = try await prior.window.mcpServer.requiredFileToolLookupContext(from: metadata(for: prior))
+            let consumed = try await prior.window.mcpServer.requiredFileToolLookupContext(route: prior.window.mcpServer.routeResources, from: metadata(for: prior))
             XCTAssertTrue(priorAuthority.hasSameRoutingAuthority(as: consumed))
-            XCTAssertNil(replacement.window.mcpServer.boundTabID(forConnection: prior.connectionID))
+            XCTAssertNil(replacement.window.mcpServer.boundTabID(route: replacement.window.mcpServer.routeResources, forConnection: prior.connectionID))
         }
 
         @MainActor
@@ -221,15 +415,23 @@ import XCTest
             let prior = try await makeFixture(rootPaths: [makeTemporaryRoot().path])
             let replacement = try await makeFixture(rootPaths: [makeTemporaryRoot().path])
             let priorAuthority = try await prior.window.mcpServer.resolveFileToolAuthority(
-                tabID: prior.contextID, workspaceID: prior.workspace.id
+                route: prior.window.mcpServer.routeResources,
+                tabID: prior.contextID,
+                workspaceID: prior.workspace.id
             )
             try prior.window.mcpServer.bindTabForConnection(
-                connectionID: prior.connectionID, clientName: nil, tabID: prior.contextID,
-                workspaceID: prior.workspace.id, windowID: prior.window.windowID,
+                route: prior.window.mcpServer.routeResources,
+                connectionID: prior.connectionID,
+                clientName: nil,
+                tabID: prior.contextID,
+                workspaceID: prior.workspace.id,
+                windowID: prior.window.windowID,
                 frozenFileToolAuthority: priorAuthority
             )
             let replacementAuthority = try await replacement.window.mcpServer.resolveFileToolAuthority(
-                tabID: replacement.contextID, workspaceID: replacement.workspace.id
+                route: replacement.window.mcpServer.routeResources,
+                tabID: replacement.contextID,
+                workspaceID: replacement.workspace.id
             )
             let previousWindows = WindowStatesManager.shared.allWindows
             WindowStatesManager.shared.allWindows = [prior.window, replacement.window]
@@ -244,12 +446,12 @@ import XCTest
                 WindowStatesManager.shared.allWindows = previousWindows
                 await network.debugRemoveConnection(prior.connectionID)
             }
-            try await ServerNetworkManager.$currentConnectionID.withValue(prior.connectionID) {
+            try await ServerNetworkManager.currentConnectionIDTaskLocal.withValue(prior.connectionID) {
                 try await network.setActiveWindowForCurrentConnection(prior.window.windowID)
             }
             let service = WindowRoutingService(windowStates: WindowStatesManager.shared, networkMgr: network)
             let bind = Task { @MainActor in
-                try await ServerNetworkManager.$currentConnectionID.withValue(prior.connectionID) {
+                try await ServerNetworkManager.currentConnectionIDTaskLocal.withValue(prior.connectionID) {
                     try await service.test_bindTarget(
                         windowID: replacement.window.windowID, workspaceID: replacement.workspace.id,
                         tabID: replacement.contextID, repoPaths: replacement.workspace.repoPaths,
@@ -268,17 +470,19 @@ import XCTest
             } catch {}
             let retainedWindow = await network.selectedWindow(for: prior.connectionID)
             XCTAssertEqual(retainedWindow, prior.window.windowID)
-            XCTAssertEqual(prior.window.mcpServer.boundTabID(forConnection: prior.connectionID), prior.contextID)
-            XCTAssertNil(replacement.window.mcpServer.boundTabID(forConnection: prior.connectionID))
-            let consumed = try await prior.window.mcpServer.requiredFileToolLookupContext(from: metadata(for: prior))
+            XCTAssertEqual(prior.window.mcpServer.boundTabID(route: prior.window.mcpServer.routeResources, forConnection: prior.connectionID), prior.contextID)
+            XCTAssertNil(replacement.window.mcpServer.boundTabID(route: replacement.window.mcpServer.routeResources, forConnection: prior.connectionID))
+            let consumed = try await prior.window.mcpServer.requiredFileToolLookupContext(route: prior.window.mcpServer.routeResources, from: metadata(for: prior))
             XCTAssertTrue(priorAuthority.hasSameRoutingAuthority(as: consumed))
 
             // A failed transaction must settle and permit a subsequent valid replacement.
             replacement.window.mcpServer.setAfterFileToolLookupContextRootValidationForTesting(nil)
             let refreshed = try await replacement.window.mcpServer.resolveFileToolAuthority(
-                tabID: replacement.contextID, workspaceID: replacement.workspace.id
+                route: replacement.window.mcpServer.routeResources,
+                tabID: replacement.contextID,
+                workspaceID: replacement.workspace.id
             )
-            let changed = try await ServerNetworkManager.$currentConnectionID.withValue(prior.connectionID) {
+            let changed = try await ServerNetworkManager.currentConnectionIDTaskLocal.withValue(prior.connectionID) {
                 try await service.test_bindTarget(
                     windowID: replacement.window.windowID, workspaceID: replacement.workspace.id,
                     tabID: replacement.contextID, repoPaths: replacement.workspace.repoPaths,
@@ -288,8 +492,8 @@ import XCTest
             XCTAssertTrue(changed)
             let finalWindow = await network.selectedWindow(for: prior.connectionID)
             XCTAssertEqual(finalWindow, replacement.window.windowID)
-            XCTAssertNil(prior.window.mcpServer.boundTabID(forConnection: prior.connectionID))
-            XCTAssertEqual(replacement.window.mcpServer.boundTabID(forConnection: prior.connectionID), replacement.contextID)
+            XCTAssertNil(prior.window.mcpServer.boundTabID(route: prior.window.mcpServer.routeResources, forConnection: prior.connectionID))
+            XCTAssertEqual(replacement.window.mcpServer.boundTabID(route: replacement.window.mcpServer.routeResources, forConnection: prior.connectionID), replacement.contextID)
         }
 
         @MainActor
@@ -302,7 +506,7 @@ import XCTest
                 await network.debugRemoveConnection(connectionID)
             }
             let first = Task { @MainActor in
-                try await ServerNetworkManager.$currentConnectionID.withValue(connectionID) {
+                try await ServerNetworkManager.currentConnectionIDTaskLocal.withValue(connectionID) {
                     try await network.withValidatedWindowBinding(windowID: 101, connectionID: connectionID) {
                         await gate.hold()
                         try Task.checkCancellation()
@@ -320,7 +524,7 @@ import XCTest
             let cancelled = Task { @MainActor in
                 defer { cancelledSettled.fulfill() }
                 do {
-                    try await ServerNetworkManager.$currentConnectionID.withValue(connectionID) {
+                    try await ServerNetworkManager.currentConnectionIDTaskLocal.withValue(connectionID) {
                         try await network.setActiveWindowForCurrentConnection(202)
                     }
                     XCTFail("Canceled queued transaction must not publish")
@@ -341,12 +545,12 @@ import XCTest
             try await cancelled.value
             let predecessorSelection = await network.selectedWindow(for: connectionID)
             XCTAssertEqual(predecessorSelection, 101)
-            try await ServerNetworkManager.$currentConnectionID.withValue(connectionID) {
+            try await ServerNetworkManager.currentConnectionIDTaskLocal.withValue(connectionID) {
                 try await network.setActiveWindowForCurrentConnection(303)
             }
             let selected = await network.selectedWindow(for: connectionID)
             XCTAssertEqual(selected, 303)
-            try await ServerNetworkManager.$currentConnectionID.withValue(connectionID) {
+            try await ServerNetworkManager.currentConnectionIDTaskLocal.withValue(connectionID) {
                 try await network.clearActiveWindowForCurrentConnection()
             }
             let cleared = await network.selectedWindow(for: connectionID)
@@ -371,14 +575,20 @@ import XCTest
             let fixture = try await makeFixture(rootPaths: [root.path])
             let server = fixture.window.mcpServer
             let authority = try await server.resolveFileToolAuthority(
-                tabID: fixture.contextID, workspaceID: fixture.workspace.id
+                route: server.routeResources,
+                tabID: fixture.contextID,
+                workspaceID: fixture.workspace.id
             )
             try server.bindTabForConnection(
-                connectionID: fixture.connectionID, clientName: nil, tabID: fixture.contextID,
-                workspaceID: fixture.workspace.id, windowID: fixture.window.windowID,
+                route: server.routeResources,
+                connectionID: fixture.connectionID,
+                clientName: nil,
+                tabID: fixture.contextID,
+                workspaceID: fixture.workspace.id,
+                windowID: fixture.window.windowID,
                 frozenFileToolAuthority: authority
             )
-            let context = try XCTUnwrap(server.tabContextByConnectionID[fixture.connectionID])
+            let context = try XCTUnwrap(server.runRouteBindings.tabContextByConnectionID[fixture.connectionID])
             let key = MCPReadFileAutoSelectionCoordinator.ContextKey(
                 windowID: fixture.window.windowID, workspaceID: fixture.workspace.id,
                 tabID: fixture.contextID, route: .bound(connectionID: fixture.connectionID, runID: nil),
@@ -390,7 +600,7 @@ import XCTest
             tab.selection = StoredSelection(selectedPaths: [], codemapAutoEnabled: true)
             XCTAssertTrue(manager.updateComposeTabStoredOnly(tab, inWorkspaceID: fixture.workspace.id))
             let prior = tab.selection
-            let coordinator = server.readFileAutoSelectionCoordinator
+            let coordinator = server.readFileAutoSelectionCoordinator(route: server.routeResources)
             let gate = RootHydrationSuspensionGate()
             if atCommitBoundary {
                 let selectionCoordinator = try XCTUnwrap(server.selectionCoordinator)
@@ -409,7 +619,7 @@ import XCTest
             ))
             await gate.waitUntilHeld()
             manager.republishReadyRootCatalogWithNextGenerationForTesting()
-            XCTAssertTrue(server.isReadFileAutoSelectionContextCurrent(key), "Tab identity deliberately stays unchanged")
+            XCTAssertTrue(server.isReadFileAutoSelectionContextCurrent(route: server.routeResources, key), "Tab identity deliberately stays unchanged")
             await gate.release()
             let result = await coordinator.drain(.canonicalSelection, for: key)
             XCTAssertEqual(result, .completed)
@@ -426,7 +636,9 @@ import XCTest
             let fixture = try await makeFixture(rootPaths: [makeTemporaryRoot().path])
             let server = fixture.window.mcpServer
             let canonical = try await server.resolveFileToolAuthority(
-                tabID: fixture.contextID, workspaceID: fixture.workspace.id
+                route: server.routeResources,
+                tabID: fixture.contextID,
+                workspaceID: fixture.workspace.id
             )
             let store = fixture.window.workspaceFileContextStore
             let physicalURL = try makeTemporaryRoot()
@@ -445,16 +657,20 @@ import XCTest
                 )]
             )
             let context = WorkspaceLookupContext(rootScope: projection.lookupRootScope, bindingProjection: projection)
-            let authority = try await MCPServerViewModel.FrozenFileToolAuthority.capture(
+            let authority = try await MCPFrozenFileToolAuthority.capture(
                 lookupContext: context, rootCatalogSnapshot: canonical.rootCatalogSnapshot,
                 store: store, sourceIdentity: canonical.sourceIdentity
             )
             try server.bindTabForConnection(
-                connectionID: fixture.connectionID, clientName: nil, tabID: fixture.contextID,
-                workspaceID: fixture.workspace.id, windowID: fixture.window.windowID,
+                route: server.routeResources,
+                connectionID: fixture.connectionID,
+                clientName: nil,
+                tabID: fixture.contextID,
+                workspaceID: fixture.workspace.id,
+                windowID: fixture.window.windowID,
                 frozenFileToolAuthority: authority
             )
-            let bound = try XCTUnwrap(server.tabContextByConnectionID[fixture.connectionID])
+            let bound = try XCTUnwrap(server.runRouteBindings.tabContextByConnectionID[fixture.connectionID])
             let key = MCPReadFileAutoSelectionCoordinator.ContextKey(
                 windowID: fixture.window.windowID, workspaceID: fixture.workspace.id, tabID: fixture.contextID,
                 route: .bound(connectionID: fixture.connectionID, runID: nil),
@@ -472,19 +688,23 @@ import XCTest
             }
             let apply = Task { @MainActor in
                 await server.acceptReadFileAutoSelection(
+                    route: server.routeResources,
                     selection: StoredSelection(
                         selectedPaths: prior.selectedPaths + [physicalURL.appendingPathComponent("Sentinel.swift").path],
                         manualCodemapPaths: prior.manualCodemapPaths,
                         slices: prior.slices,
                         codemapAutoEnabled: false
                     ),
-                    lookupContext: context, contextKey: key, expectedBaseSelection: prior,
-                    automaticCodemapDisposition: .disableAutomaticPreservingManual, authority: authority
+                    lookupContext: context,
+                    contextKey: key,
+                    expectedBaseSelection: prior,
+                    automaticCodemapDisposition: .disableAutomaticPreservingManual,
+                    authority: authority
                 )
             }
             await gate.waitUntilHeld()
             await store.unloadRoot(id: physicalRecord.id)
-            XCTAssertTrue(server.isReadFileAutoSelectionContextCurrent(key))
+            XCTAssertTrue(server.isReadFileAutoSelectionContextCurrent(route: server.routeResources, key))
             await gate.release()
             let result = await apply.value
             XCTAssertNil(result)
@@ -612,9 +832,75 @@ import XCTest
         }
 
         @MainActor
+        func testPublishedWorkspaceContractPreservesAppBindingAndCloseDiagnostic() async throws {
+            let parent = try makeTemporaryRoot()
+            let commaRoot = parent.appendingPathComponent("comma,root", isDirectory: true)
+            try FileManager.default.createDirectory(at: commaRoot, withIntermediateDirectories: true)
+            let fixture = try await makeFixture(rootPaths: [parent.path, commaRoot.path])
+            let previousWindows = WindowStatesManager.shared.allWindows
+            WindowStatesManager.shared.allWindows = [fixture.window]
+            addTeardownBlock { @MainActor in WindowStatesManager.shared.allWindows = previousWindows }
+            try await AppGlobalMCPServiceComposition.shared.ensureRegistered()
+            let enabled = await fixture.window.mcpServer.setWindowToolsEnabled(true)
+            XCTAssertTrue(enabled)
+            addTeardownBlock { @MainActor in _ = await fixture.window.mcpServer.setWindowToolsEnabled(false) }
+            let connection = try await makeProductionMCPConnection()
+            addTeardownBlock { await connection.cleanup() }
+
+            let tools = try await connection.client.listTools().tools
+            let bind = try XCTUnwrap(tools.first { $0.name == "bind_context" })
+            let properties = try XCTUnwrap(bind.inputSchema.objectValue?["properties"]?.objectValue)
+            XCTAssertEqual(properties["window_id"]?.objectValue?["type"], .string("integer"))
+            let forms = try XCTUnwrap(properties["working_dirs"]?.objectValue?["anyOf"]?.arrayValue)
+            XCTAssertEqual(forms.map { $0.objectValue?["type"] }, [.string("array"), .string("string")])
+            XCTAssertTrue(forms.allSatisfy { $0.objectValue?["description"]?.stringValue?.isEmpty == false })
+            let manage = try XCTUnwrap(tools.first { $0.name == "manage_workspaces" })
+            XCTAssertNotNil(manage.inputSchema.objectValue?["properties"]?.objectValue?["window_id"])
+            XCTAssertEqual(manage.inputSchema.objectValue?["required"], .array([.string("action")]))
+            XCTAssertTrue(manage.description?.contains("Required for select_tab and close_tab") == true)
+
+            // SDK inputs exercise the restored app selector and both compatible root forms.
+            for selectors: [String: Value] in [
+                ["window_id": .int(fixture.window.windowID)],
+                ["working_dirs": .array([.string(parent.path), .string(commaRoot.path)])],
+                ["working_dirs": .string(parent.path)]
+            ] {
+                let result = try await connection.client.callTool(
+                    name: "bind_context",
+                    arguments:
+                    selectors.merging(["op": .string("bind"), "_rawJSON": .bool(true)]) { _, new in new }
+                )
+                XCTAssertNotEqual(result.isError, true, toolText(result))
+                let response = try JSONDecoder().decode(BindContextResponse.self, from: Data(toolText(result).utf8))
+                XCTAssertEqual(response.binding.contextID, fixture.contextID)
+                XCTAssertTrue(response.binding.explicit)
+            }
+            // No explicit window_id: keep the existing schema-dependent app window injection usable.
+            let listed = try await connection.client.callTool(name: "manage_workspaces", arguments: [
+                "action": .string("list_tabs"), "_rawJSON": .bool(true)
+            ])
+            XCTAssertNotEqual(listed.isError, true, toolText(listed))
+            let before = fixture.window.workspaceManager.activeWorkspace?.composeTabs.map(\.id)
+            let diagnostic: String
+            do {
+                let refused = try await connection.client.callTool(name: "manage_workspaces", arguments: [
+                    "action": .string("close_tab"), "_rawJSON": .bool(true)
+                ])
+                XCTAssertEqual(refused.isError, true, toolText(refused))
+                diagnostic = toolText(refused)
+            } catch {
+                diagnostic = String(describing: error)
+            }
+            XCTAssertTrue(diagnostic.contains("Missing required 'tab' parameter (UUID or name) for 'close_tab' action."), diagnostic)
+            XCTAssertFalse(diagnostic.contains("'context_id'"), diagnostic)
+            XCTAssertEqual(fixture.window.workspaceManager.activeWorkspace?.composeTabs.map(\.id), before)
+        }
+
+        @MainActor
         func testGenuinelyRootlessBindProducesExplicitEmptyAuthority() async throws {
             let fixture = try await makeFixture(rootPaths: [])
             let authority = try await fixture.window.mcpServer.resolveFileToolAuthority(
+                route: fixture.window.mcpServer.routeResources,
                 tabID: fixture.contextID,
                 workspaceID: fixture.workspace.id
             )
@@ -677,7 +963,7 @@ import XCTest
                 "_rawJSON": .bool(true)
             ])
             XCTAssertNotEqual(selected.isError, true, toolText(selected))
-            XCTAssertNil(fixture.window.mcpServer.boundTabID(forConnection: connection.connectionID))
+            XCTAssertNil(fixture.window.mcpServer.boundTabID(route: fixture.window.mcpServer.routeResources, forConnection: connection.connectionID))
             XCTAssertEqual(fixture.window.workspaceManager.composeTab(for: identity)?.selection, initialSelection)
         }
 
@@ -685,15 +971,15 @@ import XCTest
         func testRunScopedOneShotHintStillRequiresConnectionAuthority() async throws {
             let fixture = try await makeFixture(rootPaths: [makeTemporaryRoot().path])
             let runID = UUID()
-            fixture.window.mcpServer.connectionIDToRunID[fixture.connectionID] = runID
+            fixture.window.mcpServer.runRouteBindings.connectionIDToRunID[fixture.connectionID] = runID
             addTeardownBlock { @MainActor in
-                fixture.window.mcpServer.connectionIDToRunID.removeValue(forKey: fixture.connectionID)
+                fixture.window.mcpServer.runRouteBindings.connectionIDToRunID.removeValue(forKey: fixture.connectionID)
             }
-            let metadata = MCPServerViewModel.RequestMetadata(
+            let metadata = MCPRequestMetadata(
                 connectionID: fixture.connectionID,
                 clientName: "BindContextFileAuthorityTests",
                 windowID: fixture.window.windowID,
-                tabContextHint: MCPServerViewModel.TabContextHint(
+                tabContextHint: MCPTabContextHint(
                     tabID: fixture.contextID,
                     workspaceID: fixture.workspace.id,
                     windowID: fixture.window.windowID
@@ -701,9 +987,9 @@ import XCTest
             )
 
             do {
-                _ = try await fixture.window.mcpServer.requiredFileToolLookupContext(from: metadata)
+                _ = try await fixture.window.mcpServer.requiredFileToolLookupContext(route: fixture.window.mcpServer.routeResources, from: metadata)
                 XCTFail("A run-scoped hint without a connection binding must fail closed")
-            } catch let failure as MCPServerViewModel.FileToolAuthorityFailure {
+            } catch let failure as MCPFileToolAuthorityFailure {
                 XCTAssertEqual(failure, .superseded)
             }
         }
@@ -744,6 +1030,59 @@ import XCTest
             XCTAssertEqual(reply.files, [])
         }
 
+        @MainActor
+        func testStartExpiryDuringSourceBindingAwaitSkipsRebindWithoutWithdrawingChild() async throws {
+            let childTabID = UUID()
+            let fixture = try await makeFixture(rootPaths: [makeTemporaryRoot().path], extraTabIDs: [childTabID])
+            let server = fixture.window.mcpServer
+            let metadata = metadata(for: fixture)
+            try server.bindTabForConnection(route: server.routeResources, connectionID: fixture.connectionID, clientName: nil, tabID: fixture.contextID, workspaceID: fixture.workspace.id, windowID: fixture.window.windowID)
+            let prior = server.connectionBindingSnapshot(route: server.routeResources, forConnection: fixture.connectionID)
+            let gate = RootHydrationSuspensionGate()
+            var bindingReached = false
+            server.test_shouldPreserveAgentRunSourceBinding = { _, _ in bindingReached = true
+                await gate.hold()
+                return false
+            }
+            addTeardownBlock { await gate.release() }
+            defer { server.test_shouldPreserveAgentRunSourceBinding = nil }
+            let vm = fixture.window.agentModeViewModel
+            let target = try await vm.mcpResolveOrCreateSessionTarget(tabID: childTabID, sessionID: nil, createIfNeeded: true, sessionName: nil)
+            let expiry = AgentRunStartExpiry(toolName: "agent_explore", budgetSeconds: 5)
+            let dispatched = expectation(description: "accepted child dispatches after expiry")
+            let callerReturned = expectation(description: "binding caller returns before release")
+            let caller = Task {
+                defer { callerReturned.fulfill() }
+                return try await AgentRunStartBudget.run(expiry: expiry) {
+                    let result = try await AgentExternalMCPRunStarter.startApplyingRequestBindingPolicy(
+                        target: target, message: "test", metadata: metadata,
+                        bindCurrentRequestToTab: { tab, metadata, expiry in
+                            try await server.bindCurrentRequestToTabIfPossible(route: server.routeResources, tabID: tab, metadata: metadata, startExpiry: expiry)
+                        }, agentModeVM: vm, agentRaw: nil, modelRaw: nil, reasoningEffortRaw: nil,
+                        dispatchInstruction: { _, _, _, _, _ in dispatched.fulfill()
+                            return .startedRun
+                        }, startExpiry: expiry
+                    )
+                    return Value.object(result.snapshot.asObject())
+                } onExpiry: {
+                    XCTAssertTrue(bindingReached, "Expiry must occur at the held binding stage")
+                    XCTAssertNotNil(expiry.activatedSessionID)
+                    return AgentRunMCPToolService.startExpiryValue(sessionID: expiry.activatedSessionID ?? UUID(), agentModeVM: vm)
+                }
+            }
+            await fulfillment(of: [callerReturned], timeout: 6)
+            await gate.release()
+            let reply = try await caller.value
+            XCTAssertEqual(reply.objectValue?["status"], .string("running"))
+            await gate.release()
+            await fulfillment(of: [dispatched], timeout: 3)
+            XCTAssertEqual(server.connectionBindingSnapshot(route: server.routeResources, forConnection: fixture.connectionID).tabID, prior.tabID)
+            XCTAssertNotNil(try vm.mcpRuntime.registration(sessionID: XCTUnwrap(target.sessionID)))
+            // Nil tokens preserve the existing manage-session binding policy.
+            try await server.bindCurrentRequestToTabIfPossible(route: server.routeResources, tabID: childTabID, metadata: metadata)
+            XCTAssertEqual(server.connectionBindingSnapshot(route: server.routeResources, forConnection: fixture.connectionID).tabID, childTabID)
+        }
+
         private func failureValue(tool: String, args: [String: Value]) throws -> Value {
             try MCPFileToolProvider.authorityFailureValue(
                 toolName: tool,
@@ -753,7 +1092,7 @@ import XCTest
         }
 
         @MainActor
-        private func makeFixture(rootPaths: [String]) async throws -> Fixture {
+        private func makeFixture(rootPaths: [String], extraTabIDs: [UUID] = []) async throws -> Fixture {
             let previousAutoStart = GlobalSettingsStore.shared.mcpAutoStart()
             GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)
             defer { GlobalSettingsStore.shared.setMCPAutoStart(previousAutoStart, commit: false) }
@@ -763,7 +1102,7 @@ import XCTest
             let workspace = WorkspaceModel(
                 name: "Authority",
                 repoPaths: rootPaths,
-                composeTabs: [ComposeTabState(id: contextID, name: "Context")],
+                composeTabs: [ComposeTabState(id: contextID, name: "Context")] + extraTabIDs.map { ComposeTabState(id: $0, name: "Extra") },
                 activeComposeTabID: contextID
             )
             window.workspaceManager.workspaces = [workspace]
@@ -790,8 +1129,8 @@ import XCTest
         }
 
         @MainActor
-        private func metadata(for fixture: Fixture) -> MCPServerViewModel.RequestMetadata {
-            MCPServerViewModel.RequestMetadata(
+        private func metadata(for fixture: Fixture) -> MCPRequestMetadata {
+            MCPRequestMetadata(
                 connectionID: fixture.connectionID,
                 clientName: "BindContextFileAuthorityTests",
                 windowID: fixture.window.windowID

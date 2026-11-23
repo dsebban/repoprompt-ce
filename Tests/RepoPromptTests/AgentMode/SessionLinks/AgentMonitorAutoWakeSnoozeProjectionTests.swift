@@ -74,7 +74,6 @@ final class AgentMonitorAutoWakeSnoozeProjectionTests: XCTestCase {
     private func props(_ fixture: Fixture) -> AgentMonitorPillProps {
         AgentMonitorPillProps(
             sessionID: fixture.endpoint.sessionID,
-            sidebarOversightMenu: nil,
             outbound: [AgentMonitorPillProps.Outbound(
                 linkID: fixture.reference.linkID,
                 generation: fixture.reference.generation,
@@ -289,7 +288,7 @@ final class AgentMonitorAutoWakeSnoozeProjectionTests: XCTestCase {
     /// pruning.
     func testEverySnoozeWriteRepaintsThroughTheSingleMapCommit() throws {
         let coordinator = try source(
-            "Sources/RepoPrompt/Features/AgentMode/Runtime/SessionLinks/AgentModeViewModel+SessionLinkAutoWake.swift"
+            "Sources/RepoPrompt/Features/AgentMode/Runtime/SessionLinks/AgentSessionLinkExecutionRuntime+Wake.swift"
         )
         XCTAssertEqual(
             coordinator.components(separatedBy: "session.oversight.autoWakeSnoozes = ").count - 1,

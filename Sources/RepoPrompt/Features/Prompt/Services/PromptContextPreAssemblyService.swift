@@ -1,5 +1,7 @@
 import Foundation
 import RepoPromptFoundation
+import RepoPromptSettingsCore
+import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
 
 enum SelectedGitDiffArtifactPolicy {
@@ -340,6 +342,12 @@ enum PromptContextPreAssemblyService {
             entries: allEntries,
             rootScope: prepared.ordinaryRootScope
         )
+        if request.finalReviewAuthorization != nil,
+           case let .automatic(result) = gitDiffResolution,
+           let reason = result.authorizationFailure
+        {
+            throw reason
+        }
         let packagingEntries = entriesForPackaging(request: request, entries: allEntries)
 
         return PromptContextPreAssemblyResult(

@@ -43,11 +43,11 @@ the closed app's version history.
 
 ## Bundled Codex artifact
 
-Debug and release packaging include the complete official OpenAI Codex 0.159.0
+Debug and release packaging include the complete official OpenAI Codex 0.170.0
 standalone package. The authority is the repository-owned
 [`Vendor/Codex/manifest.json`](../Vendor/Codex/manifest.json), which pins the
-official [`rust-v0.159.0` release](https://github.com/openai/codex/releases/tag/rust-v0.159.0),
-the official [`codex-package_SHA256SUMS`](https://github.com/openai/codex/releases/download/rust-v0.159.0/codex-package_SHA256SUMS),
+official [`rust-v0.170.0` release](https://github.com/openai/codex/releases/tag/rust-v0.170.0),
+the official [`codex-package_SHA256SUMS`](https://github.com/openai/codex/releases/download/rust-v0.170.0/codex-package_SHA256SUMS),
 both macOS package assets, their complete extracted layouts, file hashes,
 architectures, and primary executable signing identities. The upstream release
 publishes SHA-256 sums but does not document a public GPG, minisign, or SLSA
@@ -79,12 +79,11 @@ contains only its selected target directory, while explicit
 contain both `aarch64-apple-darwin/` and `x86_64-apple-darwin/`. Runtime selection
 fails closed unless the package matching the running app architecture is present.
 Each target subtree preserves `codex-package.json`, `bin/codex`,
-`bin/codex-code-mode-host`, `codex-resources/`, `codex-path/`, and all additional
-package resources; the binaries inside remain thin and must match the directory's
-target architecture. Codex 0.156.0 adds `codex-resources/voice/`, including a
-voice host, native libraries/plugins, source provenance, and their licences. All
-30 macOS Mach-Os are Developer ID signed by `OpenAI OpCo, LLC` (team
-`2DC432GLL2`) with hardened runtime and timestamps in the official packages.
+`bin/codex-code-mode-host`, `bin/codex-exec-server`, `codex-resources/`,
+`codex-path/`, and all additional package resources. Every binary is thin and matches its target architecture. Codex 0.156.0 adds `codex-resources/voice/`, including a
+voice host, native libraries/plugins, source provenance, and their licences.
+Each architecture has 30 Mach-Os. The three executables under `bin/` are Developer ID signed by
+`OpenAI OpCo, LLC` (team `2DC432GLL2`) with hardened runtime and timestamps.
 
 Host-native debug packaging preserves those upstream signatures and exact bytes.
 Privileged release signing deliberately re-signs every manifest-owned Mach-O with
@@ -111,14 +110,16 @@ retain the process-wide active selection until relaunch. Model availability cont
 come from runtime metadata and existing explicit model selections are not rewritten.
 External version validation uses the captured launch environment, including its interpreter
 search path.
-RepoPrompt rejects custom executables older than 0.149.0, the last proven external
-compatibility floor. This is intentionally distinct from the exact bundled and schema-gate
-pin at 0.159.0: the bounded 0.159.0 app-server projection passes unchanged from the
-0.156.1 contract at 45 methods, 193 parameter paths, and 93 response paths, and no new outgoing
-request requires 0.159.0. Bundled and external runtimes both use
+RepoPrompt rejects custom executables older than 0.155.0, the first stable Codex minor
+with the rollout writer locks needed for safe background compression in a shared home.
+This storage compatibility floor is distinct from the bundled and schema-gate pin.
+Bundled and external runtimes both use
 RepoPrompt-owned `CODEX_HOME` and `CODEX_SQLITE_HOME` directories under
 `~/Library/Application Support/RepoPrompt CE/Codex/{Debug,Release}/`, leaving
 `~/.codex` and official Codex App state untouched.
+
+For the opt-in user MCP snapshot import and its isolation/permission contract, see
+[Codex user MCP import](architecture/codex-user-mcp-import.md).
 
 Within that isolated `config.toml`, RepoPrompt owns the
 `[mcp_servers.RepoPromptCE]` launch/policy keys, the managed global tool-output
@@ -129,10 +130,10 @@ instead of guessing when the code-mode policy is ambiguous, uses dotted or inlin
 definitions that would redefine the owned table/keys, or uses
 `non_prefixed_mcp_tool_names`.
 
-The standalone package also contains the upstream Zsh executable at
-`codex-resources/zsh/bin/zsh`. Its exact Zsh 5.9 licence is included as
-[`ThirdPartyLicenses/codex/ZSH-LICENCE`](../ThirdPartyLicenses/codex/ZSH-LICENCE)
-and is covered by the packaged legal inventory checksum contract.
+The 0.170.0 packages add `bin/codex-exec-server`. Both architectures pin the
+helper's OpenAI signature and assign it the empty release entitlement profile.
+The voice runtime's source inventory is refreshed for PCRE2 10.48. Future
+unreviewed layout drift still fails the guarded candidate tool.
 
 To diagnose acquisition independently of a build, run:
 
@@ -140,7 +141,7 @@ To diagnose acquisition independently of a build, run:
 python3 Scripts/codex_runtime_artifact.py acquire --arch all
 python3 Scripts/codex_runtime_artifact.py verify \
   --arch aarch64-apple-darwin \
-  --package .build/codex-runtime/0.159.0/aarch64-apple-darwin
+  --package .build/codex-runtime/0.170.0/aarch64-apple-darwin
 python3 Scripts/codex_runtime_artifact.py stage-bundle \
   --arch all \
   --cache-root .build/codex-runtime \
@@ -154,6 +155,49 @@ Rotate the pin only by reviewing a new official release and its checksum asset,
 updating every archive and exact-tree hash in the manifest, capturing the new
 license/notice files, and rerunning the offline artifact tests plus a protected
 release candidate. Never derive a new pin from an unverified local installation.
+
+### Computer Use release validation
+
+Issue #1423 reports companion authentication failures (`-10000 Sender process is
+not authenticated`) with a RepoPrompt-re-signed bundled Codex, but not with an
+OpenAI-signed external runtime. Those runtimes differed in version (0.159.0 versus
+0.163.0), so re-signing is a plausible cause, not a proven account of the
+companion's private authentication policy.
+
+RepoPrompt conservatively requires a valid OpenAI signing identity on the selected
+Codex executable before arming Computer Use, and verifies it again before spawning
+an armed app-server. This applies to bundled and external runtimes in every build
+mode. Ordinary `package_app.sh release`, local self-signed production installs,
+and contributor artifacts preserve OpenAI's nested signatures and are not blocked
+merely because they are release builds. Official privileged release signing still
+re-signs Codex; those runtimes show instructions for selecting an OpenAI-signed
+local executable under Settings → Codex CLI → Advanced and restarting. Signature
+validation is a prerequisite, not a guarantee of companion compatibility. No
+runtime is selected automatically and signing policy is unchanged.
+
+For each release candidate, record a separately authorized manual check (including
+app build, runtime version/source/signing team, companion version, and result):
+
+1. With a re-signed runtime and Computer Use enabled, `/computer-use` must show the
+   runtime requirement before opt-in or arming, even with a companion installed.
+2. With an OpenAI-signed runtime (bundled where signatures are preserved, or an
+   explicitly selected local executable after restart), arm Computer Use in a
+   top-level chat. With the user's macOS permissions, perform one non-destructive
+   companion call such as listing apps. Record unavailable prerequisites as
+   **not run**, not a pass. Do not grant permissions or operate the desktop
+   automatically, and restore runtime preferences only if requested.
+
+A read-only, opt-in XCTest can check the production static-code validator against
+an already-cached official binary (no downloads or Codex process launches):
+
+```bash
+REPOPROMPT_CODEX_CACHE_ROOT="$PWD/.build/codex-runtime" make dev-test FILTER=CodexComputerUseWorkflowTests
+```
+
+It skips when the host-target binary at `<cache>/<pinned-version>/<target>/bin/codex`
+is absent. The ordinary suite always checks that Security accepts the exact
+requirement syntax. Neither check is proof of live companion authentication.
+Debug tests and ordinary MCP smoke are not proof of release companion authentication.
 
 ### Guarded Codex update candidates
 
@@ -186,13 +230,10 @@ inventory/architecture, normalized-payload, and OpenAI signing-identity drift.
 The official output directory contains a proposed `candidate-manifest.json`,
 `candidate-provenance.json`, sanitized `release-metadata.json`, the upstream
 checksum file, self-checksums, and a deterministic `candidate-report.md`. The live
-0.159.0 pin remains authoritative
+0.170.0 pin remains authoritative
 until a maintainer reviews and deliberately applies a complete rotation change.
 
-The known-good rollback for the 0.159.0 rotation is verified Codex 0.156.1
-(`rust-v0.156.1`; arm64 package archive SHA-256
-`fea42f9625091f011e38f059da974d52e57ba31831648bb1c7f0b1a385fde547`, x86_64
-package archive SHA-256 `618dbcd55419fa041871f777a14b107ceb3fe2d339ef81e21e6ab5374420dc71`).
+The previous bundle pin for the 0.170.0 rotation is Codex 0.164.0.
 After a reviewed rotation, roll back by reverting the complete rotation change and
 rebuilding from the restored manifest rather than mixing old and new authority files.
 
@@ -245,6 +286,84 @@ channel remains **Stable**. Returning from Tip Builds to Stable may not downgrad
 immediately; users may need to wait for a newer stable build or reinstall the
 stable app manually.
 
+### No-new-Eric activation runbook
+
+The capability PR does **not** activate publication. Both rollout declarations stay unchanged.
+End-to-end credential migration is **UNVERIFIED**. Artifact/contract/smoke checks are not evidence
+that the Keychain bridge succeeds. The following later activation PRs and protected workflow
+approvals put the transition into motion; merging capability code alone does not.
+
+1. **Stable adopts the existing P, with no new app release.** After capability code is on protected
+   main, review a separate `release-rollout.json` schema-2 activation:
+   ```json
+   {
+     "schemaVersion": 2,
+     "channel": "stable",
+     "currentRole": "preparer",
+     "eligibilityProfile": "stable-shared-tip-preparer-v1",
+     "expectedMigrationPhase": "legacy-preparer",
+     "expectedSigningIdentity": "legacy",
+     "predecessors": [],
+     "runtimeMigrationProof": "unverified-accepted-risk",
+     "adoptedArtifact": {
+       "type": "tip-preparer-adoption-v1",
+       "tag": "tip-1e1d9fe4bbc6",
+       "buildNumber": "43.24.43",
+       "rolloutManifestSha256": "03153738c5b09ecffa6a56841e5fc2f9113ebd54a4ed8306e48d6df171770de4"
+     }
+   }
+   ```
+   Reverify this historical pin against live artifacts before merging. Keep `version.env` and
+   `tip-rollout.json` unchanged. Dispatch **Adopt Archived Tip Preparer into Stable** from `main`
+   (no inputs). Approve its protected `release` job only after secret-free verification, helper
+   smokes, real Stable-43 updater discovery, and compatibility pass. It publishes a new immutable
+   `stable-adopt-tip-1e1d9fe4bbc6-stable-delivery-v1` release in the Stable updates repository,
+   mirroring P's **exact ZIP bytes** and artifact manifest. The enclosure must use the Stable
+   repository: the shipped client's channel rule classifies Tip-repository URLs as Tip, even in
+   a Stable feed. The original Tip tag, manifest pin, source commit, hash, size and signature remain
+   authoritative. Do not rebuild, resign, renotarize, change versions, or overwrite `v1.9.0` or the
+   historical metadata-only adoption release. No Eric credentials are required.
+   The only same-build repair admitted is historical adoption → this exact deterministic mirror,
+   with every non-transport field identical. Reverse repairs and other same-build changes fail.
+   Verification replays the pinned shipped channel classifier and runs the published Stable 43
+   bundle's actual embedded `SPUUpdater.checkForUpdates` against the candidate feed. After
+   publication, it checks the public mirrored ZIP's API hash/size and runs the updater against the
+   **normal public Stable URL**. Evidence is retained as workflow artifacts; failures after
+   publication mean PUBLIC-but-unverified, not permission to overwrite or advance the ladder.
+   The headless driver uses isolated preferences and dismisses without downloading/installing;
+   this is discovery evidence, not a visible-app UI, installation, or credential migration proof.
+   Verify Stable's public appcast and rollout manifest; observe the initial cohort. Launching and
+   successfully committing preparation, not merely downloading P, is the client prerequisite.
+2. **Tip T.** In a separate reviewed change, set Tip to transition/successor identity/disabled
+   phase, pin the published P manifest, and remove its old reset authority as required by schema 1.
+   Merging the declaration can trigger automatic publication after qualifying CI. A new Samuel
+   Application-signed app and Samuel Installer-signed/notarized PKG must have a build above P.
+3. **Stable T.** Only after Tip T is public, change Stable to schema 2, `transition`, `successor`
+   signing identity, phase `disabled`, and retain `runtimeMigrationProof: "unverified-accepted-risk"`.
+   Remove `adoptedArtifact`. Set `predecessors` to P's `{role, tag, rolloutManifestSha256,
+   sourceChannel: "tip"}`. Change `version.env` bundle/team to Samuel and use a new integer build
+   greater than `43.24.43` (e.g. 44, subject to current version reservation). Use the normal
+   **Publish Release → review signed draft SHA256SUMS → Promote Release** process. The artifact
+   is a PKG, not a ZIP/DMG pair. Configure Samuel's Application, Installer, profile and notary
+   `SUCCESSOR_*` secrets in the protected `release` environment first. No fallback to Eric is used.
+4. **Tip S, then Stable S.** Each activation pins T and P in newest-first order. Stable predecessors
+   carry `sourceChannel: "stable"` for T and `sourceChannel: "tip"` for the shared P. Publish normal
+   Samuel ZIP/DMG artifacts. Native Stable builds remain integers; Tip derives its epoch from the
+   first component of Stable's maximum build and must stay newer than it. Do not skip T.
+
+Every stage retains the exact P/T provenance and assets. All feed mutations share a publication
+lane, recheck live state, and fail closed if Tip does not lead Stable or their shared bridge differs.
+Never prune or edit the adopted Tip release, the original metadata-only Stable adoption, or the
+Stable `*-stable-delivery-v1` mirror: future Stable ladders retain that mirror URL. Interrupted
+**draft** uploads resume only missing assets after every existing asset matches byte-for-byte;
+public assets are never supplemented or overwritten. Conflicting bytes require operator review,
+not deletion or `--clobber`. Retain recovery assets and Eric's material for the rollback
+window. Samuel's current notarization access still needs a real accepted submission; historical
+notarization success is not that proof. If P itself needs a runtime correction, stop and reassess:
+release-tooling changes cannot retrofit the archived binary.
+
+### Separate channel feeds
+
 The app uses separate Sparkle feeds:
 
 ```text
@@ -267,21 +386,46 @@ phase, predecessor manifest digests, and any schema-2 reset authority. Every rol
 feed URL and `appcast.xml` asset, with retained top-level entries in that appcast; there are no
 transition/successor sibling feeds and no Sparkle-key change. Tip workflows must never write to
 `repoprompt-ce-updates` or use `v*` tags, and must not feed into `Promote Release`. Stable promotion
-remains the only path that updates the stable appcast.
+and the explicit archived-preparer adoption workflow are the only paths that update the Stable appcast.
 
-`Publish Tip` runs automatically after successful CI on protected `main`. Every checked-in rollout
-role follows the complete build, sign, notarize, smoke, and publish path; a role changes the artifact
-and identity policy but never suppresses the release or produces a successful no-publication run.
+Tip source staging runs `Scripts/release.sh preflight-tip` before dependency resolution and again
+following packaging. It validates the approved source's `tip-rollout.json` and identity policy, then
+runs the same source/legal/vendor/installer-launcher/CLI checks as Stable. It must not consult
+Stable's adoption/build admission: Stable can adopt archived P while Tip prepares a later stage.
+Normal `preflight` and all Stable build/publish operations still enforce `release-rollout.json`;
+`preflight-tip` is read-only and does not authorize a Stable build or any publication. Passing it
+does not establish signing/notarization success or activate Tip T.
+
+`Publish Tip` runs automatically after successful main-push CI in the source repository. When an
+automatic run leaves the rolling queue, it considers the authenticated successful triggering
+event alongside up to 300 recent successful `ci.yml` main-push runs, then selects the newest
+passing source on the observed protected-main first-parent chain. The event remains eligible
+even if the completed run is not yet visible in GitHub's list API.
+Source ancestry, rather than completion order, determines the candidate. A late completion of old
+CI therefore cannot replace a newer passing source, and a newer failing or unfinished main does
+not suppress an earlier passing source. The selected CI run, attempt and full source SHA are
+recorded in setup outputs and the summary. An API error or a bounded search with no eligible source
+fails explicitly; it never substitutes untested main.
+
+Every new qualified source follows the complete build, sign, notarize, smoke, and publish path.
+Before allocating Macs, setup checks public versioned Tip metadata. An already published source,
+or a source covered by a newer published protected-main commit, is reported as already covered
+without rebuilding immutable release bytes. Malformed metadata, mismatched full SHAs, network
+errors and authorization failures remain errors. The final **Tip Publication Result** distinguishes
+publication, already-covered work and blocked work, including every prerequisite result.
 Manual dispatch remains a recovery path and takes no operator-supplied release inputs. It derives the
 rollout role and identity policy from the checked-in declaration on protected `main`.
 
 There is deliberately no commit input. For a manual dispatch, GitHub's selected `main` ref and
 `github.sha` are the immutable candidate. Setup fetches protected `origin/main` and requires the
-candidate commit, workflow-definition commit, and checked-out release tooling to be that exact live
-commit. A stale browser tab therefore cannot publish an older main commit merely because somebody
-pasted a convincing SHA into a text box. Before the secret-free build, the protected role-aware
-credential preflight runs the same authenticated protected-main verifier used at publication
-mutation boundaries. Source reads use the workflow's source-repository token; the separate Tip
+candidate commit, workflow-definition commit, and initial checked-out release tooling to be that
+exact live commit. Automatic runs instead pin the observed protected-main tooling SHA when setup
+starts and keep it separate from the exact source selected by passing CI. All subsequent jobs use
+those two immutable SHAs; signing, smoke and publication read candidate data from the approved
+source checkout and execute scripts from the trusted tooling checkout. Before the secret-free
+build, the protected role-aware credential preflight proves the source remains in authenticated
+protected-main ancestry, as the publisher does at mutation boundaries. Source reads use the
+workflow's source-repository token; the separate Tip
 updater token is reserved for updater-repository reads and writes. The signing preflight uses an
 isolated ephemeral keychain without changing the runner user's keychain search list.
 
@@ -290,8 +434,9 @@ merging T; advance it again with T and P digests before merging S. Each publishe
 immutable `tip-<shortsha>` tag and the tip-only repository's latest release. Do not mark it as a
 prerelease, because GitHub excludes prereleases from `releases/latest`.
 
-Current checkpoint: Stable 1.4.0 is the official Stable epoch at build `36`. The authenticated live Tip
-is transition tag `tip-57b572038048`, build `35.15.39`, with rollout-manifest SHA-256
+Historical replacement-preparer checkpoint (superseded by the no-new-Eric runbook above):
+Stable 1.4.0 was the official Stable epoch at build `36`. The authenticated Tip at that checkpoint
+was transition tag `tip-57b572038048`, build `35.15.39`, with rollout-manifest SHA-256
 `c8d28103b5e95370fc0de7df19c34797552e99803228794754bfbfe292e3e421`; it retains preparer
 `tip-2f94412e6ab5` at build `35.15.18`, whose rollout-manifest SHA-256 is
 `3c69703fa7582105633b36e8874fe2a28e1832aabb776351e68dbf3367e122db`. That retained P is below
@@ -319,12 +464,22 @@ T's `sparkle:minimumUpdateVersion`, bypassing the credential preparer.
 
 Automatic and manual runs use separate rolling concurrency lanes. Each lane keeps at most one
 queued run and does not cancel in-flight release work; publication remains serialized across both
-lanes by `main-tip-publish`. A retry therefore resumes or audits one exact draft instead of abandoning
-a different tag halfway through publication. Setup and credential preflight require the candidate to
-be the exact protected-main head before expensive work starts. If `main` advances while that work is
-running, publication may finish only while the candidate remains in authenticated protected-main
-ancestry. The monotonic build and rollout-progression checks still reject an older candidate when a
-newer Tip has already become public, while the newest queued run converges the feed on current `main`.
+lanes by `main-tip-publish`. The next automatic setup selects the newest passing source at execution
+time, so queue coalescing does not rely on CI completion order. If `main` advances while work is
+running, publication may finish only while the source remains in authenticated protected-main
+ancestry. Monotonic build and rollout-progression checks still prevent an older candidate from
+replacing a newer public Tip.
+
+Staged and signed workflow artifacts have immutable names containing the producing run and attempt.
+Consumers use the successful producer's exact output, including on native failed-job retries; they
+never invent a name from their own newer attempt. Tip, Publish Release and Promote Release retain
+these artifacts for seven days. Use **Re-run failed jobs** for a signing, smoke or publisher failure
+so successful prerequisites are reused. A full rerun produces new artifact names without conflicting
+with earlier uploads, but a partially uploaded release draft still requires the original signed
+bytes. If those bytes have expired, use a new source commit/tag or an explicitly reviewed draft
+cleanup; never overwrite mismatching release assets. Already public Tip tags are detected before
+building again. Deterministic code or configuration errors require a fix, rather than repeated
+rebuilds of the same failing source.
 
 Remote mutation is confined to that protected publication job. Immediately before draft creation
 and again immediately before making a draft public, it proves the candidate is still on live
@@ -383,6 +538,177 @@ the job, and requires the final artifact manifest to record
 owner-only temporary token file and removes it through the job's always-run
 cleanup step.
 
+### Tip history: immediate release browsing and optional signed catalogs
+
+Tip history is separate from Sparkle discovery. It does **not** change `appcast.xml` bytes,
+retained migration predecessors, feeds, Apple migration policy, or the Sparkle key. Reviewed
+plain-text fragments live in [`ReleaseNotes/Tip`](../ReleaseNotes/Tip/README.md).
+
+#### Existing releases are usable immediately
+
+The history disclosure works **without catalog activation or a policy change**. If the signed
+head returns 404 and this process has never authenticated a signed catalog, the app immediately
+loads existing public Tip releases from the feed-derived official repository. It presents readable
+release/commit metadata, explicit omitted-record counts, and user-requested pagination bounded to
+ten pages. Nothing is fetched at launch or merely by opening Settings; expanding the disclosure,
+Refresh, and Load older builds are the network entry points.
+
+This source is labeled **GitHub release metadata — not a signed history catalog**. Release titles,
+commit notes, and unsigned asset/checksum metadata do not establish authenticated catalog history
+or complete persistence-format coverage. Older downloads always require both backup acknowledgement
+and a separate unknown-data-format acknowledgement, even if the installed build appears in the
+release list. Every archive still undergoes size/hash/Sparkle-signature verification, confined
+extraction, bundle/official-identity validation, and Gatekeeper assessment before the app is saved.
+The app never executes or installs the acquired binary and never changes update preferences.
+Fallback release discovery does not source-audit the historical binary’s update/preference behavior;
+the confirmation shows the current app’s automatic-check choice without promising that an older
+binary reads it or behaves identically.
+
+A Debug or unknown-identity running app may obtain an official fallback binary **for inspection
+only**. Its saved-result notice offers Finder reveal, not Quit/reinstall/replace-current-app steps.
+It explicitly says not to replace the Debug/unknown-identity app and to use the official migration
+and update path for any later installation. Official cross-identity acquisitions and transition
+package targets remain blocked.
+
+A bad signature, malformed/newer catalog format, timeout, or other catalog error does **not**
+authorize fallback. Once any signed catalog has been authenticated in this process, a later 404
+cannot downgrade discovery to unsigned release metadata, including after switching channels.
+Fallback rows are not entered into the signed-head monotonicity pin or the authenticated barrier
+ledger; known signed barriers are never discarded. A signed catalog, when available, is preferred
+and replaces fallback display rows through the same cancellation/request-generation fences.
+HTTP 404/410 for an archive keeps its row visible but unavailable until an explicit refresh
+revalidates that entry; no proactive HEAD sweep or automatic retry loop is performed.
+
+#### Optional signed-catalog publication
+
+The signed-catalog pipeline is wired but **inactive by default**. This does not disable the
+existing-release browser above. With no `Scripts/tip_history_policy.json`,
+the release tooling reads `Scripts/tip_history_policy.example.json`; its null activation tag explicitly
+keeps the pre-history release inventories unchanged. This is not bootstrap authorization.
+An inactive policy also rejects a live catalog rather than silently dropping an existing chain.
+Do not use an environment variable, API 404, or a one-entry/fabricated seed catalog to activate it.
+
+**First activation still requires a reviewed ordering:** `historyEnabledSinceTag` must equal
+`tip-<candidate SHA12>`, and bootstrap evidence records that same candidate commit/tag while its
+canonical digest is pinned by policy. Automatic Tip setup now separates protected-main tooling from
+the exact CI-qualified source, so the former source/tooling equality restriction is gone. This does
+not activate signed catalogs or resolve the evidence bindings by itself. The automatic selector may
+choose a newer passing source, and manual dispatch still has no earlier-candidate input. An approved
+activation plan must bind the policy, bootstrap evidence and actual selected source together and
+prove that ordering through the hosted workflow. Keep signed-catalog publication disabled until
+that review and the audits below are complete; no anchor, setting, override or bootstrap bypass is
+introduced by CI recovery. These gates do not gate browsing or verified acquisition of existing releases.
+
+**User-visible behavior:** an ordinary Tip with no signed catalog uses the immediate release fallback.
+It does not wait for a 30-entry bootstrap, a policy floor, an activation tag, or an invented history
+anchor. The signed catalog remains the preferred future source of authenticated notes, pagination,
+and audited downgrade barriers. Creating an unsigned or manually invented “history anchor” in
+tip-updates is not a signed-catalog activation procedure.
+
+After that decision is resolved, activation also requires a separately reviewed
+`Scripts/tip_history_policy.json` and approved-source bootstrap evidence file. Pin all of:
+
+- The audited admission build/commit floor (including passive-only preference semantics,
+  force-Sparkle-off behavior and committed-bridge activation), source ancestry, and the actual
+  history-UI build floor. The source-audited candidate `f3909b782342ef1268823c330f7039f8f418f79c`
+  / build `37` is **not** a seed-archive or retention audit and is not activated by this change.
+- The exact first `historyEnabledSinceTag` and `bootstrapEvidenceFile` (relative to approved
+  source), plus `bootstrapEvidenceSha256` over `tip_history.canonical(evidence)` bytes.
+- Evidence with `schemaVersion: 1`, `historyNeverEnabled: true`, explicit `liveParent` (the
+  authoritative latest published tag, or explicit null for reviewed no-live bootstrap), and
+  **29** independently audited predecessor `entries`. Their manifests, metadata, checksums,
+  source intervals/persistence barriers and actual signed/notarized archives must be reviewed;
+  an unsigned checksum fetched alongside an archive is not provenance. The first catalog has
+  the candidate plus those 29 records. Do not assert the required quantity from API counts.
+- `retention.schemaLifetime: 1`, a responsible `retention.owner`, and nonempty
+  `retention.reviewedEvidence` documenting the actual cleanup/permissions/immutability review
+  and a non-pruning commitment for schema-v1 catalogs and every referenced artifact, manifest,
+  metadata and checksum. At minimum, current 30-record pages must remain downloadable.
+
+**Outstanding external gates (2026-10-22):** no 29-seed archive/provenance and persistence-interval
+review, no retention/cleanup review, and no reviewed history-UI floor or activation tag are
+provided. Read-only observations found release immutability disabled and all 209 observed published
+records marked `immutable: false`. That does **not** establish a retention violation, but neither
+API counts nor repository permissions establish that assets cannot be deleted. These facts must
+not be replaced by placeholder “approved” strings in the policy. Missing evidence keeps activation
+disabled; generation/admission rejects incomplete active inputs.
+
+#### Preparing audited bootstrap evidence
+
+The read-only seed tool is separate from signing/publication. Use a dedicated ignored
+snapshot directory, not Downloads or another application's cache. Capture all release
+pages, then audit the versioned assets under the same exact live-parent pin used by
+`resolve-parent`:
+
+```bash
+mkdir -p .build/tip-history-audit
+# Read-only API capture; this is not itself provenance or retention approval.
+gh api --paginate --slurp \
+  '/repos/repoprompt/repoprompt-ce-tip-updates/releases?per_page=100' \
+  > .build/tip-history-audit/releases.json
+python3 -B Scripts/tip_history_seed.py seed-bootstrap \
+  --approved-source "$APPROVED_SOURCE" --policy "$REVIEWED_HISTORY_POLICY" \
+  --release-snapshot .build/tip-history-audit \
+  --candidate-tag "$CANDIDATE_TAG" --candidate-commit "$CANDIDATE_COMMIT" \
+  --candidate-build "$CANDIDATE_BUILD" --expect-live-parent "$LIVE_PARENT_TAG" \
+  --source-audit "$REVIEWED_PERSISTENCE_AUDIT" --fetch \
+  --output .build/tip-history-bootstrap.json \
+  --report .build/tip-history-bootstrap-report.json
+```
+
+The approved checkout must have full history and HEAD equal to the candidate. Without
+`--fetch`, supply `assets/<tag>/<name>` in the snapshot; cached and fetched bytes receive
+the same verification. Fetching is anonymous and restricted to exact official versioned
+GitHub asset URLs and the release CDN. An optional `--apple-policy` may only supply the
+same canonical content as the tool's committed Apple identity policy; it cannot override
+keys or signing requirements. `--work-dir` may select a dedicated temporary audit parent.
+
+The tool writes canonical evidence and reports its `evidenceSha256`. Exit `2` reports a
+shortfall/block; exit `1` means invalid input or an environment failure. Exit `0` is **not**
+activation approval: review `externalReviewGates`, actual audit records and exclusions.
+Persistence verdicts must bind exact `{tag, fromCommit, releaseCommit}` intervals and use
+`no-known-downgrade-break`, `downgrade-break`, or null; missing or mismatched verdicts create
+blocking downgrade barriers, never compatibility claims. Use the report's fill-in template
+and obtain a genuine source/persistence review before pinning the evidence digest.
+
+Application audits verify EdDSA before bounded ZIP preflight/extraction, then check bundle
+metadata, executable hashes/architectures, the committed Developer ID requirement and raw
+Gatekeeper assessment. Package records stay non-downloadable: their envelope signature,
+installer signature/Team ID, staple and Gatekeeper checks do **not** constitute a payload-app
+or migration/rollback compatibility audit. The tool never installs packages, executes obtained
+apps, writes Applications, signs or publishes. It does not audit DMGs. Disposable-VM migration
+checks and retention approval remain separate gates. Do not commit local snapshots, archives,
+reports or placeholder review verdicts; only intentionally reviewed bootstrap evidence belongs
+in the eventual activation change.
+
+#### Signing and publication
+
+Once active, both application and package signing resolve the authoritative
+`GET /repos/<tip-repo>/releases/latest` response, download only its **versioned**
+`releases/download/<tag>/tip-history.json`, enforce the API asset size/digest when supplied,
+and verify Ed25519 over `repoprompt-tip-history-v1\n` plus decoded raw payload bytes using
+`verify_sparkle_signature.swift` and the existing pinned Sparkle public key. Notes and barriers
+come from a full-history approved-source checkout, not staged build code. Generation binds the
+head to the rollout, final app artifact manifest, metadata and measured final-app expanded bytes.
+The token-free signing step signs the domain-prefixed message with the existing `sign_update`
+key; package mode does this in **Validate package**. The envelope joins the exact asset inventory
+and `SHA256SUMS` before smoke; the publisher has no signing key.
+
+At publication setup **and immediately before the publish PATCH**, the publisher reuses the
+same latest-release API response as rollout progression, verifies parent and candidate signatures,
+checks hashes and metadata bindings, and re-derives the complete candidate payload from approved
+source and the exact parent or policy-pinned seed evidence. If the parent moves, publication fails
+with `Tip history parent superseded` before mutation at setup, or leaves an unpublished stale draft
+at the final fence. Do not replay that draft or overwrite its assets. Obtain explicit approval for
+any draft deletion; sign a fresh candidate against the new parent instead. Exact already-public
+retries remain read-only, re-auditing the original hash-pinned parent and existing bytes.
+
+After activation, a catalog-less latest release or API/asset 404 cannot authorize another bootstrap.
+Publication fails closed; recover the last signed parent with reviewed intervening-release evidence
+in a follow-up recovery change. Never reset the chain, remove activation policy on pipeline revert,
+prune linked assets, or treat a missing catalog as proof history never existed. GitHub's
+`releases/latest/download` pointer is a **client** convenience, not a second pipeline parent authority.
+
 ## Contributor release candidate
 
 Run:
@@ -404,6 +730,65 @@ The ZIP is accompanied by a deterministic external
 architecture sets, executable/helper hashes, signing identifiers and teams,
 designated requirements, certificate fingerprints when present, and the
 canonical entitlement hash without recording secrets, host paths, or timestamps.
+
+Packaging, staged signing, archive validation, and promotion inspect every Mach-O
+slice of the app and `repoprompt-mcp` with
+`Scripts/validate_macos_runtime_symbols.py`. This rejects known Swift overlay
+imports that lack SDK availability annotations but are missing from supported
+macOS runtimes, including `os.Logger.isEnabled(type:)` and `os.Logger.disabled`
+(#1603). Use `OSLog.isEnabled(type:)` with a `Logger` created from the same handle
+instead. This bounded denylist is not a complete macOS 14 compatibility audit;
+launch validation on the oldest supported OS remains necessary.
+
+### Older macOS artifact compatibility
+
+The required integration products now transfer the **same ZIP and manifest**
+built on macOS 26 to macOS 15 ARM64 and Intel runners. Both run the existing
+isolated app/MCP roundtrip. Stable promotion and Tip publication also wait for
+these checks against their signed, checksum-bound artifacts; transition PKGs
+are expanded and checked without installation. Nothing is rebuilt or re-signed
+on the compatibility runners. The runtime and native architecture must match
+the selected matrix cell, and failures retain a JSON result plus smoke logs.
+Automated packaged smoke disables telemetry for the test process so CI activity
+does not contribute production Sentry events.
+
+This detects unknown missing-symbol and startup regressions beyond the bounded
+symbol denylist. It does **not** establish macOS 14 compatibility. GitHub retired
+its hosted macOS 14 images on [November 2, 2026](https://github.com/actions/runner-images/issues/13518),
+and the project currently has no macOS 14 CI runner. The advertised deployment
+minimum remains 14.0; changing it is a separate product decision.
+
+For a macOS 14 check, use a disposable Sonoma VM on compatible Apple silicon.
+[Tart's quick start](https://tart.run/quick-start/) lists prebuilt Sonoma images;
+for example, these commands create and start a local VM (a substantial download):
+
+```bash
+brew install cirruslabs/cli/tart
+tart clone ghcr.io/cirruslabs/macos-sonoma-base:latest rpce-sonoma
+tart run rpce-sonoma
+```
+
+Verify the guest with `sw_vers`; retain its exact OS/build and image digest for
+repeatability, and keep it on macOS 14. A Parallels VM installed from a compatible
+Sonoma IPSW is another option. In the guest, install Python 3.11+ and compatible
+Xcode command-line tools, check out the exact validation-tooling commit, and copy
+the already-built release ZIP (or transition PKG), `SHA256SUMS`, and artifact
+manifest into one directory. Then run:
+
+```bash
+python3 Scripts/smoke_macos_compatibility.py /path/to/release-artifacts \
+  --expected-major 14 --expected-arch arm64 --report /tmp/rpce-sonoma/result.json
+```
+
+Use `--expected-arch x86_64` on a native Intel macOS 14 runner. The helper refuses
+a newer host in place of the requested runtime. It verifies the transferred
+enclosure and manifest checksums, checks signatures and linked symbols, then
+launches the actual app until its embedded MCP helper completes the roundtrip.
+The result records the artifact digest and observed runtime. Run this only in a
+disposable test environment: it launches the app with isolated state and cleans
+up its owned process session. A successful newer-OS check must never be reported
+as macOS 14 evidence. A future macOS 14 CI runner should run this same helper;
+the current PR/merge gate has no dependency on unprovisioned self-hosted hardware.
 
 The direct fallback commands are `make release-preflight` and
 `make release-artifact`. The GitHub **Release Candidate** workflow runs the same
@@ -496,14 +881,20 @@ LOCAL_SIGNING_IDENTITY_SHA256=<64-hex-fingerprint> \
 The versioned registry is stored at
 `~/Library/Application Support/RepoPrompt CE/local-signing-identity-v1.json`
 with owner-only directory and file permissions. It records the exact
-certificate fingerprint and local secure-storage service generation. After a
+certificate fingerprint and signing compatibility generation. After a
 fingerprint is registered, a missing, expired, or private-keyless identity is a
 hard failure; the installer never silently adopts or mints a replacement.
-Packaging embeds the registered fingerprint and service generation in signed
+Packaging embeds the registered fingerprint and compatibility generation in signed
 bundle metadata, verifies the packaged leaf certificate, and prints both the
 fingerprint and extracted designated requirement before replacing the installed
 app. Repeated installs with the same registry therefore retain the same
-designated requirement and Keychain service.
+designated requirement. This continuity is for signing only: local self-signed
+builds use process-local, in-memory secure storage. Provider keys and secure
+permission changes must be re-entered after each launch. They do not read, write,
+delete, or migrate credentials in an earlier local Keychain service; those items
+remain untouched with their previous access conditions; this change does not
+protect secrets already stored by earlier local builds. Official Developer ID
+storage is unchanged.
 
 Rotation is deliberately explicit. To mint and register a new identity:
 
@@ -513,17 +904,12 @@ ROTATE_LOCAL_SIGNING_IDENTITY=1 \
 ```
 
 To rotate to another existing exact-name identity, combine rotation with
-`LOCAL_SIGNING_IDENTITY_SHA256`. Each local Keychain service name is scoped by
-both the registered certificate fingerprint and generation. First registration
-uses a high-entropy generation
-so deleting and recreating the registry cannot predictably reconnect to an old
-service; rotation increments the recorded generation instead of
-overwriting the prior service, and registry loss cannot route a different
-certificate into an earlier identity's service. Secrets in the prior
-local generation are not copied and are inaccessible to the newly signed app;
-the prior certificate and service remain available for rollback or manual
-re-entry. If app replacement or the atomic registry update fails, the installer
-restores the prior app and leaves the prior registry authoritative.
+`LOCAL_SIGNING_IDENTITY_SHA256`. The registry retains its fingerprint and
+generation metadata for compatibility with earlier installations; neither grants
+persistent secret access. Rotation does not copy or delete any earlier local
+Keychain items or remove the prior certificate. If app replacement or the atomic
+registry update fails, the installer restores the prior app and leaves the prior
+registry authoritative.
 
 This path is intentionally separate from public distribution. The resulting app
 is host-native, self-signed, not notarized, must not be uploaded to GitHub
@@ -673,7 +1059,12 @@ persisted checkout credentials. After remote-tag attestation it scrubs GitHub
 tokens before invoking SwiftPM-controlled commands. It resolves dependencies without lockfile
 drift, builds the approved source, verifies the trusted Sparkle payload, stages
 a universal ad-hoc app bundle plus its deterministic artifact manifest, and
-uploads that payload as a short-lived workflow artifact. The environment-scoped signing job starts on a fresh runner,
+uploads that payload as a short-lived workflow artifact. The staging job runs
+the phases of `release.sh stage-publish` as separate workflow steps (tag
+verification, dependency resolution and preflight, the universal build,
+packaged-app validation, and archiving), so `gh run watch` shows which phase is
+running; only the tag-verification step receives a GitHub token. The universal
+build step is still the long one. The environment-scoped signing job starts on a fresh runner,
 downloads and verifies the staged artifact, then imports the Developer ID
 certificate and notarization key. Before secrets are imported, trusted tooling
 extracts the untrusted staging archive with path-confinement checks and verifies
@@ -752,6 +1143,27 @@ account `repoprompt-ce`. It refuses to overwrite an existing public test tag
 and publishes that tag with `--latest=false`, so a private-source smoke run
 cannot replace the stable feed selected by `latest/download/appcast.xml`.
 
+## Verify a Stable update through Sparkle
+
+Packaged MCP smoke verifies the candidate's startup and helper. A Sparkle
+installation starts in the updater bundled with the previous app, so it requires
+a separate run. For an ordinary Stable update that keeps the signing identity,
+install the preceding public release in a disposable macOS VM. After promotion,
+use **Check for Updates…** in that app, install the offered update, and confirm
+that the relaunched app reports the promoted version and build and still opens
+the test workspace. Record both builds and the result. Before promotion, a
+tag-specific updater-smoke feed requires a predecessor configured for that feed.
+Signature, layout, and MCP smoke reports alone leave Sparkle installation
+unverified. Follow the [identity migration ladder](architecture/apple-identity-migration.md)
+for a signing-identity transition.
+
+The source and staging preflights reject the sandbox-only Sparkle installer
+launcher setting for an unsandboxed CE build. Promotion also checks the Sparkle
+symlinks and executable bits in the extracted ZIP and mounted DMG against the
+trusted framework. The updater installed with v1.0.0 retains its original
+launcher setting even when the feed offers a corrected version. For that
+specific failure, share the [v1.0.2 manual-install steps](../README.md#recover-an-early-sparkle-update-failure).
+
 ## Promote and verify
 
 After reviewing the source draft ZIP and DMG, compute the SHA-256 digest of the
@@ -827,6 +1239,56 @@ The promotion gate confirms:
   resources.
 - The reviewed external artifact manifest regenerates exactly from both ZIP and
   DMG app contents and is mirrored unchanged to the public updater release.
+
+## Post-promotion operator checklist
+
+The promotion workflow verifies the assets it published, but some release state
+is outside its control. After **Promote Release** succeeds, and before
+announcing the release, confirm each item for the promoted tag (`TAG=v<version>`):
+
+- [ ] **Both releases are published, latest, and immutable.**
+
+  ```bash
+  for repo in repoprompt/repoprompt-ce repoprompt/repoprompt-ce-updates; do
+    gh release view "$TAG" --repo "$repo" \
+      --json tagName,isDraft,isPrerelease,isImmutable,assets \
+      --jq '{tag: .tagName, draft: .isDraft, prerelease: .isPrerelease, immutable: .isImmutable, assets: [.assets[].name]}'
+    gh api "repos/$repo/releases/latest" --jq .tag_name
+  done
+  ```
+
+  Expect `draft: false`, `prerelease: false`, the reviewed asset list, and
+  `$TAG` as the latest release in both repositories. Expect `immutable: true`.
+  If it is `false`, GitHub **Release immutability** is not enabled for that
+  repository (see [Maintainer setup](#maintainer-setup)). Record that in the
+  release notes or tracking issue and fix the repository setting before the
+  next release. Do not delete or re-upload published assets to work around it.
+- [ ] **The public appcast reports the new version.**
+
+  ```bash
+  curl -fsSL https://github.com/repoprompt/repoprompt-ce-updates/releases/latest/download/appcast.xml |
+    grep -E 'sparkle:(shortVersionString|version)>|<enclosure'
+  ```
+
+  `sparkle:shortVersionString` must equal `MARKETING_VERSION`,
+  `sparkle:version` must equal `BUILD_NUMBER`, and the enclosure URL must
+  point at `releases/download/$TAG/`, not `latest/download`.
+- [ ] **The Homebrew tap is updated.** Update the
+  [`repoprompt/homebrew-repoprompt-ce`](https://github.com/repoprompt/homebrew-repoprompt-ce)
+  cask version and ZIP checksum if needed, then run the
+  [Post-promote Homebrew tap checks](#post-promote-homebrew-tap-checks).
+- [ ] **Any temporary ruleset or branch-protection bypass is restored.** If a
+  bypass actor or relaxed rule was added for a specially permitted release (for
+  example, to merge release metadata into protected `main`), remove it and
+  compare the result with the backup taken before the change:
+
+  ```bash
+  gh api repos/repoprompt/repoprompt-ce/rulesets --jq '.[] | {id, name, enforcement}'
+  gh api repos/repoprompt/repoprompt-ce/rulesets/<id> --jq '{name, enforcement, bypass_actors}'
+  ```
+
+  `enforcement` must be `active` and `bypass_actors` must match the
+  pre-release backup.
 
 ## Post-promote Homebrew tap checks
 

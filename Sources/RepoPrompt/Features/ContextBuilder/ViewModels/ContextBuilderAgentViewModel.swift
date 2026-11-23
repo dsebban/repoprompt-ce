@@ -1,9 +1,16 @@
 import AppKit
 import Combine
 import MCP
+import RepoPromptACPProviders
+import RepoPromptAgentProviderContracts
+import RepoPromptAIContracts
+import RepoPromptCodexProvider
 import RepoPromptDomainRuntime
+import RepoPromptFileSystem
 import RepoPromptFoundation
 import RepoPromptInstrumentation
+import RepoPromptSettingsCore
+import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
 import SwiftUI
 
@@ -292,6 +299,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         var pendingAskUserRunID: UUID?
         /// Task for question timeout handling
         var askUserTimeoutTask: Task<Void, Never>?
+        var askUserDeadline: DomainInteractionBroker.Deadline?
         /// Generation token for timeout reset/cancellation races
         var pendingAskUserTimeoutGeneration: UInt64 = 0
 
@@ -1021,6 +1029,10 @@ final class ContextBuilderAgentViewModel: ObservableObject {
 
     // MARK: - Dependencies
 
+    func cursorModelMenuItems() -> [StableMenuItem] {
+        promptManager.cursorContextBuilderMenuItems(options: modelOptions(for: .cursor), canApply: { [weak self] in self?.agentRunState.isRunning == false })
+    }
+
     private let promptManager: PromptViewModel
     private weak var workspaceManager: WorkspaceManagerViewModel?
     private let mcpServer: MCPServerViewModel
@@ -1065,6 +1077,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
     private var cursorModelsSubscriptionTask: Task<Void, Never>?
     private var grokBuildModelsSubscriptionTask: Task<Void, Never>?
     private let codexModelPollingService: CodexModelPollingService
+    private let automaticModelPollingEnabled: Bool
     private let perfRecorder: any AgentModePerfRecording
     private var hasPreparedForWindowClose = false
 
@@ -1078,6 +1091,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         settingsManager: GlobalSettingsStore = .shared,
         providerFactory: ProviderFactory? = nil,
         codexModelPollingService: CodexModelPollingService = .shared,
+        automaticModelPollingEnabled: Bool = true,
         perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder()
     ) {
         self.promptManager = promptManager
@@ -1086,6 +1100,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         self.oracleViewModel = oracleViewModel
         self.settingsManager = settingsManager
         self.codexModelPollingService = codexModelPollingService
+        self.automaticModelPollingEnabled = automaticModelPollingEnabled
         self.perfRecorder = perfRecorder
         self.providerFactory = providerFactory ?? { agent, modelString, workspacePath, modelParameterSelections in
             AgentRuntimeProviderService.shared.makeProvider(
@@ -1294,6 +1309,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
     }
 
     private func updateDynamicModelPolling(startCursorPolling: Bool = true) {
+        guard automaticModelPollingEnabled, !hasPreparedForWindowClose else { return }
         updateCodexModelPolling()
         updateOpenCodeModelPolling()
         updateCursorModelPolling(startPolling: startCursorPolling)
@@ -1454,7 +1470,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         guard Self.shouldAdoptDiscoveredPreferredModel(for: agent) else { return }
         guard selectedAgent == agent,
               let providerID = agent.acpProviderID,
-              let snapshot = AgentACPModelRegistry.shared.resolvedSnapshot(for: providerID),
+              let snapshot = AgentModelCatalogRuntime.shared.acpRegistry.resolvedSnapshot(for: providerID),
               let preferredModelRaw = snapshot.preferredModelRaw
         else {
             return
@@ -1535,7 +1551,8 @@ final class ContextBuilderAgentViewModel: ObservableObject {
 
     private func loadConfigForSession(_ session: TabSession) {
         guard let manager = workspaceManager,
-              let tabState = manager.composeTab(with: session.tabID) else { return }
+              let workspaceID = manager.activeWorkspaceID,
+              let tabState = manager.modelRoutingTab(workspaceID: workspaceID, tabID: session.tabID) else { return }
 
         isRestoringState = true
 
@@ -1927,7 +1944,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
     @MainActor
     func resolveMCPRunAuthority(
         identity: WorkspaceSelectionIdentity,
-        nestedTabContext: MCPServerViewModel.TabContextSnapshot,
+        nestedTabContext: MCPTabContextSnapshot,
         workspaceContext: ContextBuilderWorkspaceContext?,
         responseType: String?,
         oraclePreset: String?
@@ -1953,6 +1970,9 @@ final class ContextBuilderAgentViewModel: ObservableObject {
                 userInfo: [NSLocalizedDescriptionKey: "Context Builder provider validation is not ready. Retry after Models settings finish loading."]
             )
         }
+        // Freeze only caller-facing policy here. Keep discovery model/effort and
+        // Oracle roster resolution at their existing post-validation boundary.
+        let reconciliationGuidance = settingsManager.effectiveAgentModelsProfile(workspaceID: identity.workspaceID).oracleReconciliationGuidance
         #if DEBUG
             if let validationOverride = runTestHooks?.validateContextBuilderProviders {
                 await validationOverride()
@@ -2008,7 +2028,9 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         }
         let generatedResponseAuthority: ContextBuilderGeneratedResponseAuthority
         if let mode = parsedResponseType?.headlessMode {
-            let snapshot = OracleSelectionSnapshot.mcp(profile: profile)
+            var oracleProfile = profile
+            oracleProfile.oracleReconciliationGuidance = reconciliationGuidance
+            let snapshot = OracleSelectionSnapshot.mcp(profile: oracleProfile)
             let resolver = OracleExecutionResolver(promptViewModel: promptManager)
             let execution = try resolver.resolve(
                 choice: oraclePreset.map(OracleStartChoice.contextBuilderPreset) ?? .automatic,
@@ -2052,15 +2074,25 @@ final class ContextBuilderAgentViewModel: ObservableObject {
     private func persistSessionConfig(_ session: TabSession, markWorkspaceDirty: Bool = true) {
         guard !isRestoringState,
               let manager = workspaceManager,
-              var tab = manager.composeTab(with: session.tabID) else { return }
+              let workspaceID = manager.activeWorkspaceID,
+              var tab = manager.modelRoutingTab(workspaceID: workspaceID, tabID: session.tabID) else { return }
 
-        // Persist only tab-specific Context Builder state
-        tab.contextBuilder = ContextBuilderTabConfig(
+        // Loading treats an absent/invalid follow-up as plan and prompt IDs as a set.
+        // Compare the same effective values so an unchanged save does not republish the tab.
+        let selectedPromptIDs = session.selectedContextBuilderPromptIDs.sorted { $0.uuidString < $1.uuidString }
+        let proposed = ContextBuilderTabConfig(
             instructions: session.contextBuilderInstructions,
             followUpTypeRaw: session.selectedFollowUpType.rawValue,
-            selectedContextBuilderPromptIDs: Array(session.selectedContextBuilderPromptIDs)
+            selectedContextBuilderPromptIDs: selectedPromptIDs
         )
-        manager.updateComposeTab(tab, markDirty: markWorkspaceDirty)
+        var current = tab.contextBuilder
+        current.followUpTypeRaw = current.followUpTypeRaw.flatMap(ContextBuilderFollowUpType.init(rawValue:))?.rawValue
+            ?? ContextBuilderFollowUpType.plan.rawValue
+        current.selectedContextBuilderPromptIDs = Set(current.selectedContextBuilderPromptIDs).sorted { $0.uuidString < $1.uuidString }
+        guard current != proposed else { return }
+
+        tab.contextBuilder = proposed
+        manager.updateComposeTab(tab, workspaceID: workspaceID, markDirty: markWorkspaceDirty)
     }
 
     private func persistCurrentSession() {
@@ -2247,7 +2279,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
                   let tab = manager.composeTab(with: tabID)
             else { throw ContextBuilderWorkspaceContextError.missingWorkspace }
             let identity = WorkspaceSelectionIdentity(workspaceID: workspace.id, tabID: tabID)
-            var nested = MCPServerViewModel.TabContextSnapshot(
+            var nested = MCPTabContextSnapshot(
                 tabID: tabID,
                 windowID: mcpServer.windowID,
                 workspaceID: workspace.id,
@@ -2832,6 +2864,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
                     return .failed("Failed to identify the nested Context Builder MCP client.")
                 }
                 _ = mcpServer.installFrozenTabContext(
+                    route: mcpServer.routeResources,
                     clientID: nil,
                     clientName: clientName,
                     context: workspaceContext.nestedDiscoveryTabContext(runID: runID)
@@ -2845,6 +2878,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
                 nestedContext.runID = runID
                 nestedContext.frozenLookupContext = configuration.nestedTabContext.frozenLookupContext
                 _ = mcpServer.installFrozenTabContext(
+                    route: mcpServer.routeResources,
                     clientID: nil,
                     clientName: clientName,
                     context: nestedContext
@@ -3258,7 +3292,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
             reportDiscoveryActivity: true
         )
         record.finalContextConnectionIDForDiagnostics =
-            mcpServer.contextBuilderFinalContextConnectionID(runID: record.runID)
+            mcpServer.contextBuilderFinalContextConnectionID(route: mcpServer.routeResources, runID: record.runID)
         record.session.appendLogEntry(
             AgentLogEntry(
                 timestamp: Date(),
@@ -3514,7 +3548,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         guard let agentClientName = agent.mcpClientNameHint else { return [] }
 
         // Get all connection candidates for a run
-        let candidateIDs = mcpServer.connectionIDs(forRunID: runID)
+        let candidateIDs = mcpServer.runRouteBindings.connectionIDs(forRunID: runID)
         guard !candidateIDs.isEmpty else { return [] }
 
         // Filter by client name via ServerNetworkManager
@@ -3584,7 +3618,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
 
         let windowID = mcpServer.windowID
         let agentClientName = agent.mcpClientNameHint
-        guard let finalContextConnectionID = mcpServer.contextBuilderFinalContextConnectionID(runID: runID) else {
+        guard let finalContextConnectionID = mcpServer.contextBuilderFinalContextConnectionID(route: mcpServer.routeResources, runID: runID) else {
             #if DEBUG
                 if runTestHooks?.allowSyntheticRoutingWithoutFinalContext == true {
                     guard let manager = workspaceManager else {
@@ -3663,11 +3697,12 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         }
         record.finalContextConnectionIDForDiagnostics = finalContextConnectionID
         let initiallyDetached = mcpServer.isDetachedContextBuilderConnection(
+            route: mcpServer.routeResources,
             connectionID: finalContextConnectionID,
             runID: runID
         )
         guard activeAgentRuns.contains(runID), acceptsEvents(from: record) else {
-            mcpServer.discardDetachedContextBuilderTabContext(runID: runID)
+            mcpServer.discardDetachedContextBuilderTabContext(route: mcpServer.routeResources, runID: runID)
             return MCPServerViewModel.ContextBuilderTabContextCommitResult(
                 outcome: .staleOrNoLongerCurrent,
                 committedTab: nil
@@ -3713,6 +3748,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
                     },
                     isAuthoritativeDetached: {
                         mcpServer.isDetachedContextBuilderConnection(
+                            route: mcpServer.routeResources,
                             connectionID: cid,
                             runID: runID
                         )
@@ -3812,6 +3848,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
                     return false
                 }
                 let result = await mcpServer.commitContextBuilderTabContext(
+                    route: mcpServer.routeResources,
                     connectionID: cid,
                     expectedRunID: runID,
                     isStillCurrent: { [weak self, weak record] in
@@ -3860,6 +3897,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
             cleanupMapping: { [weak self] cid in
                 guard let self else { return }
                 mcpServer.removeTabContext(
+                    route: mcpServer.routeResources,
                     forConnectionID: cid,
                     clientName: agentClientName,
                     windowID: nil,
@@ -3889,6 +3927,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         }
         if let clientName = agentClientName {
             mcpServer.removeTabContext(
+                route: mcpServer.routeResources,
                 forConnectionID: nil,
                 clientName: clientName,
                 windowID: windowID,
@@ -3902,7 +3941,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
     }
 
     private func clearTabContextForAgent(agent: AgentProviderKind, runID: UUID) async {
-        mcpServer.discardDetachedContextBuilderTabContext(runID: runID)
+        mcpServer.discardDetachedContextBuilderTabContext(route: mcpServer.routeResources, runID: runID)
         guard activeAgentRuns.remove(runID) != nil else {
             debugLog("clearTabContextForAgent: runID=\(runID) not tracked, skipping")
             return
@@ -3924,6 +3963,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
             )
 
             mcpServer.removeTabContext(
+                route: mcpServer.routeResources,
                 forConnectionID: cid,
                 clientName: agentClientName,
                 windowID: nil,
@@ -3934,6 +3974,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         // Run-level cleanup: ensure runID mappings & pending contexts are dropped
         if let clientName = agentClientName {
             mcpServer.removeTabContext(
+                route: mcpServer.routeResources,
                 forConnectionID: nil,
                 clientName: clientName,
                 windowID: windowID,
@@ -5066,7 +5107,9 @@ final class ContextBuilderAgentViewModel: ObservableObject {
                 task.cancel()
             }
             try requireCurrentOracleRun(session: session, generation: generation)
-            let groupReply = ContextBuilderOracleGroupReply(result: completion.result)
+            let groupReply = ContextBuilderOracleGroupReply(
+                result: completion.result, reconciliationGuidance: execution.reconciliationGuidance
+            )
             guard session.followUpOracleGroupState.matchesFinalResult(
                 groupReply.result,
                 generation: generation
@@ -5649,7 +5692,6 @@ final class ContextBuilderAgentViewModel: ObservableObject {
             mode: mode.mcpModeName,
             snapshot: snapshot
         )
-
         return try await runFollowUpOracleStream(
             for: tabID,
             originWorkspaceID: originWorkspaceID,
@@ -5760,9 +5802,13 @@ final class ContextBuilderAgentViewModel: ObservableObject {
             throw ContextBuilderGenerationError.askUserAlreadyPending
         }
 
+        let deadline = DomainInteractionPresentationContext.deadline
+        try Task.checkCancellation()
+        if let deadline, deadline.acceptanceDeadline() == nil { throw CancellationError() }
+        let anchor = deadline?.countdownAnchor() ?? interaction.askedAt
         let pending = AgentAskUserPendingState(
             interaction: interaction,
-            timeoutStartedAt: interaction.askedAt
+            timeoutStartedAt: anchor
         )
         session.pendingAskUser = pending
         session.pendingAskUserRunID = record.runID
@@ -5800,20 +5846,21 @@ final class ContextBuilderAgentViewModel: ObservableObject {
 
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                guard !Task.isCancelled else {
+                guard !Task.isCancelled, deadline?.acceptanceDeadline() != nil || deadline == nil else {
                     session.pendingAskUser = nil
                     session.pendingAskUserRunID = nil
                     updateRuntimeBindings(from: session)
                     continuation.resume(throwing: CancellationError())
                     return
                 }
+                session.askUserDeadline = deadline
                 session.askUserContinuation = continuation
                 schedulePendingAskUserTimeout(
                     for: session,
                     interactionID: interaction.id,
                     runID: record.runID,
                     timeoutSeconds: interaction.timeoutSeconds,
-                    startedAt: interaction.askedAt
+                    startedAt: anchor
                 )
             }
         } onCancel: {
@@ -5863,12 +5910,19 @@ final class ContextBuilderAgentViewModel: ObservableObject {
               session.askUserContinuation != nil
         else { return }
 
+        let anchor: Date
+        if let deadline = session.askUserDeadline {
+            guard deadline.renew() != nil, let renewedAnchor = deadline.countdownAnchor() else { return }
+            anchor = renewedAnchor
+        } else {
+            anchor = Date()
+        }
         schedulePendingAskUserTimeout(
             for: session,
             interactionID: interactionID,
             runID: runID,
             timeoutSeconds: pending.interaction.timeoutSeconds,
-            startedAt: Date()
+            startedAt: anchor
         )
         updateRuntimeBindings(from: session)
     }
@@ -5887,11 +5941,13 @@ final class ContextBuilderAgentViewModel: ObservableObject {
             pending.timeoutStartedAt = startedAt
             session.pendingAskUser = pending
         }
-        let sleepNanoseconds = UInt64(max(0, timeoutSeconds) * 1_000_000_000)
+        let delay = session.askUserDeadline == nil
+            ? max(0, timeoutSeconds)
+            : max(0, startedAt.addingTimeInterval(timeoutSeconds).timeIntervalSinceNow)
 
         session.askUserTimeoutTask = Task { @MainActor [weak self, weak session] in
             do {
-                try await Task.sleep(nanoseconds: sleepNanoseconds)
+                try await Task.sleep(for: .seconds(delay))
             } catch {
                 return
             }
@@ -5906,6 +5962,17 @@ final class ContextBuilderAgentViewModel: ObservableObject {
                   let continuation = session.askUserContinuation
             else { return }
 
+            if let deadline = session.askUserDeadline {
+                guard let anchor = deadline.countdownAnchor() else { return }
+                if anchor.addingTimeInterval(timeoutSeconds) > Date() {
+                    schedulePendingAskUserTimeout(
+                        for: session, interactionID: interactionID, runID: runID,
+                        timeoutSeconds: timeoutSeconds, startedAt: anchor
+                    )
+                    updateRuntimeBindings(from: session)
+                    return
+                }
+            }
             invalidatePendingAskUserTimeout(for: session)
             session.pendingAskUser = nil
             session.pendingAskUserRunID = nil
@@ -5926,6 +5993,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         session.pendingAskUserTimeoutGeneration &+= 1
         session.askUserTimeoutTask?.cancel()
         session.askUserTimeoutTask = nil
+        session.askUserDeadline = nil
         if var pending = session.pendingAskUser {
             pending.timeoutStartedAt = nil
             session.pendingAskUser = pending

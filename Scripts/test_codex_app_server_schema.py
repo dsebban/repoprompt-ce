@@ -87,14 +87,17 @@ class CodexAppServerSchemaGateTests(unittest.TestCase):
             ("ClientRequest.json", "initialize"),
             ("ClientRequest.json", "account/login/start"),
             ("ClientRequest.json", "account/login/cancel"),
+            ("ClientRequest.json", "account/rateLimits/read"),
             ("ClientRequest.json", "model/list"),
             ("ClientRequest.json", "hooks/list"),
+            ("ClientRequest.json", "config/read"),
             ("ClientRequest.json", "config/batchWrite"),
             ("ClientRequest.json", "skills/extraRoots/set"),
             ("ClientRequest.json", "thread/start"),
             ("ClientRequest.json", "thread/resume"),
             ("ClientRequest.json", "thread/memoryMode/set"),
             ("ClientRequest.json", "thread/read"),
+            ("ClientRequest.json", "thread/turns/list"),
             ("ClientRequest.json", "thread/name/set"),
             ("ClientRequest.json", "thread/goal/get"),
             ("ClientRequest.json", "thread/goal/set"),
@@ -105,6 +108,7 @@ class CodexAppServerSchemaGateTests(unittest.TestCase):
             ("ClientRequest.json", "thread/compact/start"),
             ("ClientNotification.json", "initialized"),
             ("ServerNotification.json", "account/login/completed"),
+            ("ServerNotification.json", "account/rateLimits/updated"),
             ("ServerNotification.json", "turn/started"),
             ("ServerNotification.json", "turn/completed"),
             ("ServerNotification.json", "thread/compacted"),
@@ -131,7 +135,7 @@ class CodexAppServerSchemaGateTests(unittest.TestCase):
             ("ServerRequest.json", "item/fileChange/requestApproval"),
         }
 
-        self.assertEqual(len(checks), 45)
+        self.assertEqual(len(checks), 49)
         self.assertEqual({(check["union"], check["method"]) for check in checks}, expected)
 
     def test_bundle_validation_accepts_declared_fields_nested_paths_and_enum(self) -> None:

@@ -27,6 +27,7 @@ final class SecureStorageAccountCatalogTests: XCTestCase {
                 "ClaudeCompatibleBackend.kimi.apiKey",
                 "ClaudeCompatibleBackend.custom.apiKey",
                 "JevRouterAPIKey",
+                "OpenAIDecisionsRouterAPIKey",
                 "rp.agent.permissions.subagent.v1",
                 "rp.agent.permissions.codex.v1",
                 "rp.agent.permissions.claude.v1",
@@ -34,10 +35,24 @@ final class SecureStorageAccountCatalogTests: XCTestCase {
                 "rp.agent.permissions.cursor.v1",
                 "rp.agent.permissions.grokBuild.v1",
                 "rp.agent.permissions.antigravity.v1",
-                "rp.agent.permissions.devin.v1"
+                "rp.agent.permissions.devin.v1",
+                "com.repoprompt.ce.remote.iroh-identity.v1",
+                "com.repoprompt.ce.remote.device",
+                "com.repoprompt.ce.remote.notifications"
             ]
         )
-        XCTAssertEqual(Set(SecureStorageAccountCatalog.allAccounts.map(\.identifier)).count, 27)
+        XCTAssertEqual(Set(SecureStorageAccountCatalog.allAccounts.map(\.identifier)).count, 31)
+    }
+
+    func testDecisionsAccountIsIsolatedAndIncludedInRepairInventory() {
+        let account = SecureStorageAccount.openAIDecisionsRouterAPIKey
+        XCTAssertEqual(account.identifier, "OpenAIDecisionsRouterAPIKey")
+        XCTAssertEqual(SecureStorageAccountCatalog.allAccounts.count(where: { $0 == account }), 1)
+        XCTAssertFalse(SecureStorageAccountCatalog.providerAndCLIAccounts.contains(account))
+        XCTAssertFalse(SecureStorageAccountCatalog.claudeCompatibleAccounts.contains(account))
+        XCTAssertFalse(SecureStorageAccountCatalog.agentPermissionAccounts.contains(account))
+        XCTAssertFalse(SecureStorageAccountCatalog.identityMigrationV2Accounts.contains(account))
+        XCTAssertEqual(SecureStorageAccountCatalog.identityMigrationV2Accounts.count, 24)
     }
 
     func testIdentityMigrationV2CatalogRemainsFrozen() {

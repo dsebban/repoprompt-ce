@@ -56,7 +56,13 @@ final class AgentSessionLinkStopRouteCleanupTests: XCTestCase {
         let session = viewModel.session(for: tabID)
         session.selectedAgent = .claudeCode
         session.hasLoadedPersistedState = true
-        let sessionID = try XCTUnwrap(viewModel.test_ensureSessionBoundToTab(session))
+        // Stop targets an existing restored run, not an unfinished creation.
+        let sessionID = UUID()
+        _ = try XCTUnwrap(viewModel.test_installPersistentSessionBinding(
+            sessionID: sessionID, on: session, updateWorkspaceMetadata: true
+        ))
+        session.recordRestorationAuthoritative(.persistedPayloadApplied)
+        XCTAssertTrue(session.permitsBoundOperationAndSave)
         let candidate = try XCTUnwrap(viewModel.agentSessionLinkCandidate(
             tabID: tabID, sessionID: sessionID, tabName: "Stop route target", isWindowClosing: false
         ))
@@ -97,7 +103,7 @@ final class AgentSessionLinkStopRouteCleanupTests: XCTestCase {
             windowID: 2, workspaceID: UUID(), tabID: UUID(), sessionID: UUID(),
             persistentBindingGeneration: UUID(), bindingTransitionGeneration: 1
         )
-        let outcome = await viewModel.agentSessionLinkPerformStop(
+        let outcome = await viewModel.linkExecutionRuntime.agentSessionLinkPerformStop(
             to: candidate,
             request: AgentSessionLinkStopRequest(
                 requestID: UUID(), linkID: UUID(), linkGeneration: 1,

@@ -1,4 +1,8 @@
 import Foundation
+import RepoPromptACPProviders
+import RepoPromptAIContracts
+import RepoPromptDomainRuntime
+import RepoPromptSettingsCore
 
 struct AgentComposerDraftRestorationOperation: Equatable {
     struct Fragment: Equatable {
@@ -125,12 +129,26 @@ struct AgentStagedSlashCommandProps: Equatable {
     let appliesSelectedWorkflowContext: Bool
 }
 
+struct OracleBackgroundCancelTarget: Equatable {
+    let owner: OracleBackgroundInvocationRegistry.Owner
+    let epoch: UUID
+    weak var session: AgentTabSession?
+    var parentTerminalCommitID: UUID?
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.owner == rhs.owner && lhs.epoch == rhs.epoch && lhs.session === rhs.session
+            && lhs.parentTerminalCommitID == rhs.parentTerminalCommitID
+    }
+}
+
 struct AgentRunCancelTarget: Equatable {
     let tabID: UUID
     let expectedRunID: UUID?
     let expectedActiveAgentSessionID: UUID?
     let expectedRunAttemptID: UUID?
-    let expectedPendingUserInputRequestID: CodexAppServerRequestID?
+    let expectedPendingUserInputReceipt: CodexServerRequestReceipt?
+    var expectedPendingComposerAttemptID: UUID?
+    var expectedPendingComposerSession: ObjectIdentifier?
 }
 
 struct AgentComposerSubmitTarget: Equatable {
@@ -154,6 +172,8 @@ struct AgentComposerSubmitTarget: Equatable {
     /// One-shot render identity claimed before submission performs any async work.
     let expectedSubmissionToken: UUID
     let expectedInitialStartLocation: AgentModeViewModel.InitialStartLocation?
+    /// Persistent targets capture the writer incarnation as well as the binding generation.
+    var expectedWriterIdentity: AgentSessionRuntimeStore.WriterIdentity?
 }
 
 struct AgentComposerSubmitAttempt: Equatable {
@@ -174,6 +194,18 @@ struct AgentComposerSubmitAttempt: Equatable {
     var capturedSubmissionToken: UUID {
         target.expectedSubmissionToken
     }
+}
+
+/// A locally admitted message waiting for routing/session preparation, not yet provider-dispatched.
+/// Kept out of chatItems so it cannot change fresh-task routing eligibility or be persisted as sent.
+struct AgentComposerPendingSubmission: Equatable, Identifiable {
+    let id: UUID
+    let sourceTabID: UUID
+    var destinationTabID: UUID
+    let text: String
+    let repromptDraft: AgentRepromptUIStore.SubmittedDraft
+    let originalDraft: String?
+    var isChoosingWorkflow = false
 }
 
 struct AgentComposerSubmissionLatch {
@@ -274,6 +306,7 @@ struct AgentComposerModelParameterControlProps: Equatable, Identifiable {
     let configID: String
     let displayName: String
     let selectedValueRaw: String
+    var savedValueRaw: String?
     let selectedDisplayName: String
     let choices: [ACPModelParameterChoice]
     /// OpenCode only: the demand-scoped discovery key this control's metadata came from. The
@@ -291,7 +324,7 @@ struct AgentComposerModelParameterControlProps: Equatable, Identifiable {
     }
 
     var isSavedValueUnavailable: Bool {
-        providerID == .openCode && !choices.contains { $0.rawValue == selectedValueRaw }
+        (providerID == .openCode || providerID == .cursor) && !choices.contains { $0.rawValue == selectedValueRaw }
     }
 
     var tooltip: String {
@@ -305,12 +338,42 @@ struct AgentComposerModelParameterControlProps: Equatable, Identifiable {
     }
 }
 
+struct AgentComputerUseComposerProps: Equatable {
+    let isVisible: Bool
+    let isOn: Bool
+    let isBusy: Bool
+    static let hidden = Self(isVisible: false, isOn: false, isBusy: false)
+}
+
+/// A one-shot composer notice explaining why an image paste or drop was not attached.
+struct AgentImageAttachmentNoticeProps: Equatable {
+    let id: UUID
+    let tabID: UUID
+    let message: String
+}
+
 struct AgentComposerProps: Equatable {
+    enum ManualEffortControl: Equatable {
+        case codex
+        case claude
+    }
+
+    /// Auto Effort status is informational; users can still choose the fallback effort.
+    var manualEffortControl: ManualEffortControl? {
+        guard hasAvailableAgentProviders, !isGlobalModelRouterControllingFreshTask else { return nil }
+        if selectedAgent == .codexExec { return .codex }
+        if selectedAgent.usesClaudeTooling, providerControls?.claudeTools != nil { return .claude }
+        return nil
+    }
+
+    var computerUse: AgentComputerUseComposerProps = .hidden
+    var imageAttachmentNotice: AgentImageAttachmentNoticeProps?
     let currentTabID: UUID?
     let submitTarget: AgentComposerSubmitTarget?
     let attachments: AgentAttachmentStripSnapshot
     let runState: AgentSessionRunState
     let cancelTarget: AgentRunCancelTarget?
+    let backgroundCancelTarget: OracleBackgroundCancelTarget?
     let isAgentBusy: Bool
     let isWaitingForInstruction: Bool
     let canUseLinkedAgentSession: Bool
@@ -322,13 +385,15 @@ struct AgentComposerProps: Equatable {
     let canSendWithCurrentProvider: Bool
     let isRoutingFreshTask: Bool
     let isGlobalModelRouterControllingFreshTask: Bool
+    let automaticRouterServiceName: String?
+    let autoEffortServiceName: String?
     let unavailableSelectedAgentMessage: String?
     let selectedAgent: AgentProviderKind
-    let selectedModelRaw: String
-    let selectedModelDisplayName: String
-    let selectedReasoningEffortRaw: String?
-    let selectedReasoningEffortDisplayName: String
-    let acpModelParameterControls: [AgentComposerModelParameterControlProps]
+    var selectedModelRaw: String
+    var selectedModelDisplayName: String
+    var selectedReasoningEffortRaw: String?
+    var selectedReasoningEffortDisplayName: String
+    var acpModelParameterControls: [AgentComposerModelParameterControlProps]
     let availableAgents: [AgentProviderKind]
     let isProviderPickerLockedForCurrentTab: Bool
     let lockedAgentSelectionMessage: String?
@@ -336,16 +401,26 @@ struct AgentComposerProps: Equatable {
     let stagedSlashCommand: AgentStagedSlashCommandProps?
     let draftRestorationEvent: AgentDraftRestorationProps?
     let fileTagLookupContextIdentity: AgentWorkspaceLookupContextIdentity
+    var draftText: String?
+
+    func backgroundStopTarget(inputText: String) -> OracleBackgroundCancelTarget? {
+        guard cancelTarget == nil, !isRoutingFreshTask,
+              inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !attachments.hasAttachments, !attachments.hasTaggedFiles, stagedSlashCommand == nil
+        else { return nil }
+        return backgroundCancelTarget
+    }
 
     static let empty = AgentComposerProps(
         currentTabID: nil,
         submitTarget: nil,
         attachments: AgentAttachmentStripSnapshot(
-            imageAttachments: [],
+            attachments: [],
             taggedFileAttachments: []
         ),
         runState: .idle,
         cancelTarget: nil,
+        backgroundCancelTarget: nil,
         isAgentBusy: false,
         isWaitingForInstruction: false,
         canUseLinkedAgentSession: false,
@@ -357,6 +432,8 @@ struct AgentComposerProps: Equatable {
         canSendWithCurrentProvider: false,
         isRoutingFreshTask: false,
         isGlobalModelRouterControllingFreshTask: false,
+        automaticRouterServiceName: nil,
+        autoEffortServiceName: nil,
         unavailableSelectedAgentMessage: nil,
         selectedAgent: .claudeCode,
         selectedModelRaw: AgentModel.defaultModel.rawValue,

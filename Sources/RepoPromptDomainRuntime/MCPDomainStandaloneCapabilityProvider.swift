@@ -4,7 +4,7 @@ import MCP
 /// Protocol-neutral argument carrier used by physical capability backends.
 /// Backends decode only the request type for the capability they implement; MCP `Value`
 /// never appears in a backend protocol signature.
-package struct DomainPhysicalToolRequest: Sendable {
+package struct DomainPhysicalToolRequest {
     package let argumentsJSON: Data
     package let securityContext: DomainToolInvocationSecurityContext?
 
@@ -22,7 +22,7 @@ package struct DomainPhysicalToolRequest: Sendable {
     }
 }
 
-package struct DomainPhysicalReadRequest: Sendable {
+package struct DomainPhysicalReadRequest {
     package let request: DomainPhysicalToolRequest
     package let context: DomainReadInvocationContext
     package let sideEffects: MCPDomainReadSideEffectEmitter
@@ -38,14 +38,14 @@ package struct DomainPhysicalReadRequest: Sendable {
     }
 }
 
-package struct DomainPhysicalToolResult: Sendable {
+package struct DomainPhysicalToolResult {
     package let json: Data
 
     package init(json: Data) {
         self.json = json
     }
 
-    package init<T: Encodable>(_ value: T) throws {
+    package init(_ value: some Encodable) throws {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         json = try encoder.encode(value)
@@ -111,7 +111,7 @@ package protocol DomainHistoryCapabilityBackend: Sendable {
     func inspectHistory(_ request: DomainPhysicalReadRequest) async throws -> DomainPhysicalToolResult
 }
 
-package struct MCPDomainStandaloneCapabilityBackends: Sendable {
+package struct MCPDomainStandaloneCapabilityBackends {
     package let global: any DomainGlobalControlBackend
     package let workspace: any DomainWorkspaceCapabilityBackend
     package let filesystem: any DomainFilesystemMutationBackend
@@ -139,7 +139,7 @@ package struct MCPDomainStandaloneCapabilityBackends: Sendable {
     }
 }
 
-package struct MCPDomainStandaloneToolInstallation: Sendable {
+package struct MCPDomainStandaloneToolInstallation {
     package let globalRegistration: MCPDomainToolRegistrationHandle
     package let standaloneRegistration: MCPDomainToolRegistrationHandle
     package let scopeID: DomainStandaloneScopeID
@@ -292,13 +292,15 @@ package enum MCPDomainStandaloneToolInstaller {
                 if args["model"] != nil, args["model"]?.stringValue == nil {
                     throw MCPError.invalidParams("ask_oracle model must be a string")
                 }
+                let additionalOracles = try OracleAdditionalOraclesContract.parseArguments(args)
                 let route: OracleConversationRoute
                 do {
                     route = try OracleConversationRoute.resolve(
                         chatID: args["chat_id"]?.stringValue,
                         newChat: args["new_chat"]?.boolValue ?? false,
                         modelOverride: args["model"]?.stringValue,
-                        whenMissingChatID: .startNew
+                        whenMissingChatID: .startNew,
+                        additionalOracles: additionalOracles
                     )
                 } catch {
                     throw MCPError.invalidParams(error.localizedDescription)
@@ -320,14 +322,24 @@ package enum MCPDomainStandaloneToolInstaller {
             binding(MCPWindowToolName.agentRun, backends.agent.run),
             binding(MCPWindowToolName.agentManage, backends.agent.manage),
             binding(MCPWindowToolName.agentSessionLink, backends.agent.monitorSessionLink),
+            binding(MCPWindowToolName.sessionAdmin) { _ in
+                throw MCPError.invalidParams("session_admin is not available for this session.")
+            },
+            binding(MCPWindowToolName.becomeOverseer) { _ in
+                throw MCPError.invalidParams("become_overseer is not available for this session.")
+            },
+            binding(MCPWindowToolName.selfNoop) { _ in
+                // No app-owned attempt exists here; use the ordinary host policy denial.
+                throw MCPDomainCallPolicyDenial.missingAdditionalGrant(toolName: MCPWindowToolName.selfNoop)
+            },
             // Direct-headless has no app-owned Agent Mode run or registration-time self origin.
             // Keep the canonical catalog complete while failing closed even if a caller names it.
             binding(MCPWindowToolName.agentSelf) { _ in
-                throw MCPError.invalidParams("agent_self is not available for this session.")
+                throw MCPError.invalidParams("self_compact is not available for this session.")
             },
             binding(MCPWindowToolName.shareThoughts, backends.agent.shareThoughts),
             binding(MCPWindowToolName.setStatus, backends.agent.publishStatus),
-            binding(MCPWindowToolName.waitForNextInstruction, backends.agent.waitForInstruction),
+            binding(MCPWindowToolName.waitForNextInstruction, backends.agent.waitForInstruction)
         ]
     }
 

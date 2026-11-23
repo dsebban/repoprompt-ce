@@ -1,6 +1,12 @@
 import Combine
+import RepoPromptACPProviders
+import RepoPromptAIContracts
+import RepoPromptClaudeProvider
+import RepoPromptCodexProvider
+import RepoPromptHTTPProviders
 import RepoPromptProcess
 import RepoPromptSecureStorage
+import RepoPromptSettingsCore
 import SwiftUI
 
 #if DEBUG
@@ -206,7 +212,15 @@ public class APISettingsViewModel: ObservableObject {
         }
     }
 
-    @Published var azureBaseURL: String = ""
+    @Published var azureHTTPConsentEndpoint: String?
+    @Published var azureBaseURL: String = "" {
+        didSet {
+            if azureHTTPConsentEndpoint != ProviderEndpointConsent.endpointIdentity(azureConsentURL) {
+                azureHTTPConsentEndpoint = nil
+            }
+        }
+    }
+
     @Published var azureApiKey: String = ""
     @Published var azureApiVersion: String = "2025-04-01-preview"
     @Published private(set) var availableAzureModels: [AzureOpenAIConfiguration.ModelDescriptor] = AzureOpenAIProvider.defaultModelDescriptors
@@ -214,12 +228,29 @@ public class APISettingsViewModel: ObservableObject {
     @Published var azureCustomModel: String = UserDefaults.standard.string(forKey: "customModelAzure") ?? ""
     @Published var anthropicApiKey: String = ""
     @Published var openAIApiKey: String = ""
-    @Published var openAIBaseURL: String = UserDefaults.standard.string(forKey: "customBaseURLOpenAI") ?? ""
+    @Published var openAIHTTPConsentEndpoint: String? = UserDefaults.standard.string(forKey: "openAIHTTPConsentEndpoint")
+
+    @Published var openAIBaseURL: String = UserDefaults.standard.string(forKey: "customBaseURLOpenAI") ?? "" {
+        didSet {
+            if openAIHTTPConsentEndpoint != ProviderEndpointConsent.endpointIdentity(openAIConsentURL) {
+                openAIHTTPConsentEndpoint = nil
+            }
+        }
+    }
+
     @Published var isOpenAIBaseURLValid: Bool = false
     @Published var openAIServiceTier: String = UserDefaults.standard.string(forKey: "openAIServiceTier") ?? "auto"
     @Published var openAIShowServiceTierVariants: Bool = UserDefaults.standard.bool(forKey: "openAIShowServiceTierVariants")
     @Published var ollamaURL: String = "http://localhost:11434"
-    @Published var customProviderURL: String = ""
+    @Published var customProviderHTTPConsentEndpoint: String?
+    @Published var customProviderURL: String = "" {
+        didSet {
+            if customProviderHTTPConsentEndpoint != ProviderEndpointConsent.endpointIdentity(customProviderConsentURL) {
+                customProviderHTTPConsentEndpoint = nil
+            }
+        }
+    }
+
     @Published var customProviderApiKey: String = ""
     @Published var isCustomProviderValid: Bool = false
     @Published private(set) var keychainAccessDiagnostics: [APIKeychainAccessDiagnostic] = []
@@ -266,6 +297,10 @@ public class APISettingsViewModel: ObservableObject {
     @Published var claudeCodeError: String? = nil
     private var claudeCodeLogCollector: CLIProcessLogCollector?
 
+    var showsClaudeCodeConnectedBadge: Bool {
+        isClaudeCodeConnected && claudeCodeError == nil
+    }
+
     var isClaudeCodeBinaryPresent: Bool {
         isClaudeCodeConnected || claudeCodeCLIStatus.binaryPresent
     }
@@ -309,6 +344,28 @@ public class APISettingsViewModel: ObservableObject {
     @Published var grokBuildError: String? = nil
     @Published private(set) var availableGrokBuildModelOptions: [AgentModelOption] = []
     private var grokBuildLogCollector: CLIProcessLogCollector?
+
+    /// Installed-runtime inputs are refreshed when CLI Providers or Agent Decisions is shown.
+    /// They intentionally remain separate from current-process Router verification.
+    @Published private(set) var isAntigravityRuntimeInstalled = false
+    @Published private(set) var isAntigravityConnected = false
+    @Published private(set) var isTestingAntigravity = false
+    @Published private(set) var antigravityError: String?
+    private var antigravityModelsTask: Task<Void, Never>?
+
+    enum AntigravitySetupStatus: String {
+        case notInstalled = "Not Installed"
+        case installed = "Installed"
+        case connected = "Connected"
+    }
+
+    var antigravitySetupStatus: AntigravitySetupStatus {
+        guard isAntigravityRuntimeInstalled else { return .notInstalled }
+        return isAntigravityConnected ? .connected : .installed
+    }
+
+    @Published private(set) var isDevinRuntimeInstalled = false
+    @Published private(set) var directConnectedCLIProviders: Set<AgentProviderKind> = []
 
     /// CLI connection flags are persisted configuration hints, not proof that the provider is
     /// usable in the current process. Context Builder restoration waits for this validation pass
@@ -358,6 +415,9 @@ public class APISettingsViewModel: ObservableObject {
     private var codexModelsTask: Task<Void, Never>?
     private var openCodeModelsTask: Task<Void, Never>?
     private var cursorModelsTask: Task<Void, Never>?
+    private var cursorModelsRefreshTask: Task<Void, Never>?
+    @Published private(set) var isDiscoveringCursorModels = false
+    @Published private(set) var cursorModelDiscoveryMessage: String?
     private var grokBuildModelsTask: Task<Void, Never>?
     private var devinModelsTask: Task<Void, Never>?
     @Published private(set) var isDiscoveringDevinModels = false
@@ -394,8 +454,8 @@ public class APISettingsViewModel: ObservableObject {
             openCodeAvailable: isOpenCodeConnected,
             cursorAvailable: isCursorConnected,
             grokBuildAvailable: isGrokBuildConnected,
-            antigravityAvailable: AntigravityRuntimeManager.installedRuntimeSync() != nil,
-            devinAvailable: DevinRuntimeLocator.isInstalledSync(),
+            antigravityAvailable: isAntigravityRuntimeInstalled,
+            devinAvailable: isDevinRuntimeInstalled,
             zaiConfigured: compatibleBackendIsActive(.glmZAI),
             kimiConfigured: compatibleBackendIsActive(.kimi),
             customClaudeCompatibleConfigured: compatibleBackendIsActive(.custom)
@@ -416,6 +476,39 @@ public class APISettingsViewModel: ObservableObject {
         agentAvailability = next
     }
 
+    /// Refreshes the shared predicates used by every direct CLI Provider card. This is UI
+    /// connection state only: routing still validates executable metadata independently.
+    func refreshDirectCLIProviderConnectionState() {
+        let antigravityInstalled = antigravityRuntimeInstalledProvider()
+        let devinInstalled = devinRuntimeInstalledProvider()
+        if isAntigravityRuntimeInstalled != antigravityInstalled {
+            isAntigravityRuntimeInstalled = antigravityInstalled
+        }
+        if !antigravityInstalled {
+            isAntigravityConnected = false
+            antigravityModelsTask?.cancel()
+            antigravityModelsTask = nil
+        }
+        if isDevinRuntimeInstalled != devinInstalled {
+            isDevinRuntimeInstalled = devinInstalled
+        }
+        refreshDirectConnectedCLIProviders()
+        refreshAgentAvailability()
+    }
+
+    private func refreshDirectConnectedCLIProviders() {
+        var providers: Set<AgentProviderKind> = []
+        if isCodexConnected { providers.insert(.codexExec) }
+        if isClaudeCodeConnected { providers.insert(.claudeCode) }
+        if isOpenCodeConnected { providers.insert(.openCode) }
+        if isCursorConnected { providers.insert(.cursor) }
+        if isGrokBuildConnected { providers.insert(.grokBuild) }
+        if isAntigravityConnected { providers.insert(.antigravity) }
+        if isDevinRuntimeInstalled { providers.insert(.devin) }
+        guard providers != directConnectedCLIProviders else { return }
+        directConnectedCLIProviders = providers
+    }
+
     /// Safety net behind the explicit `refreshAgentAvailability()` calls: recompute
     /// whenever any published input of the availability context changes, so mutation
     /// paths without an explicit refresh still converge. The main-queue hop defers the
@@ -427,12 +520,16 @@ public class APISettingsViewModel: ObservableObject {
             $isOpenCodeConnected.map { _ in () }.eraseToAnyPublisher(),
             $isCursorConnected.map { _ in () }.eraseToAnyPublisher(),
             $isGrokBuildConnected.map { _ in () }.eraseToAnyPublisher(),
+            $isAntigravityRuntimeInstalled.map { _ in () }.eraseToAnyPublisher(),
+            $isAntigravityConnected.map { _ in () }.eraseToAnyPublisher(),
+            $isDevinRuntimeInstalled.map { _ in () }.eraseToAnyPublisher(),
             $claudeCodeCLIStatus.map { _ in () }.eraseToAnyPublisher(),
             $compatibleBackendConfigs.map { _ in () }.eraseToAnyPublisher(),
             $compatibleBackendSecretPresence.map { _ in () }.eraseToAnyPublisher()
         ])
         .receive(on: DispatchQueue.main)
         .sink { [weak self] _ in
+            self?.refreshDirectConnectedCLIProviders()
             self?.refreshAgentAvailability()
         }
     }
@@ -448,7 +545,7 @@ public class APISettingsViewModel: ObservableObject {
             openCodeAvailable: isVerifiedContextBuilderProvider(.openCode) && isOpenCodeConnected,
             cursorAvailable: isVerifiedContextBuilderProvider(.cursor) && isCursorConnected,
             grokBuildAvailable: isVerifiedContextBuilderProvider(.grokBuild) && isGrokBuildConnected,
-            devinAvailable: DevinRuntimeLocator.isInstalledSync(),
+            devinAvailable: isDevinRuntimeInstalled,
             zaiConfigured: compatibleBackendIsActive(.glmZAI),
             kimiConfigured: compatibleBackendIsActive(.kimi),
             customClaudeCompatibleConfigured: compatibleBackendIsActive(.custom)
@@ -467,7 +564,9 @@ public class APISettingsViewModel: ObservableObject {
             codexCLI: recommendationAvailability(isConnected: isCodexConnected, provider: .codexExec),
             cursorCLI: recommendationAvailability(isConnected: isCursorConnected, provider: .cursor),
             grokBuildCLI: recommendationAvailability(isConnected: isGrokBuildConnected, provider: .grokBuild),
-            openAI: isOpenAIKeyValid ? .ready : (!openAIApiKey.isEmpty ? .configured : .notConfigured)
+            openAI: isOpenAIKeyValid ? .ready : (!openAIApiKey.isEmpty ? .configured : .notConfigured),
+            antigravityCLI: isAntigravityConnected && AntigravityCLILocator.installedCommand() != nil
+                ? .ready : (isAntigravityRuntimeInstalled ? .configured : .notConfigured)
         )
     }
 
@@ -511,9 +610,9 @@ public class APISettingsViewModel: ObservableObject {
         case .grokBuild:
             isGrokBuildConnected
         case .antigravity:
-            AntigravityRuntimeManager.installedRuntimeSync() != nil
+            isAntigravityRuntimeInstalled
         case .devin:
-            DevinRuntimeLocator.isInstalledSync()
+            isDevinRuntimeInstalled
         case .claudeCodeGLM, .kimiCode, .customClaudeCompatible:
             false
         }
@@ -779,7 +878,11 @@ public class APISettingsViewModel: ObservableObject {
         let provider = ClaudeCodeProvider()
         let start = Date()
         do {
-            let ok = try await provider.testCompatibleBackendConnection(id, timeout: 30)
+            let ok = try await provider.testCompatibleBackendConnection(
+                variant: ClaudeCLIAppModelPolicy.runtimeVariant(for: id),
+                requestedModel: { ClaudeCLIAppModelPolicy.compatibleBackendTestRequestedModel(for: id) },
+                timeout: 30
+            )
             await provider.dispose()
             let elapsed = max(1, Int(Date().timeIntervalSince(start) * 1000))
             let result: ClaudeCompatibleBackendTestResult = ok
@@ -1031,6 +1134,9 @@ public class APISettingsViewModel: ObservableObject {
 
     private let aiQueriesService: AIQueriesService
     private let keyManager: KeyManager
+    private let cursorModelPollingService: CursorACPModelPollingService
+    private let antigravityRuntimeInstalledProvider: @MainActor () -> Bool
+    private let devinRuntimeInstalledProvider: @MainActor () -> Bool
     private let codexModelPollingService: CodexModelPollingService
     private let codexManagedAuthRecovery: any CodexManagedAuthRecovering
     private let codexSessionFence: CodexManagedSessionFence
@@ -1044,23 +1150,34 @@ public class APISettingsViewModel: ObservableObject {
         keyManager: KeyManager,
         loadStoredDataOnInit: Bool = true,
         codexModelPollingService: CodexModelPollingService = .shared,
+        cursorModelPollingService: CursorACPModelPollingService = .shared,
         codexManagedAuthRecovery: any CodexManagedAuthRecovering = CodexManagedAuthRecoveryService.shared,
         codexSessionFence: CodexManagedSessionFence = .shared,
         codexExecutablePreflight: @escaping @MainActor @Sendable (CLIProcessLogCollector?) async -> CodexProviderHelpers.CodexExecutableResolution = { collector in
             await CodexProviderHelpers.preflightCodexExecutable(logCollector: collector)
         },
         storedDataLoadBoundary: (@MainActor @Sendable () async -> Void)? = nil,
-        contextBuilderProviderValidationWillBegin: (@MainActor @Sendable () async -> Void)? = nil
+        contextBuilderProviderValidationWillBegin: (@MainActor @Sendable () async -> Void)? = nil,
+        antigravityRuntimeInstalledProvider: @escaping @MainActor () -> Bool = {
+            AntigravityCLILocator.isRuntimeInstalled()
+        },
+        devinRuntimeInstalledProvider: @escaping @MainActor () -> Bool = {
+            DevinRuntimeLocator.isInstalledSync()
+        }
     ) {
         self.aiQueriesService = aiQueriesService
         self.keyManager = keyManager
+        self.antigravityRuntimeInstalledProvider = antigravityRuntimeInstalledProvider
+        self.devinRuntimeInstalledProvider = devinRuntimeInstalledProvider
         self.codexModelPollingService = codexModelPollingService
+        self.cursorModelPollingService = cursorModelPollingService
         self.codexManagedAuthRecovery = codexManagedAuthRecovery
         self.codexSessionFence = codexSessionFence
         self.codexExecutablePreflight = codexExecutablePreflight
         self.storedDataLoadBoundary = storedDataLoadBoundary
         self.contextBuilderProviderValidationWillBegin = contextBuilderProviderValidationWillBegin
         installCLIConnectionObservers()
+        refreshDirectCLIProviderConnectionState()
         installAgentAvailabilityObservers()
         refreshAgentAvailability()
         if loadStoredDataOnInit {
@@ -1077,11 +1194,35 @@ public class APISettingsViewModel: ObservableObject {
         }
     }
 
+    // A non-visual managed runtime leases this same live settings owner. Closing the source
+    // window withdraws only its UI lease; subscriptions stay process-owned until the last
+    // managed runtime settles. No availability snapshot or replacement settings loader is used.
+    private(set) var managedRuntimeLeaseCount = 0
+    private var windowCloseRequested = false
+
+    var canAcquireManagedRuntimeLease: Bool {
+        !hasPreparedForWindowClose
+    }
+
+    func retainForManagedRuntime() {
+        precondition(!hasPreparedForWindowClose)
+        managedRuntimeLeaseCount += 1
+    }
+
+    func releaseManagedRuntime() {
+        guard managedRuntimeLeaseCount > 0 else { return }
+        managedRuntimeLeaseCount -= 1
+        if managedRuntimeLeaseCount == 0, windowCloseRequested { prepareForWindowClose() }
+    }
+
     func prepareForWindowClose() {
-        guard !hasPreparedForWindowClose else { return }
+        windowCloseRequested = true
+        guard managedRuntimeLeaseCount == 0, !hasPreparedForWindowClose else { return }
         hasPreparedForWindowClose = true
         initialLoadTask?.cancel()
         initialLoadTask = nil
+        antigravityModelsTask?.cancel()
+        antigravityModelsTask = nil
         devinModelsTask?.cancel()
         devinModelsTask = nil
         openAIModelsTask?.cancel()
@@ -1097,8 +1238,8 @@ public class APISettingsViewModel: ObservableObject {
         stopCodexModelsSubscription()
         openCodeModelsTask?.cancel()
         openCodeModelsTask = nil
-        cursorModelsTask?.cancel()
-        cursorModelsTask = nil
+        stopCursorModelsSubscription()
+        stopGrokBuildModelsSubscription()
         openRouterModelsTask?.cancel()
         openRouterModelsTask = nil
         customModelsTask?.cancel()
@@ -1120,7 +1261,9 @@ public class APISettingsViewModel: ObservableObject {
         groqModelsTask?.cancel()
         codexModelsTask?.cancel()
         openCodeModelsTask?.cancel()
+        cursorModelsRefreshTask?.cancel()
         cursorModelsTask?.cancel()
+        grokBuildModelsTask?.cancel()
         openRouterModelsTask?.cancel()
         customModelsTask?.cancel()
         contextBuilderProviderValidationTask?.cancel()
@@ -1157,6 +1300,7 @@ public class APISettingsViewModel: ObservableObject {
             } else {
                 customProviderURL = customConfig.url
             }
+            customProviderHTTPConsentEndpoint = customConfig.httpCredentialConsentEndpoint
             availableCustomModels = Array(customConfig.enabledModels).sorted()
             customEnabledModelSet = customConfig.enabledModels
             customProviderMaxTokensString = String(customConfig.maxTokens ?? 8192)
@@ -1228,7 +1372,7 @@ public class APISettingsViewModel: ObservableObject {
 
         // Load persisted ACP catalogs before any provider result can trigger restoration.
         // A live refresh may legitimately omit dynamic metadata, especially for Cursor.
-        await AgentACPModelRegistry.shared.warmStandardStoreIfNeeded()
+        await AgentModelCatalogRuntime.shared.acpRegistry.warmStandardStoreIfNeeded()
         guard !Task.isCancelled, !hasPreparedForWindowClose else { return }
         if isContextBuilderProviderValidationComplete { return }
         if let contextBuilderProviderValidationTask {
@@ -1340,8 +1484,11 @@ public class APISettingsViewModel: ObservableObject {
         case let .recovered(account):
             managedCodexAccount = account
             return true
-        case .requiresUserLogin, .executableUnavailable:
+        case .requiresUserLogin:
             managedCodexAccount = nil
+            return false
+        case .temporarilyUnavailable, .executableUnavailable:
+            // A transport or runtime failure says nothing about the saved connection.
             return false
         }
     }
@@ -1353,17 +1500,24 @@ public class APISettingsViewModel: ObservableObject {
         {
             return true
         }
-        return await OpenCodeACPModelPollingService.shared.refreshNow(workspacePath: nil)
+        let service = OpenCodeACPModelPollingService.shared
+        let outcome = await service.refreshNow(workspacePath: nil)
+        if outcome == .noModelsAdvertised {
+            // Preserve the prior Boolean contract: empty discovery verified the connection only
+            // when a usable retained registry snapshot existed.
+            return await service.latestSnapshot() != nil
+        }
+        return outcome == .updated || outcome == .unchanged
     }
 
     private func probeCachedCursorConnection(ifNeeded: Bool) async -> Bool {
         guard ifNeeded else { return false }
-        if let latest = await CursorACPModelPollingService.shared.latestSnapshot(),
+        if let latest = await cursorModelPollingService.latestSnapshot(),
            latest.isLiveDiscovery
         {
             return true
         }
-        return await CursorACPModelPollingService.shared.refreshNow(workspacePath: nil)
+        return await cursorModelPollingService.refreshNow(workspacePath: nil)
     }
 
     private func probeCachedGrokBuildConnection(ifNeeded: Bool) async -> Bool {
@@ -1373,7 +1527,10 @@ public class APISettingsViewModel: ObservableObject {
         {
             return true
         }
-        return await GrokBuildACPModelPollingService.shared.refreshNow(workspacePath: nil)
+        let outcome = await GrokBuildACPModelPollingService.shared.refreshNow(workspacePath: nil)
+        // Historically any completed Grok discovery, including readiness-only discovery with
+        // no model catalog, verified the connection for preflight.
+        return outcome == .updated || outcome == .unchanged || outcome == .noModelsAdvertised
     }
 
     private func diagnosticReason(for error: Error) -> APIKeychainAccessDiagnostic.Reason {
@@ -1389,7 +1546,7 @@ public class APISettingsViewModel: ObservableObject {
             return .userInteractionCancelled
         case .itemNotFound:
             return .keychainError
-        case .duplicateItem, .invalidData, .unexpectedStatus:
+        case .duplicateItem, .invalidData, .invalidOwnerEdit, .deletionNotConfirmed, .unexpectedStatus:
             return .keychainError
         }
     }
@@ -1444,8 +1601,7 @@ public class APISettingsViewModel: ObservableObject {
         codexModelsTask = nil
         openCodeModelsTask?.cancel()
         openCodeModelsTask = nil
-        cursorModelsTask?.cancel()
-        cursorModelsTask = nil
+        stopCursorModelsSubscription()
         openRouterModelsTask?.cancel()
         openRouterModelsTask = nil
         customModelsTask?.cancel()
@@ -1532,6 +1688,7 @@ public class APISettingsViewModel: ObservableObject {
            let config = try? JSONDecoder().decode(AzureOpenAIConfiguration.self, from: data)
         {
             azureBaseURL = config.baseURL.absoluteString
+            azureHTTPConsentEndpoint = config.httpCredentialConsentEndpoint
             azureApiKey = config.apiKey
             azureApiVersion = config.apiVersion
             availableAzureModels = AzureOpenAIProvider.mergedWithDefaultDescriptors(config.models)
@@ -1603,6 +1760,7 @@ public class APISettingsViewModel: ObservableObject {
         if isOpenCodeConnected { startOpenCodeModelsSubscriptionIfNeeded(workspacePath: nil) } else { stopOpenCodeModelsSubscription(clearModels: true) }
         if isCursorConnected { startCursorModelsSubscriptionIfNeeded(workspacePath: nil) } else { stopCursorModelsSubscription(clearModels: true) }
         if isGrokBuildConnected { startGrokBuildModelsSubscriptionIfNeeded(workspacePath: nil) } else { stopGrokBuildModelsSubscription(clearModels: true) }
+        startAntigravityModelsSubscriptionIfNeeded()
         if isOpenRouterKeyValid { openRouterModelsTask = Task { await self.fetchOpenRouterModels() } }
         if isCustomProviderValid { customModelsTask = Task { await self.fetchCustomModels() } }
 
@@ -1768,6 +1926,53 @@ public class APISettingsViewModel: ObservableObject {
         return host == "api.openai.com" || host.hasSuffix(".openai.com")
     }
 
+    func testAntigravityConnection() async {
+        guard !isTestingAntigravity else { return }
+        refreshDirectCLIProviderConnectionState()
+        guard isAntigravityRuntimeInstalled else {
+            antigravityError = "Install the Antigravity CLI, then run agy to sign in with Google."
+            return
+        }
+        isTestingAntigravity = true
+        defer { isTestingAntigravity = false }
+        antigravityError = nil
+        let outcome = await AntigravityACPModelPollingService.shared.refreshNow(workspacePath: nil)
+        guard !Task.isCancelled, !hasPreparedForWindowClose else { return }
+        switch outcome {
+        case .cancelled:
+            return
+        case .connected:
+            isAntigravityConnected = true
+            startAntigravityModelsSubscriptionIfNeeded()
+        case .noModels, .signInRequired, .failed:
+            isAntigravityConnected = false
+            antigravityError = outcome.connectionError
+        }
+        refreshDirectConnectedCLIProviders()
+        await updateAvailableModels()
+    }
+
+    private func startAntigravityModelsSubscriptionIfNeeded() {
+        // The managed legacy runtime can launch OAuth in a browser. Poll it only after
+        // the user connects or opens an Agent Mode session.
+        guard AntigravityCLILocator.installedCommand() != nil,
+              AntigravityRuntimeManager.installedRuntimeSync() == nil,
+              antigravityModelsTask == nil
+        else { return }
+        antigravityModelsTask = Task { [weak self] in
+            let snapshots = await AntigravityACPModelPollingService.shared.subscribe(workspacePath: nil)
+            for await snapshot in snapshots {
+                guard let self, !Task.isCancelled, !hasPreparedForWindowClose else { return }
+                if snapshot.isLiveDiscovery {
+                    isAntigravityConnected = true
+                    antigravityError = nil
+                    refreshDirectConnectedCLIProviders()
+                }
+                await updateAvailableModels()
+            }
+        }
+    }
+
     func refreshDevinModels(force: Bool = false) {
         guard devinModelsTask == nil else { return }
         isDiscoveringDevinModels = true
@@ -1786,6 +1991,8 @@ public class APISettingsViewModel: ObservableObject {
                 devinModelDiscoveryMessage = "Devin ACP advertised no selectable models."
             case let .failed(message):
                 devinModelDiscoveryMessage = "Model discovery failed: \(message)"
+            case .cancelled:
+                devinModelDiscoveryMessage = nil
             }
             refreshAgentAvailability()
             await updateAvailableModels()
@@ -1913,6 +2120,10 @@ public class APISettingsViewModel: ObservableObject {
             modelSet.formUnion(AIModel.modelsForProvider(.grokBuild))
         }
 
+        if AntigravityCLILocator.installedCommand() != nil {
+            modelSet.formUnion(AIModel.modelsForProvider(.antigravity))
+        }
+
         if DevinRuntimeLocator.isInstalledSync() {
             modelSet.formUnion(AIModel.modelsForProvider(.devin))
         }
@@ -1986,6 +2197,7 @@ public class APISettingsViewModel: ObservableObject {
         case .claudeCode: "claude_code"
         case .codex: "codex"
         case .openCode: "opencode"
+        case .antigravity: "antigravity"
         case .devin: "devin"
         }
     }
@@ -2063,7 +2275,7 @@ public class APISettingsViewModel: ObservableObject {
                 break
             case .grokBuild:
                 break
-            case .devin:
+            case .antigravity, .devin:
                 break
             }
 
@@ -2127,7 +2339,7 @@ public class APISettingsViewModel: ObservableObject {
             break
         case .grokBuild:
             break
-        case .devin:
+        case .antigravity, .devin:
             break
         }
         await updateAvailableModels()
@@ -2242,11 +2454,17 @@ public class APISettingsViewModel: ObservableObject {
 
     func validateOpenAIKey() async throws -> Bool {
         let trimmed = openAIApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        // Use override if present
+        // Use override if present; malformed overrides must not fall back to another endpoint.
+        if !openAIBaseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           OpenAIURLHelper.normalizeBaseURL(openAIBaseURL) == nil
+        {
+            throw ProviderEndpointConsent.ValidationError.invalidEndpoint
+        }
         let base = normalizedOpenAIBaseURL(openAIBaseURL)
         let ok = try await aiQueriesService.testOpenAIAPI(
             with: trimmed,
-            baseURL: base.isEmpty ? nil : base
+            baseURL: base.isEmpty ? nil : base,
+            httpCredentialConsentEndpoint: openAIHTTPConsentEndpoint
         )
         if ok {
             try await keyManager.saveAPIKey(trimmed, for: .openAI)
@@ -2261,6 +2479,11 @@ public class APISettingsViewModel: ObservableObject {
     @MainActor
     func validateAndSaveOpenAIBaseURL() async throws -> Bool {
         // Parse base and optional version from the user input
+        if !openAIBaseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           OpenAIURLHelper.normalizeBaseURL(openAIBaseURL) == nil
+        {
+            throw ProviderEndpointConsent.ValidationError.invalidEndpoint
+        }
         let (baseURLString, version) = normalizedOpenAIBaseURLAndVersion(openAIBaseURL)
 
         // If no key is present, persist base/version but mark as not validated (old behavior preserved)
@@ -2272,13 +2495,15 @@ public class APISettingsViewModel: ObservableObject {
                 UserDefaults.standard.removeObject(forKey: "customOpenAIVersionOverride")
             }
             openAIBaseURL = baseURLString
+            UserDefaults.standard.set(openAIHTTPConsentEndpoint, forKey: "openAIHTTPConsentEndpoint")
             isOpenAIBaseURLValid = false
             return true
         }
 
         // Validate using a temporary override that *includes* the version to ensure the probe hits the correct endpoint
         let baseForTest = version.map { "\(baseURLString)/\($0)" } ?? baseURLString
-        let ok = try await aiQueriesService.testOpenAIAPI(with: openAIApiKey, baseURL: baseForTest)
+        let consentEndpoint = openAIHTTPConsentEndpoint
+        let ok = try await aiQueriesService.testOpenAIAPI(with: openAIApiKey, baseURL: baseForTest, httpCredentialConsentEndpoint: consentEndpoint)
         if ok {
             UserDefaults.standard.set(baseURLString, forKey: "customBaseURLOpenAI")
             if let v = version, !v.isEmpty {
@@ -2287,6 +2512,8 @@ public class APISettingsViewModel: ObservableObject {
                 UserDefaults.standard.removeObject(forKey: "customOpenAIVersionOverride")
             }
             openAIBaseURL = baseURLString
+            openAIHTTPConsentEndpoint = consentEndpoint
+            UserDefaults.standard.set(consentEndpoint, forKey: "openAIHTTPConsentEndpoint")
             isOpenAIBaseURLValid = true
             await updateOpenAIModels()
         } else {
@@ -2300,6 +2527,8 @@ public class APISettingsViewModel: ObservableObject {
     func resetOpenAIBaseURL() async {
         UserDefaults.standard.removeObject(forKey: "customBaseURLOpenAI")
         UserDefaults.standard.removeObject(forKey: "customOpenAIVersionOverride")
+        UserDefaults.standard.removeObject(forKey: "openAIHTTPConsentEndpoint")
+        openAIHTTPConsentEndpoint = nil
         openAIBaseURL = ""
         isOpenAIBaseURLValid = false
         await updateOpenAIModels()
@@ -2309,7 +2538,7 @@ public class APISettingsViewModel: ObservableObject {
         let baseURL = ollamaURL.hasSuffix("/v1") ? ollamaURL : (ollamaURL.hasSuffix("/") ? ollamaURL + "v1" : ollamaURL + "/v1")
 
         let provider = CustomOpenAIProvider(
-            baseURL: baseURL,
+            host: CustomOpenAIAppHost(), baseURL: baseURL,
             apiKey: "",
             defaultModel: "llama2",
             defaultTemperature: 0.7,
@@ -2574,6 +2803,39 @@ public class APISettingsViewModel: ObservableObject {
         await updateAvailableModels()
     }
 
+    func setOpenAIHTTPConsent(_ endpoint: String?) {
+        UserDefaults.standard.set(endpoint, forKey: "openAIHTTPConsentEndpoint")
+        openAIHTTPConsentEndpoint = endpoint
+    }
+
+    func setCustomProviderHTTPConsent(_ endpoint: String?) throws {
+        if endpoint == nil { try CustomProviderConfiguration.revokeHTTPConsent() }
+        customProviderHTTPConsentEndpoint = endpoint
+    }
+
+    func setAzureHTTPConsent(_ endpoint: String?) async throws {
+        if endpoint == nil, let stored = try await keyManager.getAPIKey(for: .azure), !stored.isEmpty {
+            guard let data = stored.data(using: .utf8) else { throw AIProviderError.providerNotConfigured }
+            let config = try JSONDecoder().decode(AzureOpenAIConfiguration.self, from: data).revokingHTTPConsent()
+            let encoded = try JSONEncoder().encode(config)
+            guard let json = String(data: encoded, encoding: .utf8) else { throw AIProviderError.providerNotConfigured }
+            try await keyManager.saveAPIKey(json, for: .azure)
+        }
+        azureHTTPConsentEndpoint = endpoint
+    }
+
+    var customProviderConsentURL: String {
+        OpenAIURLHelper.normalizeBaseURLString(customProviderURL) ?? customProviderURL
+    }
+
+    var openAIConsentURL: String {
+        OpenAIURLHelper.normalizeBaseURLString(openAIBaseURL) ?? openAIBaseURL
+    }
+
+    var azureConsentURL: String {
+        normalizeAzureBaseURL(from: azureBaseURL)?.absoluteString ?? azureBaseURL
+    }
+
     // MARK: - Custom Provider (OpenAI-compatible)
 
     func validateCustomProvider() async throws -> Bool {
@@ -2603,6 +2865,8 @@ public class APISettingsViewModel: ObservableObject {
         let previouslyEnabled = existingConfig?.enabledModels ?? []
 
         let apiKey = customProviderApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let consentEndpoint = customProviderHTTPConsentEndpoint
+        try ProviderEndpointConsent.validate(baseURL, credentialBearing: !apiKey.isEmpty, consentEndpoint: consentEndpoint)
         let userModel = customProviderUserModel.trimmingCharacters(in: .whitespacesAndNewlines)
         let maxTokensValue = Int(customProviderMaxTokensString)
 
@@ -2612,11 +2876,13 @@ public class APISettingsViewModel: ObservableObject {
         if !userModel.isEmpty {
             // User specified a model → validate it with a test completion (skip model list fetch)
             let testProvider = OpenAIProvider(
+                host: OpenAIProviderAppHost(),
                 apiKey: apiKey,
                 baseURL: URL(string: baseURL),
                 configuredMaxTokens: 16,
                 overrideVersion: detectedVersion,
-                includeUsageInStream: false
+                includeUsageInStream: false,
+                httpCredentialConsentEndpoint: consentEndpoint
             )
 
             let testMessage = AIMessage(
@@ -2641,11 +2907,12 @@ public class APISettingsViewModel: ObservableObject {
         } else {
             // No custom model → fetch available models to validate endpoint
             let probeProvider = CustomOpenAIProvider(
-                baseURL: baseURL,
+                host: CustomOpenAIAppHost(), baseURL: baseURL,
                 apiKey: apiKey,
                 defaultModel: "gpt-4o",
                 defaultTemperature: 0.7,
-                apiVersion: detectedVersion
+                apiVersion: detectedVersion,
+                httpCredentialConsentEndpoint: consentEndpoint
             )
 
             do {
@@ -2695,7 +2962,8 @@ public class APISettingsViewModel: ObservableObject {
             maxTokens: maxTokensValue,
             userPreferredModel: userModel.isEmpty ? nil : userModel,
             includeContentTypeHeader: customProviderIncludeContentType,
-            apiVersion: detectedVersion
+            apiVersion: detectedVersion,
+            httpCredentialConsentEndpoint: consentEndpoint
         )
         try CustomProviderConfiguration.save(config)
 
@@ -2752,11 +3020,15 @@ public class APISettingsViewModel: ObservableObject {
 
         AzureOpenAIProvider.debug("Starting validation for base URL \(normalizedURL.absoluteString) using API version \(trimmedVersion)")
 
+        let consentEndpoint = azureHTTPConsentEndpoint
+        try ProviderEndpointConsent.validate(normalizedURL, apiKey: trimmedKey, consentEndpoint: consentEndpoint)
         let discoveryVersions = AzureOpenAIProvider.discoveryAPIVersions
         let models = try await AzureOpenAIProvider.discoverDeployments(
             baseURL: normalizedURL,
             apiKey: trimmedKey,
-            apiVersions: discoveryVersions
+            apiVersions: discoveryVersions,
+            httpCredentialConsentEndpoint: consentEndpoint,
+            host: AzureOpenAIAppHost()
         )
         let resolvedAPIVersion = trimmedVersion
         AzureOpenAIProvider.debug("Retrieved \(models.count) Azure deployments")
@@ -2790,7 +3062,8 @@ public class APISettingsViewModel: ObservableObject {
             apiVersion: resolvedAPIVersion,
             extraHeaders: nil,
             models: models,
-            defaultModelID: selectedDescriptor.id
+            defaultModelID: selectedDescriptor.id,
+            httpCredentialConsentEndpoint: consentEndpoint
         )
 
         AzureOpenAIProvider.debug("Testing Azure credentials against deployment \(selectedDescriptor.id) (base model: \(selectedDescriptor.baseModelID ?? "unknown"))")
@@ -2850,7 +3123,8 @@ public class APISettingsViewModel: ObservableObject {
         components.scheme = components.scheme ?? "https"
         components.host = host
         components.path = ""
-        return components.url
+        guard let url = components.url, ProviderEndpointConsent.endpointIdentity(url.absoluteString) != nil else { return nil }
+        return url
     }
 
     @MainActor
@@ -2867,7 +3141,9 @@ public class APISettingsViewModel: ObservableObject {
             let descriptors = try await AzureOpenAIProvider.discoverDeployments(
                 baseURL: normalizedURL,
                 apiKey: trimmedKey,
-                apiVersions: discoveryVersions
+                apiVersions: discoveryVersions,
+                httpCredentialConsentEndpoint: azureHTTPConsentEndpoint,
+                host: AzureOpenAIAppHost()
             )
             availableAzureModels = AzureOpenAIProvider.mergedWithDefaultDescriptors(descriptors)
         } catch {
@@ -2900,10 +3176,12 @@ public class APISettingsViewModel: ObservableObject {
 
         do {
             let provider = CustomOpenAIProvider(
-                baseURL: customProviderURL,
+                host: CustomOpenAIAppHost(), baseURL: customProviderConsentURL,
                 apiKey: customProviderApiKey,
                 defaultModel: "",
-                defaultTemperature: 0.7
+                defaultTemperature: 0.7,
+                apiVersion: OpenAIURLHelper.splitBaseURLAndVersion(customProviderURL).version,
+                httpCredentialConsentEndpoint: customProviderHTTPConsentEndpoint
             )
 
             let models = try await provider.getAvailableModels()
@@ -2918,7 +3196,10 @@ public class APISettingsViewModel: ObservableObject {
 
     // MARK: - Claude Code
 
-    func testClaudeCodeConnection() async throws -> Bool {
+    func testClaudeCodeConnection(
+        probe: @MainActor (ClaudeCodeProvider) async throws -> Bool = { try await $0.testConnection(timeout: 30) }
+    ) async throws -> Bool {
+        let wasConnected = isClaudeCodeConnected
         let previousStatus = claudeCodeCLIStatus
         let collector = CLIProcessLogCollector()
         collector.append("Claude Code connection test started")
@@ -2931,16 +3212,21 @@ public class APISettingsViewModel: ObservableObject {
         collector.append("Created Claude Code provider for health check")
 
         do {
-            let ok = try await provider.testConnection(timeout: 30)
+            let ok = try await probe(provider)
             collector.append("Health check completed with status: \(ok ? "success" : "empty response")")
             collector.append("Disposing Claude Code provider resources")
             await provider.dispose()
             collector.append("Claude Code provider disposed")
-            isClaudeCodeConnected = ok
-            setContextBuilderProviderVerified(.claudeCode, verified: ok)
-            if ok {
-                claudeCodeCLIStatus = .binaryPresent
+            guard ok else {
+                claudeCodeError = "Claude Code CLI returned no text during the connection check. Try again."
+                return false
             }
+            isClaudeCodeConnected = true
+            if !wasConnected {
+                await WindowStatesManager.shared.providerQuotaRuntime.claude.invalidate()
+            }
+            setContextBuilderProviderVerified(.claudeCode, verified: true)
+            claudeCodeCLIStatus = .binaryPresent
             notifyClaudeCompatibleBackendRuntimeAvailabilityIfNeeded(previousStatus: previousStatus)
             claudeCodeError = nil
             UserDefaults.standard.set(isClaudeCodeConnected, forKey: "ClaudeCodeConnected")
@@ -2950,29 +3236,18 @@ public class APISettingsViewModel: ObservableObject {
                 object: nil,
                 userInfo: ["windowID": 0]
             )
-            if ok {
-                collector.append("Claude Code marked as connected")
-                claudeCodeLogCollector = nil
-            }
-            return isClaudeCodeConnected
+            collector.append("Claude Code marked as connected")
+            claudeCodeLogCollector = nil
+            return true
         } catch {
             collector.append("Connection test threw error: \(error.localizedDescription)")
             collector.append("Disposing Claude Code provider resources after failure")
             await provider.dispose()
             collector.append("Claude Code provider disposed")
-            isClaudeCodeConnected = false
-            setContextBuilderProviderVerified(.claudeCode, verified: false)
             claudeCodeCLIStatus = Self.errorLooksLikeClaudeCodeBinaryMissing(error)
                 ? .binaryMissing(message: "Claude Code CLI isn't installed or isn't on PATH.")
                 : .binaryPresent
             notifyClaudeCompatibleBackendRuntimeAvailabilityIfNeeded(previousStatus: previousStatus)
-            UserDefaults.standard.set(isClaudeCodeConnected, forKey: "ClaudeCodeConnected")
-            await updateAvailableModels()
-            NotificationCenter.default.post(
-                name: .claudeCodeConnectionChanged,
-                object: nil,
-                userInfo: ["windowID": 0]
-            )
             var friendlyMessage: String = if let providerError = error as? AIProviderError {
                 switch providerError {
                 case let .invalidConfiguration(detail):
@@ -3307,15 +3582,8 @@ public class APISettingsViewModel: ObservableObject {
         let resolution = await codexExecutablePreflight(collector)
         guard codexSessionFence.allowsAuthenticationPublication(authenticationGeneration) else { return false }
         guard resolution.status == .available else {
-            managedCodexAccount = nil
             collector.append("Codex executable unavailable before managed authentication refresh")
-            await applyCodexConnectionState(
-                connected: false,
-                error: resolution.userMessage,
-                phase: .executableUnavailable(message: resolution.userMessage),
-                updateModels: true,
-                publicationToken: authenticationGeneration
-            )
+            applyCodexConnectionPhase(.executableUnavailable(message: resolution.userMessage), error: resolution.userMessage)
             collector.append("User guidance: \(resolution.userMessage)")
             throw AIProviderError.invalidConfiguration(detail: resolution.userMessage)
         }
@@ -3343,15 +3611,11 @@ public class APISettingsViewModel: ObservableObject {
             collector.append("User guidance: \(message)")
             throw AIProviderError.invalidConfiguration(detail: message)
         case let .executableUnavailable(message):
-            managedCodexAccount = nil
-            collector.append("Codex executable unavailable before health check")
-            await applyCodexConnectionState(
-                connected: false,
-                error: message,
-                phase: .executableUnavailable(message: message),
-                updateModels: true,
-                publicationToken: authenticationGeneration
-            )
+            applyCodexConnectionPhase(.executableUnavailable(message: message), error: message)
+            collector.append("User guidance: \(message)")
+            throw AIProviderError.invalidConfiguration(detail: message)
+        case let .temporarilyUnavailable(message):
+            applyCodexConnectionPhase(.failed(message: message), error: message)
             collector.append("User guidance: \(message)")
             throw AIProviderError.invalidConfiguration(detail: message)
         }
@@ -3369,10 +3633,15 @@ public class APISettingsViewModel: ObservableObject {
             await provider.dispose()
             guard codexSessionFence.allowsAuthenticationPublication(authenticationGeneration) else { return false }
             collector.append("Codex CLI provider disposed")
+            guard ok else {
+                let message = "Codex CLI health check returned an empty response."
+                applyCodexConnectionPhase(.failed(message: message), error: message)
+                return false
+            }
             await applyCodexConnectionState(
-                connected: ok,
-                error: ok ? nil : "Codex CLI health check returned an empty response.",
-                phase: ok ? .connected(resolvedExecutable: resolution.displayDescription) : .failed(message: "Codex CLI health check returned an empty response."),
+                connected: true,
+                error: nil,
+                phase: .connected(resolvedExecutable: resolution.displayDescription),
                 updateModels: true,
                 publicationToken: authenticationGeneration
             )
@@ -3389,13 +3658,7 @@ public class APISettingsViewModel: ObservableObject {
             guard codexSessionFence.allowsAuthenticationPublication(authenticationGeneration) else { return false }
             collector.append("Codex CLI provider disposed")
             let finalMessage = friendlyCodexMessage(for: error)
-            await applyCodexConnectionState(
-                connected: false,
-                error: finalMessage,
-                phase: codexFailurePhase(for: finalMessage),
-                updateModels: true,
-                publicationToken: authenticationGeneration
-            )
+            applyCodexConnectionPhase(codexFailurePhase(for: finalMessage), error: finalMessage)
             collector.append("User guidance: \(finalMessage)")
             throw error
         }
@@ -3630,6 +3893,29 @@ public class APISettingsViewModel: ObservableObject {
 
     // MARK: - Cursor CLI / ACP
 
+    #if DEBUG
+        func test_waitForCursorModelRefresh() async {
+            await cursorModelsRefreshTask?.value
+        }
+    #endif
+
+    func refreshCursorModels() {
+        guard !hasPreparedForWindowClose, isCursorConnected, cursorModelsRefreshTask == nil else { return }
+        isDiscoveringCursorModels = true
+        cursorModelDiscoveryMessage = nil
+        cursorModelsRefreshTask = Task { [weak self] in
+            let result = await cursorModelPollingService.refreshCatalog(workspacePath: nil)
+            guard let self, !Task.isCancelled, !hasPreparedForWindowClose else { return }
+            isDiscoveringCursorModels = false
+            cursorModelsRefreshTask = nil
+            if let message = result.errorMessage {
+                cursorModelDiscoveryMessage = "\(message) Try Refresh Models again."
+            } else if let count = result.advertisedCount {
+                cursorModelDiscoveryMessage = "\(count) models advertised."
+            }
+        }
+    }
+
     func testCursorConnection() async throws -> Bool {
         let collector = CLIProcessLogCollector()
         collector.append("Cursor Agent CLI connection test started")
@@ -3641,7 +3927,7 @@ public class APISettingsViewModel: ObservableObject {
         collector.append("Starting Cursor ACP model discovery preflight")
 
         do {
-            let snapshot = try await CursorACPModelPollingService.shared.discoverOnce(workspacePath: nil)
+            let snapshot = try await cursorModelPollingService.discoverOnce(workspacePath: nil)
             let cursorOptions = AgentModelCatalog.options(
                 for: .cursor,
                 availability: AgentModelCatalog.AvailabilityContext(cursorAvailable: true, zaiConfigured: false)
@@ -3763,7 +4049,7 @@ public class APISettingsViewModel: ObservableObject {
         guard !hasPreparedForWindowClose else { return }
         guard cursorModelsTask == nil else { return }
         cursorModelsTask = Task { [weak self, workspacePath] in
-            let stream = await CursorACPModelPollingService.shared.subscribe(workspacePath: workspacePath)
+            let stream = await cursorModelPollingService.subscribe(workspacePath: workspacePath)
             for await snapshot in stream {
                 guard !Task.isCancelled else { return }
                 await MainActor.run { [weak self] in
@@ -3782,6 +4068,10 @@ public class APISettingsViewModel: ObservableObject {
     }
 
     private func stopCursorModelsSubscription(clearModels: Bool = false) {
+        cursorModelsRefreshTask?.cancel()
+        cursorModelsRefreshTask = nil
+        isDiscoveringCursorModels = false
+        cursorModelDiscoveryMessage = nil
         cursorModelsTask?.cancel()
         cursorModelsTask = nil
         if clearModels {
@@ -3831,7 +4121,7 @@ public class APISettingsViewModel: ObservableObject {
             collector.append("Connection test threw error: \(error.localizedDescription)")
             isGrokBuildConnected = false
             setContextBuilderProviderVerified(.grokBuild, verified: false)
-            grokBuildError = friendlyGrokBuildMessage(for: error)
+            grokBuildError = Self.friendlyGrokBuildMessage(for: error)
             UserDefaults.standard.set(false, forKey: "GrokBuildCLIConnected")
             stopGrokBuildModelsSubscription(clearModels: true)
             await updateAvailableModels()
@@ -3862,7 +4152,7 @@ public class APISettingsViewModel: ObservableObject {
         )
     }
 
-    private func friendlyGrokBuildMessage(for error: Error) -> String {
+    static func friendlyGrokBuildMessage(for error: Error) -> String {
         if let providerError = error as? AIProviderError {
             switch providerError {
             case let .invalidConfiguration(detail):
@@ -3886,6 +4176,9 @@ public class APISettingsViewModel: ObservableObject {
         }
         if lowered.contains("stdio") {
             return "Installed Grok Build CLI does not advertise the ACP stdio subcommand. Update Grok Build and ensure `grok agent --help` lists `stdio`."
+        }
+        if lowered.contains("authentication required") {
+            return "Grok Build needs authentication. Run `grok login` in Terminal, or save a Grok (xAI) API key under Settings → API Providers, then try Connect again."
         }
         return message
     }
@@ -3998,7 +4291,7 @@ public class APISettingsViewModel: ObservableObject {
 
         do {
             let provider = CustomOpenAIProvider(
-                baseURL: "https://openrouter.ai/api/v1",
+                host: CustomOpenAIAppHost(), baseURL: "https://openrouter.ai/api/v1",
                 apiKey: openRouterApiKey,
                 defaultModel: "openai/gpt-4o-mini",
                 defaultTemperature: 0.7,
@@ -4043,11 +4336,12 @@ public class APISettingsViewModel: ObservableObject {
             let version = versionFromField ?? (UserDefaults.standard.string(forKey: "customOpenAIVersionOverride") ?? "v1")
 
             let provider = CustomOpenAIProvider(
-                baseURL: base,
+                host: CustomOpenAIAppHost(), baseURL: base,
                 apiKey: openAIApiKey,
                 defaultModel: "gpt-3.5-turbo",
                 defaultTemperature: 0.7,
-                apiVersion: version
+                apiVersion: version,
+                httpCredentialConsentEndpoint: openAIHTTPConsentEndpoint
             )
             let models = try await provider.getAvailableModels()
             await MainActor.run { availableOpenAIModels = models }
@@ -4061,7 +4355,7 @@ public class APISettingsViewModel: ObservableObject {
         guard isDeepSeekKeyValid else { return }
         do {
             let provider = CustomOpenAIProvider(
-                baseURL: "https://api.deepseek.com/v1",
+                host: CustomOpenAIAppHost(), baseURL: "https://api.deepseek.com/v1",
                 apiKey: deepSeekApiKey,
                 defaultModel: "deepseek-chat",
                 defaultTemperature: 0.7
@@ -4078,7 +4372,7 @@ public class APISettingsViewModel: ObservableObject {
         guard isFireworksKeyValid else { return }
         do {
             let provider = CustomOpenAIProvider(
-                baseURL: "https://api.fireworks.ai/inference/v1",
+                host: CustomOpenAIAppHost(), baseURL: "https://api.fireworks.ai/inference/v1",
                 apiKey: fireworksApiKey,
                 defaultModel: "accounts/fireworks/models/llama-v4-maverick",
                 defaultTemperature: 0.7
@@ -4169,7 +4463,7 @@ public class APISettingsViewModel: ObservableObject {
             // GrokProvider inherits from OpenAIProvider, so CustomOpenAIProvider can be used for model listing
             // if Grok's /models endpoint is OpenAI-compatible.
             let provider = CustomOpenAIProvider(
-                baseURL: "https://api.x.ai/v1", // Grok API base URL for models
+                host: CustomOpenAIAppHost(), baseURL: "https://api.x.ai/v1", // Grok API base URL for models
                 apiKey: grokApiKey,
                 defaultModel: "grok-3-mini-beta", // A known Grok model
                 defaultTemperature: 0.7
@@ -4189,7 +4483,7 @@ public class APISettingsViewModel: ObservableObject {
             // GroqProvider inherits from OpenAIProvider, so CustomOpenAIProvider can be used for model listing
             // if Groq's /models endpoint is OpenAI-compatible.
             let provider = CustomOpenAIProvider(
-                baseURL: "https://api.groq.com/openai/v1", // Groq API base URL for models
+                host: CustomOpenAIAppHost(), baseURL: "https://api.groq.com/openai/v1", // Groq API base URL for models
                 apiKey: groqApiKey,
                 defaultModel: "moonshotai/kimi-k2-instruct", // Default Groq model
                 defaultTemperature: 0.7

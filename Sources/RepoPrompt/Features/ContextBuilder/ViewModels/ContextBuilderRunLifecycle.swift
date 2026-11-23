@@ -1,4 +1,8 @@
 import Foundation
+import RepoPromptAgentProviderContracts
+import RepoPromptAIContracts
+import RepoPromptSettingsCore
+import RepoPromptWorkspaceContext
 
 enum ContextBuilderRunOrigin: Equatable {
     case ui
@@ -212,7 +216,7 @@ enum ContextBuilderRunError: LocalizedError {
 
 struct ContextBuilderMCPRunConfiguration {
     let identity: WorkspaceSelectionIdentity
-    let nestedTabContext: MCPServerViewModel.TabContextSnapshot
+    let nestedTabContext: MCPTabContextSnapshot
     let providerWorkspacePath: String
     let runBehavior: ContextBuilderRunBehavior
     let responseType: String?

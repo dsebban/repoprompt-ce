@@ -52,6 +52,13 @@ public enum ClaudeCompatibleBackendModelBehavior: Codable, Hashable, Sendable {
     case claudeSlotMapping(ClaudeCompatibleSlotMapping)
 }
 
+/// Shared host/provider validation bounds for optional backend overrides.
+public enum ClaudeCompatibleBackendLimits {
+    /// RepoPrompt requires at least one second to avoid accidental seconds-as-milliseconds input.
+    public static let requestTimeoutMilliseconds = 1000 ... Int(Int32.max)
+    public static let contextWindowTokens = 1 ... Int(Int32.max)
+}
+
 /// Sanitized persisted backend configuration supplied by the host at launch/catalog time.
 /// Secrets are deliberately absent; the host owns secure storage and may pass a
 /// resolved launch environment separately after keychain access succeeds.
@@ -62,6 +69,9 @@ public struct ClaudeCompatibleBackendConfig: Codable, Hashable, Sendable {
     public let baseURL: String
     public let auth: ClaudeCompatibleBackendAuth
     public let modelBehavior: ClaudeCompatibleBackendModelBehavior
+    public let requestTimeoutMilliseconds: Int?
+    public let contextWindowTokens: Int?
+    public let httpCredentialConsentEndpoint: String?
 
     public init(
         id: ClaudeCompatibleBackendID,
@@ -69,7 +79,10 @@ public struct ClaudeCompatibleBackendConfig: Codable, Hashable, Sendable {
         displayName: String,
         baseURL: String,
         auth: ClaudeCompatibleBackendAuth,
-        modelBehavior: ClaudeCompatibleBackendModelBehavior
+        modelBehavior: ClaudeCompatibleBackendModelBehavior,
+        requestTimeoutMilliseconds: Int?,
+        contextWindowTokens: Int?,
+        httpCredentialConsentEndpoint: String? = nil
     ) {
         self.id = id
         self.isEnabled = isEnabled
@@ -77,6 +90,9 @@ public struct ClaudeCompatibleBackendConfig: Codable, Hashable, Sendable {
         self.baseURL = baseURL
         self.auth = auth
         self.modelBehavior = modelBehavior
+        self.requestTimeoutMilliseconds = requestTimeoutMilliseconds
+        self.contextWindowTokens = contextWindowTokens
+        self.httpCredentialConsentEndpoint = httpCredentialConsentEndpoint
     }
 }
 
@@ -235,6 +251,7 @@ public enum ClaudeCompatibleModelCatalog {
     private static let sonnetRaw = "sonnet"
     private static let opusRaw = "opus"
     private static let fableRaw = "fable"
+    private static let fable52Raw = "claude-fable-5-2"
     private static let fable51Raw = "claude-fable-5-1"
     private static let fable5Raw = "claude-fable-5"
     private static let mythos51Raw = "claude-mythos-5-1"
@@ -256,6 +273,12 @@ public enum ClaudeCompatibleModelCatalog {
             rawValue: fableRaw,
             displayName: "Fable Latest",
             description: "Latest Claude Fable model for demanding reasoning and long-horizon agentic work.",
+            supportsXHigh: true
+        ),
+        StaticModel(
+            rawValue: fable52Raw,
+            displayName: "Fable 5.2",
+            description: "Pinned Claude Fable 5.2 with 1M context for demanding reasoning and long-horizon agentic work.",
             supportsXHigh: true
         ),
         StaticModel(

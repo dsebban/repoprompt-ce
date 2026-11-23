@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptDomainRuntime
 
 // The pure, table-provable admission decision for an attributed cross-session `send`.
 //
@@ -33,6 +34,7 @@ enum AgentSessionLinkDeliveryReadiness {
     struct Snapshot: Equatable {
         // Target identity/lifecycle
         var hasLoadedPersistedState: Bool
+        var restorationReadiness: AgentSessionRestorationReadiness
         var bindingTransitionInProgress: Bool
         var isClosing: Bool
         var endpointMatchesGrant: Bool
@@ -44,6 +46,9 @@ enum AgentSessionLinkDeliveryReadiness {
         var isComposerSubmissionInFlight: Bool
         var isPreparingInitialWorktree: Bool
         var isChangingExecutionLocation: Bool
+        /// Exact stored receipts, never inferred from the visible busy flags.
+        var hasCancellableComposerStart: Bool = false
+        var composerStartHasLaunched: Bool = false
 
         // Target queues
         var pendingInstructionCount: Int
@@ -67,6 +72,9 @@ enum AgentSessionLinkDeliveryReadiness {
         /// a new prompt would cancel it. Held off for its settle window like any other target work.
         var backgroundCompactionSettling: Bool = false
 
+        var providerSwitchUnconfirmed = false
+        var providerHandoverNeedsReview = false
+
         // Target interactions. Waiting states are never ready: answering one would be a different
         // capability than sending a new instruction, and `send` never gains it.
         var hasWaitingPrompt: Bool
@@ -80,6 +88,7 @@ enum AgentSessionLinkDeliveryReadiness {
 
         init(
             hasLoadedPersistedState: Bool,
+            restorationReadiness: AgentSessionRestorationReadiness,
             bindingTransitionInProgress: Bool,
             isClosing: Bool,
             endpointMatchesGrant: Bool,
@@ -89,6 +98,8 @@ enum AgentSessionLinkDeliveryReadiness {
             isComposerSubmissionInFlight: Bool,
             isPreparingInitialWorktree: Bool,
             isChangingExecutionLocation: Bool,
+            hasCancellableComposerStart: Bool = false,
+            composerStartHasLaunched: Bool = false,
             pendingInstructionCount: Int,
             pendingACPSteeringCount: Int,
             pendingClaudeSteeringCount: Int,
@@ -97,6 +108,8 @@ enum AgentSessionLinkDeliveryReadiness {
             selfCompactBlocksManagedStop: Bool = false,
             stopInProgress: Bool = false,
             backgroundCompactionSettling: Bool = false,
+            providerSwitchUnconfirmed: Bool = false,
+            providerHandoverNeedsReview: Bool = false,
             hasWaitingPrompt: Bool,
             hasPendingAskUser: Bool,
             hasPendingUserInputRequest: Bool,
@@ -107,6 +120,7 @@ enum AgentSessionLinkDeliveryReadiness {
             hasPendingWorktreeMergeReview: Bool
         ) {
             self.hasLoadedPersistedState = hasLoadedPersistedState
+            self.restorationReadiness = restorationReadiness
             self.bindingTransitionInProgress = bindingTransitionInProgress
             self.isClosing = isClosing
             self.endpointMatchesGrant = endpointMatchesGrant
@@ -116,6 +130,8 @@ enum AgentSessionLinkDeliveryReadiness {
             self.isComposerSubmissionInFlight = isComposerSubmissionInFlight
             self.isPreparingInitialWorktree = isPreparingInitialWorktree
             self.isChangingExecutionLocation = isChangingExecutionLocation
+            self.hasCancellableComposerStart = hasCancellableComposerStart
+            self.composerStartHasLaunched = composerStartHasLaunched
             self.pendingInstructionCount = pendingInstructionCount
             self.pendingACPSteeringCount = pendingACPSteeringCount
             self.pendingClaudeSteeringCount = pendingClaudeSteeringCount
@@ -124,6 +140,8 @@ enum AgentSessionLinkDeliveryReadiness {
             self.selfCompactBlocksManagedStop = selfCompactBlocksManagedStop
             self.stopInProgress = stopInProgress
             self.backgroundCompactionSettling = backgroundCompactionSettling
+            self.providerSwitchUnconfirmed = providerSwitchUnconfirmed
+            self.providerHandoverNeedsReview = providerHandoverNeedsReview
             self.hasWaitingPrompt = hasWaitingPrompt
             self.hasPendingAskUser = hasPendingAskUser
             self.hasPendingUserInputRequest = hasPendingUserInputRequest
@@ -140,6 +158,13 @@ enum AgentSessionLinkDeliveryReadiness {
         /// assembles from live state.
         static let ready = Snapshot(
             hasLoadedPersistedState: true,
+            restorationReadiness: .authoritative(
+                AgentSessionRestorationBindingToken(
+                    bindingIdentity: AgentPersistentSessionBindingIdentity(tabID: UUID(), sessionID: UUID()),
+                    bindingTransitionGeneration: 0
+                ),
+                .persistedPayloadApplied
+            ),
             bindingTransitionInProgress: false,
             isClosing: false,
             endpointMatchesGrant: true,
@@ -170,8 +195,14 @@ enum AgentSessionLinkDeliveryReadiness {
         case endpointInvalidated = "endpoint_invalidated"
         /// Retryable: the target has not finished hydrating or is rebinding.
         case targetLoading = "target_loading"
+        /// Loading completed without a usable payload. Polling cannot make this binding writable.
+        case targetRestoreUnavailable = "target_restore_unavailable"
+        /// Creation needs its owner to finish configuration and confirm the matching payload save.
+        case targetCreationIncomplete = "target_creation_incomplete"
         /// The target is running, waiting, has a pending interaction, or has queued work.
         case targetNotIdle = "target_not_idle"
+        case providerSwitchUnconfirmed = "provider_switch_unconfirmed"
+        case providerHandoverNeedsReview = "provider_handover_needs_review"
 
         var message: String {
             switch self {
@@ -179,6 +210,14 @@ enum AgentSessionLinkDeliveryReadiness {
                 "The overseen session is no longer available at the exact endpoint this link was granted for."
             case .targetLoading:
                 "The overseen session is still loading. Poll it and try again."
+            case .targetRestoreUnavailable:
+                "This session could not be restored. Retry loading it or create a new session; its saved data has not been replaced."
+            case .targetCreationIncomplete:
+                "This session is still being created or has not been saved. Open it in the app to finish creation before sending a turn."
+            case .providerSwitchUnconfirmed:
+                AgentSessionLinkSendFailure.providerSwitchUnconfirmed.message
+            case .providerHandoverNeedsReview:
+                AgentSessionLinkSendFailure.providerHandoverNeedsReview.message
             case .targetNotIdle:
                 "The overseen session is not ready to accept a message. Wait for it with "
                     + "until: \"sendable\" and send when a snapshot reports idle_for_send: true; "
@@ -210,13 +249,31 @@ enum AgentSessionLinkDeliveryReadiness {
         if !snapshot.endpointMatchesGrant || snapshot.isClosing {
             return .blocked(.endpointInvalidated)
         }
-        if !snapshot.hasLoadedPersistedState || snapshot.bindingTransitionInProgress {
+        if snapshot.bindingTransitionInProgress {
             return .blocked(.targetLoading)
         }
+        if let reason = restorationBlockReason(snapshot.restorationReadiness) {
+            return .blocked(reason)
+        }
+        if !snapshot.hasLoadedPersistedState {
+            return .blocked(.targetLoading)
+        }
+        if snapshot.providerSwitchUnconfirmed { return .blocked(.providerSwitchUnconfirmed) }
+        if snapshot.providerHandoverNeedsReview { return .blocked(.providerHandoverNeedsReview) }
         if isTargetBusy(snapshot) {
             return .blocked(.targetNotIdle)
         }
         return .ready
+    }
+
+    /// Ordinary callers cannot borrow the creation owner's permission to configure or save.
+    static func restorationBlockReason(_ readiness: AgentSessionRestorationReadiness) -> BlockReason? {
+        switch readiness {
+        case .authoritative: nil
+        case .unbound, .pending: .targetLoading
+        case .creating: .targetCreationIncomplete
+        case .terminal: .targetRestoreUnavailable
+        }
     }
 
     static func failure(snapshot: Snapshot) -> AgentSessionLinkSendFailure? {

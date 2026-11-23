@@ -1,6 +1,8 @@
 import CryptoKit
 import Foundation
 import OSLog
+import RepoPromptAIContracts
+import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
 
 enum AgentConversationReplayMode: String, Equatable {
@@ -97,6 +99,12 @@ struct AgentConversationReplaySerialization: Equatable {
         let durationMS: Double
     }
 
+    struct AgentTranscriptSummaryTraversalMetrics {
+        let phase: String
+        let turnID: UUID
+        let activityCount: Int
+    }
+
     struct AgentTranscriptRebuildMetrics: Equatable {
         let existingTurnCount: Int
         let workingItemsCount: Int
@@ -124,6 +132,7 @@ struct AgentConversationReplaySerialization: Equatable {
     }
 
     struct AgentTranscriptRefreshAttemptMetrics: Equatable {
+        let tabID: UUID
         let reason: String
         let sourceItemsRevision: Int
         let itemCount: Int
@@ -197,6 +206,7 @@ struct AgentConversationReplaySerialization: Equatable {
             let compactionHandler: ((AgentTranscriptCompactionMetrics) -> Void)?
             let workingSourceItemsHandler: ((AgentTranscriptWorkingSourceItemsMetrics) -> Void)?
             let rebuildHandler: ((AgentTranscriptRebuildMetrics) -> Void)?
+            let summaryTraversalHandler: ((AgentTranscriptSummaryTraversalMetrics) -> Void)?
             let projectionBuildHandler: ((AgentTranscriptProjectionBuildMetrics) -> Void)?
             let refreshAttemptHandler: ((AgentTranscriptRefreshAttemptMetrics) -> Void)?
             let presentationPublishHandler: ((AgentTranscriptPresentationPublishMetrics) -> Void)?
@@ -208,6 +218,7 @@ struct AgentConversationReplaySerialization: Equatable {
                 compactionHandler: ((AgentTranscriptCompactionMetrics) -> Void)? = nil,
                 workingSourceItemsHandler: ((AgentTranscriptWorkingSourceItemsMetrics) -> Void)? = nil,
                 rebuildHandler: ((AgentTranscriptRebuildMetrics) -> Void)? = nil,
+                summaryTraversalHandler: ((AgentTranscriptSummaryTraversalMetrics) -> Void)? = nil,
                 projectionBuildHandler: ((AgentTranscriptProjectionBuildMetrics) -> Void)? = nil,
                 refreshAttemptHandler: ((AgentTranscriptRefreshAttemptMetrics) -> Void)? = nil,
                 presentationPublishHandler: ((AgentTranscriptPresentationPublishMetrics) -> Void)? = nil,
@@ -218,6 +229,7 @@ struct AgentConversationReplaySerialization: Equatable {
                 self.compactionHandler = compactionHandler
                 self.workingSourceItemsHandler = workingSourceItemsHandler
                 self.rebuildHandler = rebuildHandler
+                self.summaryTraversalHandler = summaryTraversalHandler
                 self.projectionBuildHandler = projectionBuildHandler
                 self.refreshAttemptHandler = refreshAttemptHandler
                 self.presentationPublishHandler = presentationPublishHandler
@@ -291,6 +303,7 @@ struct AgentConversationReplaySerialization: Equatable {
             }
             guard let emission else { return }
             emission.0?(.init(
+                tabID: tabID,
                 reason: reason,
                 sourceItemsRevision: sourceItemsRevision,
                 itemCount: itemCount,
@@ -316,6 +329,10 @@ struct AgentConversationReplaySerialization: Equatable {
 
         static func emitWorkingSourceItems(_ metrics: @autoclosure () -> AgentTranscriptWorkingSourceItemsMetrics) {
             emit(\.workingSourceItemsHandler, metrics)
+        }
+
+        static func emitSummaryTraversal(_ metrics: @autoclosure () -> AgentTranscriptSummaryTraversalMetrics) {
+            emit(\.summaryTraversalHandler, metrics)
         }
 
         static func emitRebuild(_ metrics: @autoclosure () -> AgentTranscriptRebuildMetrics) {
@@ -519,32 +536,77 @@ enum ToolRawJSON {
     }
 
     static func string(_ object: [String: Any], key: String) -> String? {
-        if let value = object[key] as? String { return value }
-        if let number = object[key] as? NSNumber { return number.stringValue }
+        if let value = object[key] as? String {
+            return value
+        }
+        if let number = object[key] as? NSNumber {
+            return number.stringValue
+        }
         return nil
     }
 
     static func bool(_ object: [String: Any], key: String) -> Bool? {
-        if let value = object[key] as? Bool { return value }
-        if let number = object[key] as? NSNumber { return number.boolValue }
+        if let value = object[key] as? Bool {
+            return value
+        }
+        if let number = object[key] as? NSNumber {
+            return number.boolValue
+        }
         return nil
     }
 
     static func int(_ object: [String: Any], key: String) -> Int? {
-        if let value = object[key] as? Int { return value }
-        if let number = object[key] as? NSNumber { return number.intValue }
-        if let string = object[key] as? String { return Int(string.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        if let value = object[key] as? Int {
+            return value
+        }
+        if let number = object[key] as? NSNumber {
+            return number.intValue
+        }
+        if let string = object[key] as? String {
+            return Int(string.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
         return nil
     }
 }
 
 enum AgentTranscriptToolStatusSemantics {
+    static func mergePrecedence(_ status: AgentTranscriptToolStatus) -> Int {
+        switch status {
+        case .pending:
+            0
+        case .running:
+            1
+        case .unknown:
+            2
+        case .success:
+            3
+        case .warning:
+            4
+        case .failed:
+            5
+        case .cancelled:
+            6
+        }
+    }
+
     private static let runningStatusWords: Set<String> = ["running", "in_progress", "inprogress", "in-progress", "pending"]
     private static let terminalStatusWords: Set<String> = [
         "completed", "complete", "success", "succeeded", "ok", "failed", "failure", "error",
         "cancelled", "canceled", "terminated", "stopped", "done", "exited", "finished",
         "timeout", "timed_out", "killed", "interrupted"
     ]
+
+    static func isBackgroundOracleResult(_ object: [String: Any]?) -> Bool {
+        guard let object else { return false }
+        if let code = object["code"] as? String, code.hasPrefix("oracle_background_") {
+            return true
+        }
+        if object["scope"] as? String == "current_process", object["turns"] is [Any] {
+            return true
+        }
+        guard let group = object["oracle_group_id"] as? String, let turn = object["oracle_turn_id"] as? String else { return false }
+        return UUID(uuidString: group) != nil && UUID(uuidString: turn) != nil
+    }
 
     static func normalizedStatusWord(_ raw: String?) -> String? {
         guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
@@ -861,17 +923,27 @@ enum BashToolResultParser {
         let isSummaryOnly = scanText.range(of: #""summary_only"\s*:\s*true"#, options: [.regularExpression, .caseInsensitive]) != nil
             || scanText.range(of: #""summaryOnly"\s*:\s*true"#, options: [.regularExpression, .caseInsensitive]) != nil
         let isRunning: Bool = {
-            if plainTextHint.isRunning { return true }
-            if AgentTranscriptToolStatusSemantics.isRunningStatusWord(statusWord) { return true }
-            if hasSuccessFlag || hasErrorText { return false }
-            if let exitCode, exitCode >= 0 { return false }
+            if plainTextHint.isRunning {
+                return true
+            }
+            if AgentTranscriptToolStatusSemantics.isRunningStatusWord(statusWord) {
+                return true
+            }
+            if hasSuccessFlag || hasErrorText {
+                return false
+            }
+            if let exitCode, exitCode >= 0 {
+                return false
+            }
             if let statusWord, AgentTranscriptToolStatusSemantics.isTerminalStatusWord(statusWord) {
                 if exitCode != nil, exitCode ?? 0 < 0, processID?.isEmpty == false, !hasDurationHint {
                     return true
                 }
                 return false
             }
-            if exitCode != nil { return false }
+            if exitCode != nil {
+                return false
+            }
             return processID?.isEmpty == false
         }()
         return Metadata(
@@ -1125,36 +1197,9 @@ enum BashToolResultParser {
             return command(from: object)
         }
         if let array = value as? [Any] {
-            let parts = array
-                .compactMap { element -> String? in
-                    if let string = element as? String { return string }
-                    if let number = element as? NSNumber { return number.stringValue }
-                    return nil
-                }
-                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                .filter { !$0.isEmpty }
-            return parts.isEmpty ? nil : parts.joined(separator: " ")
+            return AgentToolResultProcessingContext.joinedStringArrayValue(from: array)
         }
-        if let string = value as? String {
-            let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { return nil }
-            if trimmed.hasPrefix("{") || trimmed.hasPrefix("[") || trimmed.hasPrefix("\""),
-               let data = trimmed.data(using: .utf8),
-               let nested = try? JSONSerialization.jsonObject(with: data, options: []),
-               let nestedCommand = command(fromAny: nested)
-            {
-                return nestedCommand
-            }
-            if let unquoted = unquotedCommandText(trimmed) {
-                return unquoted
-            }
-            return trimmed
-        }
-        if let number = value as? NSNumber {
-            let text = number.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-            return text.isEmpty ? nil : text
-        }
-        return nil
+        return AgentToolResultProcessingContext.scalarCommandText(from: value, parseNested: command(fromAny:))
     }
 
     private static func outputText(from object: [String: Any]) -> String? {
@@ -1182,15 +1227,19 @@ enum BashToolResultParser {
         ] {
             if let value = stringValue(object, key: key) {
                 let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty { return value }
+                if !trimmed.isEmpty {
+                    return value
+                }
             }
         }
         return nil
     }
 
     private static func stringValue(_ object: [String: Any], key: String) -> String? {
-        if let value = object[key] as? String { return value }
-        if let number = object[key] as? NSNumber { return number.stringValue }
+        if let value = AgentToolResultProcessingContext.stringValue(object, keys: [key]) {
+            return value
+        }
+        // This output parser intentionally accepts only strings within arrays.
         if let array = object[key] as? [Any] {
             let parts = array
                 .compactMap { $0 as? String }
@@ -1220,15 +1269,6 @@ enum BashToolResultParser {
         }
 
         return command
-    }
-
-    private static func unquotedCommandText(_ raw: String) -> String? {
-        guard raw.count >= 2 else { return nil }
-        guard let first = raw.first, let last = raw.last, first == last, first == "\"" || first == "'" else {
-            return nil
-        }
-        let inner = String(raw.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
-        return inner.isEmpty ? nil : inner
     }
 
     private static func plainTextCommandExecutionHint(
@@ -1285,6 +1325,98 @@ enum BashToolResultParser {
 }
 
 final class AgentToolResultProcessingContext: @unchecked Sendable {
+    static func scalarCommandText(from value: Any, parseNested: (Any) -> String?) -> String? {
+        if let string = value as? String {
+            let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return nil }
+            if trimmed.hasPrefix("{") || trimmed.hasPrefix("[") || trimmed.hasPrefix("\""),
+               let data = trimmed.data(using: .utf8),
+               let nested = try? JSONSerialization.jsonObject(with: data, options: []),
+               let nestedCommand = parseNested(nested)
+            {
+                return nestedCommand
+            }
+            if let unquoted = unquotedCommandText(trimmed) {
+                return unquoted
+            }
+            return trimmed
+        }
+        if let number = value as? NSNumber {
+            let text = number.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            return text.isEmpty ? nil : text
+        }
+        return nil
+    }
+
+    static func unquotedCommandText(_ raw: String) -> String? {
+        guard raw.count >= 2 else { return nil }
+        guard let first = raw.first, let last = raw.last, first == last, first == "\"" || first == "'" else {
+            return nil
+        }
+        let inner = String(raw.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+        return inner.isEmpty ? nil : inner
+    }
+
+    static func joinedStringArrayValue(from value: Any) -> String? {
+        guard let array = value as? [Any] else { return nil }
+        let parts = array.compactMap { element -> String? in
+            if let string = element as? String {
+                let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
+                return trimmed.isEmpty ? nil : trimmed
+            }
+            if let number = element as? NSNumber {
+                let trimmed = number.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                return trimmed.isEmpty ? nil : trimmed
+            }
+            return nil
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " ")
+    }
+
+    static func toolResultObject(from raw: String?) -> [String: Any]? {
+        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty,
+              let data = raw.data(using: .utf8),
+              let json = try? JSONSerialization.jsonObject(with: data),
+              let object = json as? [String: Any]
+        else {
+            return nil
+        }
+        return object
+    }
+
+    static func stringValue(_ object: [String: Any]?, keys: [String]) -> String? {
+        guard let object else { return nil }
+        for key in keys {
+            if let value = object[key] as? String { return value }
+            if let value = object[key] as? NSNumber { return value.stringValue }
+        }
+        return nil
+    }
+
+    static func boolValue(_ object: [String: Any]?, keys: [String]) -> Bool? {
+        guard let object else { return nil }
+        for key in keys {
+            if let value = object[key] as? Bool { return value }
+            if let value = object[key] as? NSNumber { return value.boolValue }
+        }
+        return nil
+    }
+
+    static func intValue(_ object: [String: Any]?, keys: [String]) -> Int? {
+        guard let object else { return nil }
+        for key in keys {
+            if let value = object[key] as? Int { return value }
+            if let value = object[key] as? NSNumber { return value.intValue }
+            if let value = object[key] as? String,
+               let intValue = Int(value.trimmingCharacters(in: .whitespacesAndNewlines))
+            {
+                return intValue
+            }
+        }
+        return nil
+    }
+
     static let maxCachedJSONEntryCount = 128
     static let maxCachedJSONBytes = 16384
 
@@ -1303,9 +1435,24 @@ final class AgentToolResultProcessingContext: @unchecked Sendable {
     private var toolExecutionByItemID: [UUID: AgentTranscriptToolExecution] = [:]
     private var missingToolExecutionItemIDs: Set<UUID> = []
     private var bashMetadataByRaw: [String: BashToolResultParser.Metadata] = [:]
+    private struct ToolNameFacts {
+        let normalized: String?
+        let pathSignal: String?
+    }
+
+    private var toolNameFactsByRaw: [String: ToolNameFacts] = [:]
+    /// When false, item-ID-keyed execution lookups always miss and stores are dropped.
+    /// Content-addressed caches (JSON parses, bash metadata) are unaffected. Used by
+    /// passes that must not let one activity's execution be reused for another activity
+    /// that happens to share its item ID.
+    private let cachesToolExecutions: Bool
     #if DEBUG || EDIT_FLOW_PERF
         private var metrics: AgentToolResultProcessingMetrics = .zero
     #endif
+
+    init(cachesToolExecutions: Bool = true) {
+        self.cachesToolExecutions = cachesToolExecutions
+    }
 
     func jsonObject(from raw: String?) -> [String: Any]? {
         guard let normalizedRaw = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -1363,7 +1510,40 @@ final class AgentToolResultProcessingContext: @unchecked Sendable {
         return json
     }
 
+    /// Content-keyed and bounded like the JSON cache; independent of item-ID reuse.
+    private func toolNameFacts(_ raw: String?) -> ToolNameFacts? {
+        guard let raw else { return nil }
+        // Swift String keys equate NFC/NFD spellings. Keep non-ASCII names on
+        // the uncached path so normalized names and path signals preserve bytes.
+        let cacheable = raw.utf8.count <= 256 && raw.utf8.allSatisfy { $0 < 0x80 }
+        if cacheable {
+            lock.lock()
+            let cached = toolNameFactsByRaw[raw]
+            lock.unlock()
+            if let cached { return cached }
+        }
+        let facts = ToolNameFacts(
+            normalized: AgentTranscriptToolVisibilityPolicy.normalizedVisibleToolName(raw),
+            pathSignal: AgentTranscriptToolVisibilityPolicy.pathSignal(fromPathLikeToolName: raw)
+        )
+        if cacheable {
+            lock.lock()
+            if toolNameFactsByRaw.count < 128 { toolNameFactsByRaw[raw] = facts }
+            lock.unlock()
+        }
+        return facts
+    }
+
+    func normalizedToolName(_ raw: String?) -> String? {
+        toolNameFacts(raw)?.normalized
+    }
+
+    func pathSignal(fromToolName raw: String?) -> String? {
+        toolNameFacts(raw)?.pathSignal
+    }
+
     func lookupToolExecution(for itemID: UUID) -> ToolExecutionLookup {
+        guard cachesToolExecutions else { return .miss }
         lock.lock()
         if let cached = toolExecutionByItemID[itemID] {
             #if DEBUG || EDIT_FLOW_PERF
@@ -1387,6 +1567,7 @@ final class AgentToolResultProcessingContext: @unchecked Sendable {
     }
 
     func storeToolExecution(_ execution: AgentTranscriptToolExecution, for itemID: UUID) {
+        guard cachesToolExecutions else { return }
         lock.lock()
         toolExecutionByItemID[itemID] = execution
         missingToolExecutionItemIDs.remove(itemID)
@@ -1394,6 +1575,7 @@ final class AgentToolResultProcessingContext: @unchecked Sendable {
     }
 
     func markMissingToolExecution(for itemID: UUID) {
+        guard cachesToolExecutions else { return }
         lock.lock()
         missingToolExecutionItemIDs.insert(itemID)
         toolExecutionByItemID.removeValue(forKey: itemID)
@@ -1448,30 +1630,55 @@ final class AgentToolResultProcessingContext: @unchecked Sendable {
 
 private struct ClusterSummaryCacheKey: Hashable {
     let rowIDs: [UUID]
+    let isComputerUseCompanionRun: Bool
+    let narrationUTF8: [UInt8]?
 }
 
 private final class AgentTranscriptProjectionBuildContext {
     let processingContext: AgentToolResultProcessingContext
+    let excludingQuiet: Bool
+    let replyPresentation: Bool
+    var replyState: AgentTranscriptReplyClassifier.State = .inactive
+    var spanReplyIDs = Set<UUID>()
+    var spanReplyIndices: [Int] = []
+    var spanConclusionCuts: [(index: Int, block: AgentTranscriptRenderBlock)] = []
+    var activityReplyBuckets: [UUID: Int] = [:]
+    var activityToolSlots: [UUID: Int] = [:]
     var clusterSummaryByRowIDs: [ClusterSummaryCacheKey: AgentTranscriptClusterSummary] = [:]
 
-    init(processingContext: AgentToolResultProcessingContext = AgentToolResultProcessingContext()) {
+    init(processingContext: AgentToolResultProcessingContext = AgentToolResultProcessingContext(), excludingQuiet: Bool = false, replyPresentation: Bool = false) {
         self.processingContext = processingContext
+        self.excludingQuiet = excludingQuiet
+        self.replyPresentation = replyPresentation
     }
 }
 
-private struct CollapsibleLeafDescriptor {
+/// Internal for tests; production code treats it as an implementation detail.
+struct CollapsibleLeafDescriptor {
     let kind: AgentTranscriptRenderBlockKind
     let rowCount: Int
     let containsProgressNote: Bool
+    let isReply: Bool
+    let replyBucket: Int
+    let toolSlot: Int?
+    let activityID: UUID?
 
     init(
         kind: AgentTranscriptRenderBlockKind,
         rowCount: Int,
-        containsProgressNote: Bool = false
+        containsProgressNote: Bool = false,
+        isReply: Bool = false,
+        replyBucket: Int = 0,
+        toolSlot: Int? = nil,
+        activityID: UUID? = nil
     ) {
         self.kind = kind
         self.rowCount = rowCount
         self.containsProgressNote = containsProgressNote
+        self.isReply = isReply
+        self.replyBucket = replyBucket
+        self.toolSlot = toolSlot
+        self.activityID = activityID
     }
 }
 
@@ -1486,8 +1693,9 @@ enum AgentTranscriptToolNormalizer {
         return digest.prefix(16).map { String(format: "%02x", $0) }.joined()
     }
 
-    static func normalizedToolName(_ raw: String?) -> String? {
-        AgentTranscriptToolVisibilityPolicy.normalizedVisibleToolName(raw)
+    static func normalizedToolName(_ raw: String?, context: AgentToolResultProcessingContext? = nil) -> String? {
+        if let context { return context.normalizedToolName(raw) }
+        return AgentTranscriptToolVisibilityPolicy.normalizedVisibleToolName(raw)
     }
 
     static func toolExecution(for item: AgentChatItem) -> AgentTranscriptToolExecution? {
@@ -1510,7 +1718,7 @@ enum AgentTranscriptToolNormalizer {
             context?.markMissingToolExecution(for: item.id)
             return nil
         }
-        let normalizedToolName = AgentTranscriptToolNormalizer.normalizedToolName(item.toolName) ?? ""
+        let normalizedToolName = AgentTranscriptToolNormalizer.normalizedToolName(item.toolName, context: context) ?? ""
         let argsObject = jsonObject(from: item.toolArgsJSON, context: context)
         let resultObject = item.kind == .toolResult && normalizedToolName != "bash"
             ? jsonObject(from: item.toolResultJSON, context: context)
@@ -1520,12 +1728,15 @@ enum AgentTranscriptToolNormalizer {
             ? BashToolResultParser.parseMetadata(raw: item.toolResultJSON, context: context)
             : nil
         let summaryOnly = bashMetadata?.isSummaryOnly ?? isSummaryOnly(resultObject: resultObject)
-        let processID = bashMetadata?.processID ?? stringValue(resultObject, keys: ["processId", "process_id"])
-        let exitCode = bashMetadata?.exitCode ?? intValue(resultObject, keys: ["exitCode", "exit_code", "code"])
+        let processID = bashMetadata?.processID ?? AgentToolResultProcessingContext.stringValue(resultObject, keys: ["processId", "process_id"])
+        let exitCode = bashMetadata?.exitCode ?? AgentToolResultProcessingContext.intValue(resultObject, keys: ["exitCode", "exit_code", "code"])
         var keyPaths = extractKeyPaths(argsObject: argsObject, resultObject: resultObject)
-        if let pathSignal = AgentTranscriptToolVisibilityPolicy.pathSignal(fromPathLikeToolName: item.toolName),
-           !keyPaths.contains(pathSignal)
-        {
+        let pathSignal = if let context {
+            context.pathSignal(fromToolName: item.toolName)
+        } else {
+            AgentTranscriptToolVisibilityPolicy.pathSignal(fromPathLikeToolName: item.toolName)
+        }
+        if let pathSignal, !keyPaths.contains(pathSignal) {
             keyPaths.insert(pathSignal, at: 0)
         }
         let execution = AgentTranscriptToolExecution(
@@ -1539,7 +1750,7 @@ enum AgentTranscriptToolNormalizer {
             summaryOnly: summaryOnly,
             processID: processID,
             exitCode: exitCode,
-            summaryText: summaryText(for: item, keyPaths: keyPaths, status: status),
+            summaryText: summaryText(for: item, keyPaths: keyPaths, status: status, context: context),
             keyPaths: keyPaths
         )
         context?.storeToolExecution(execution, for: item.id)
@@ -1554,7 +1765,7 @@ enum AgentTranscriptToolNormalizer {
         for item: AgentChatItem,
         context: AgentToolResultProcessingContext?
     ) -> AgentTranscriptToolStatus {
-        let normalizedToolName = normalizedToolName(item.toolName) ?? ""
+        let normalizedToolName = normalizedToolName(item.toolName, context: context) ?? ""
         let resultObject = normalizedToolName == "bash"
             ? nil
             : jsonObject(from: item.toolResultJSON, context: context)
@@ -1570,20 +1781,51 @@ enum AgentTranscriptToolNormalizer {
         if item.kind == .toolCall {
             return .pending
         }
-        let normalizedToolName = normalizedToolName(item.toolName) ?? ""
+        let normalizedToolName = normalizedToolName(item.toolName, context: context) ?? ""
+        if ["ask_oracle", "oracle_chat_log"].contains(normalizedToolName),
+           AgentTranscriptToolStatusSemantics.isBackgroundOracleResult(resultObject), resultObject?["oracle_results"] == nil
+        {
+            return item.toolIsError == true ? .failed : .success
+        }
         if normalizedToolName == "agent_run" || normalizedToolName == "agent_explore" {
             if let status = transcriptStatusForAgentRunStatusWord(
-                stringValue(resultObject, keys: ["status"])
+                AgentToolResultProcessingContext.stringValue(resultObject, keys: ["status"])
             ) {
                 return status
             }
             if let toolIsError = item.toolIsError {
                 return toolIsError ? .failed : .success
             }
-            if let isError = boolValue(resultObject, keys: ["is_error", "isError"]) {
+            if let isError = AgentToolResultProcessingContext.boolValue(resultObject, keys: ["is_error", "isError"]) {
                 return isError ? .failed : .success
             }
             return .unknown
+        }
+        if normalizedToolName == "ask_oracle" || normalizedToolName == "oracle_send" || normalizedToolName == "context_builder" {
+            // A settled group can have completed lanes even when its transport reports an error.
+            if normalizedToolName != "context_builder", AgentToolResultProcessingContext.stringValue(resultObject, keys: ["status"]) == "partial_failure" {
+                return .warning
+            }
+            if item.toolIsError == true {
+                let nativeStatus = AgentTranscriptToolStatusSemantics.normalizedStatusWord(AgentToolResultProcessingContext.stringValue(resultObject, keys: ["status", "result", "outcome", "state"]))
+                return nativeStatus == "cancelled" ? .cancelled : .failed
+            }
+            if normalizedToolName == "context_builder" {
+                // The existing transcript status owns the effective operation outcome,
+                // even when optional lane detail cannot fit the persisted summary.
+                let outerStatus = AgentTranscriptToolStatusSemantics.normalizedStatusWord(AgentToolResultProcessingContext.stringValue(resultObject, keys: ["status"]))
+                if outerStatus == "success",
+                   let branch = ContextBuilderFollowUpBranch.select(responseType: AgentToolResultProcessingContext.stringValue(resultObject, keys: ["response_type", "responseType"])),
+                   let reply = resultObject?[branch.rawValue] as? [String: Any],
+                   let count = AgentToolResultProcessingContext.intValue(reply, keys: ["oracle_count"]), count > 1
+                {
+                    switch AgentToolResultProcessingContext.stringValue(reply, keys: ["status"]) {
+                    case "partial_failure": return .warning
+                    case "failed": return .failed
+                    default: break
+                    }
+                }
+            }
         }
         if normalizedToolName == "bash" {
             let metadata = BashToolResultParser.parseMetadata(raw: item.toolResultJSON, context: context)
@@ -1601,17 +1843,17 @@ enum AgentTranscriptToolNormalizer {
         }
         if let object = resultObject {
             if let rawStatus = AgentTranscriptToolStatusSemantics.normalizedStatusWord(
-                stringValue(object, keys: ["status", "result", "outcome", "state"])
+                AgentToolResultProcessingContext.stringValue(object, keys: ["status", "result", "outcome", "state"])
             ) {
                 let status = AgentTranscriptToolStatusSemantics.transcriptStatus(fromNormalizedStatusWord: rawStatus)
                 if status != .unknown {
                     return status
                 }
             }
-            if let isError = boolValue(object, keys: ["is_error", "isError"]) {
+            if let isError = AgentToolResultProcessingContext.boolValue(object, keys: ["is_error", "isError"]) {
                 return isError ? .failed : .success
             }
-            if let exitCode = intValue(object, keys: ["exitCode", "exit_code", "code"]) {
+            if let exitCode = AgentToolResultProcessingContext.intValue(object, keys: ["exitCode", "exit_code", "code"]) {
                 return exitCode == 0 ? .success : .failed
             }
         }
@@ -1630,16 +1872,16 @@ enum AgentTranscriptToolNormalizer {
     }
 
     private static func isSummaryOnly(resultObject: [String: Any]?) -> Bool {
-        boolValue(resultObject, keys: ["summary_only", "summaryOnly"]) ?? false
+        AgentToolResultProcessingContext.boolValue(resultObject, keys: ["summary_only", "summaryOnly"]) ?? false
     }
 
-    private static func summaryText(for item: AgentChatItem, keyPaths: [String], status: AgentTranscriptToolStatus) -> String? {
+    private static func summaryText(for item: AgentChatItem, keyPaths: [String], status: AgentTranscriptToolStatus, context: AgentToolResultProcessingContext?) -> String? {
         if !item.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
            item.kind != .toolResult
         {
             return item.text.trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        let toolName = normalizedToolName(item.toolName) ?? item.toolName ?? "tool"
+        let toolName = normalizedToolName(item.toolName, context: context) ?? item.toolName ?? "tool"
         let pathSummary = keyPaths.prefix(3).joined(separator: ", ")
         if !pathSummary.isEmpty {
             return "\(toolName) • \(status.rawValue) • \(pathSummary)"
@@ -1652,10 +1894,10 @@ enum AgentTranscriptToolNormalizer {
         resultObject: [String: Any]?
     ) -> [String] {
         let object = argsObject ?? resultObject
-        guard let object else { return [] }
+        guard let object, !object.isEmpty else { return [] }
         var collected: [String] = []
         for key in ["path", "file_path", "filePath", "new_path", "newPath"] {
-            if let value = stringValue(object, keys: [key]), !value.isEmpty {
+            if let value = AgentToolResultProcessingContext.stringValue(object, keys: [key]), !value.isEmpty {
                 collected.append(value)
             }
         }
@@ -1682,32 +1924,6 @@ enum AgentTranscriptToolNormalizer {
         return json
     }
 
-    private static func stringValue(_ object: [String: Any]?, keys: [String]) -> String? {
-        guard let object else { return nil }
-        for key in keys {
-            if let string = object[key] as? String {
-                return string
-            }
-            if let number = object[key] as? NSNumber {
-                return number.stringValue
-            }
-        }
-        return nil
-    }
-
-    private static func boolValue(_ object: [String: Any]?, keys: [String]) -> Bool? {
-        guard let object else { return nil }
-        for key in keys {
-            if let value = object[key] as? Bool {
-                return value
-            }
-            if let value = object[key] as? NSNumber {
-                return value.boolValue
-            }
-        }
-        return nil
-    }
-
     private static func transcriptStatusForAgentRunStatusWord(_ raw: String?) -> AgentTranscriptToolStatus? {
         guard let normalized = AgentTranscriptToolStatusSemantics.normalizedStatusWord(raw) else {
             return nil
@@ -1728,24 +1944,6 @@ enum AgentTranscriptToolNormalizer {
         default:
             return nil
         }
-    }
-
-    private static func intValue(_ object: [String: Any]?, keys: [String]) -> Int? {
-        guard let object else { return nil }
-        for key in keys {
-            if let value = object[key] as? Int {
-                return value
-            }
-            if let value = object[key] as? NSNumber {
-                return value.intValue
-            }
-            if let value = object[key] as? String,
-               let intValue = Int(value.trimmingCharacters(in: .whitespacesAndNewlines))
-            {
-                return intValue
-            }
-        }
-        return nil
     }
 }
 
@@ -1778,9 +1976,10 @@ private func mergedToolExecutionMetadata(
     if merged.summaryText?.isEmpty ?? true {
         merged.summaryText = fallback.summaryText
     }
-    let mergedKeyPaths = Array(NSOrderedSet(array: fallback.keyPaths + merged.keyPaths)) as? [String]
-        ?? (fallback.keyPaths + merged.keyPaths)
-    merged.keyPaths = mergedKeyPaths
+    if !fallback.keyPaths.isEmpty || !merged.keyPaths.isEmpty {
+        merged.keyPaths = Array(NSOrderedSet(array: fallback.keyPaths + merged.keyPaths)) as? [String]
+            ?? (fallback.keyPaths + merged.keyPaths)
+    }
     merged.summaryOnly = merged.summaryOnly || fallback.summaryOnly
     return merged
 }
@@ -1808,15 +2007,56 @@ struct AgentTranscriptImportPolicy: Equatable {
 }
 
 enum AgentTranscriptSummaryTextFormatter {
-    static func summaryTitle(for summary: AgentTranscriptClusterSummary?, fallbackCount: Int) -> String {
-        guard let summary else {
-            return fallbackCount == 1 ? "Update" : "Updates"
+    static func clusterSummary(
+        executions: [AgentTranscriptToolExecution], shortNarration: String?,
+        semanticOverride: ClusterToolCategory.SummaryTitleSemantic? = nil,
+        processingContext: AgentToolResultProcessingContext? = nil
+    ) -> AgentTranscriptClusterSummary {
+        let normalizedNames = executions.compactMap { execution -> String? in
+            let name = AgentTranscriptToolNormalizer.normalizedToolName(execution.toolName, context: processingContext) ?? ""
+            return name.isEmpty ? nil : name
         }
-        switch ClusterToolCategory.summaryTitleSemantic(
+        let toolNames = Array(NSOrderedSet(array: normalizedNames)) as? [String] ?? normalizedNames
+        let counts = normalizedNames.reduce(into: [String: Int]()) { $0[$1, default: 0] += 1 }
+        let keyPaths = Array(NSOrderedSet(array: executions.flatMap(\.keyPaths))) as? [String] ?? []
+        let summary = AgentTranscriptClusterSummary(
+            toolCount: executions.count, toolNames: Array(toolNames.prefix(6)), toolNameCounts: counts,
+            toolGroups: ClusterToolCategory.buildGroups(toolNames: counts.isEmpty ? toolNames : Array(counts.keys.sorted()), counts: counts),
+            keyPaths: Array(keyPaths.prefix(6)),
+            containsRunningWork: executions.contains { $0.status == .running || $0.status == .pending },
+            containsFailure: executions.contains { $0.status == .failed || $0.status == .cancelled },
+            containsWarning: executions.contains { $0.status == .warning }, shortNarration: shortNarration
+        )
+        return AgentTranscriptClusterSummary(
+            toolCount: summary.toolCount, toolNames: summary.toolNames, toolNameCounts: summary.toolNameCounts,
+            toolGroups: summary.toolGroups, keyPaths: summary.keyPaths,
+            containsRunningWork: summary.containsRunningWork, containsFailure: summary.containsFailure,
+            containsWarning: summary.containsWarning, shortNarration: summary.shortNarration,
+            collapsedDisplay: collapsedDisplay(for: summary, fallbackCount: summary.toolCount, semanticOverride: semanticOverride)
+        )
+    }
+
+    static func displayNarration(_ text: String) -> String? {
+        let sanitized = text.sanitizedForDisplay
+        guard !sanitized.isEmpty else { return nil }
+        return sanitized.count > 120 ? String(sanitized.prefix(120)) + "…" : sanitized
+    }
+
+    static func summaryTitle(
+        for summary: AgentTranscriptClusterSummary?,
+        fallbackCount: Int,
+        semanticOverride: ClusterToolCategory.SummaryTitleSemantic? = nil,
+        fallbackTitle: String? = nil
+    ) -> String {
+        let fallbackTitle = fallbackTitle ?? (fallbackCount == 1 ? "Update" : "Updates")
+        guard let summary else { return fallbackTitle }
+        switch semanticOverride ?? ClusterToolCategory.summaryTitleSemantic(
             toolNames: summary.toolNames,
             toolNameCounts: summary.toolNameCounts,
             containsRunningWork: summary.containsRunningWork
         ) {
+        case .computerUse:
+            return "Computer Use · \(summary.toolCount) actions"
         case .running:
             return "Running"
         case .exploredAndEdited:
@@ -1832,7 +2072,7 @@ enum AgentTranscriptSummaryTextFormatter {
         case .toolActivity:
             return "Tool activity"
         case .none:
-            return fallbackCount == 1 ? "Update" : "Updates"
+            return fallbackTitle
         }
     }
 
@@ -1853,13 +2093,16 @@ enum AgentTranscriptSummaryTextFormatter {
     static func collapsedDisplay(
         for summary: AgentTranscriptClusterSummary?,
         fallbackCount: Int,
-        fallbackText: String? = nil
+        fallbackText: String? = nil,
+        semanticOverride: ClusterToolCategory.SummaryTitleSemantic? = nil
     ) -> AgentTranscriptCollapsedSummaryDisplay {
         let narration = summary?.shortNarration?.trimmingCharacters(in: .whitespacesAndNewlines)
         let toolGroupText = collapsedToolGroupText(summary?.toolGroups ?? [])
+        // The companion label already carries "N actions"; a second count badge would repeat it.
+        let isComputerUseCluster = semanticOverride == .computerUse
         return AgentTranscriptCollapsedSummaryDisplay(
-            title: summaryTitle(for: summary, fallbackCount: fallbackCount),
-            count: fallbackCount > 0 ? fallbackCount : nil,
+            title: summaryTitle(for: summary, fallbackCount: fallbackCount, semanticOverride: semanticOverride),
+            count: isComputerUseCluster ? nil : (fallbackCount > 0 ? fallbackCount : nil),
             detailText: collapsedDetailText(
                 narration: summary?.shortNarration,
                 toolGroups: summary?.toolGroups ?? [],
@@ -1928,26 +2171,7 @@ enum AgentTranscriptSummaryTextFormatter {
         return String(trimmed) + "…"
     }
 
-    /// Tool names only — excludes keyPaths (folder/file names) that leak into the UI chip list.
-    private static func handoffToolChipText(summary: AgentTranscriptClusterSummary?) -> String {
-        guard let summary else { return "" }
-        var tokens: [String] = []
-        var seenTools = Set<String>()
-        let uniqueTools = summary.toolNames.filter { toolName in
-            let key = toolName.lowercased()
-            if seenTools.contains(key) { return false }
-            seenTools.insert(key)
-            return true
-        }
-        for toolName in uniqueTools.prefix(4) {
-            let count = summary.toolNameCounts[toolName] ?? summary.toolNameCounts[toolName.lowercased()] ?? 1
-            tokens.append(count > 1 ? "\(toolName) ×\(count)" : toolName)
-        }
-        return tokens.joined(separator: ", ")
-    }
-
-    private static func toolChipSummaryText(summary: AgentTranscriptClusterSummary?) -> String {
-        guard let summary else { return "" }
+    private static func toolNameTokens(_ summary: AgentTranscriptClusterSummary) -> [String] {
         var tokens: [String] = []
         var seenTools = Set<String>()
         let uniqueTools = summary.toolNames.filter { toolName in
@@ -1962,6 +2186,19 @@ enum AgentTranscriptSummaryTextFormatter {
             let count = summary.toolNameCounts[toolName] ?? summary.toolNameCounts[toolName.lowercased()] ?? 1
             tokens.append(count > 1 ? "\(toolName) ×\(count)" : toolName)
         }
+        return tokens
+    }
+
+    /// Tool names only — excludes keyPaths (folder/file names) that leak into the UI chip list.
+    private static func handoffToolChipText(summary: AgentTranscriptClusterSummary?) -> String {
+        guard let summary else { return "" }
+        let tokens = toolNameTokens(summary)
+        return tokens.joined(separator: ", ")
+    }
+
+    private static func toolChipSummaryText(summary: AgentTranscriptClusterSummary?) -> String {
+        guard let summary else { return "" }
+        var tokens = toolNameTokens(summary)
         for path in summary.keyPaths.prefix(3) {
             let fileName = URL(fileURLWithPath: path).lastPathComponent
             tokens.append(fileName.isEmpty ? path : fileName)
@@ -1974,9 +2211,15 @@ enum AgentTranscriptSummaryTextFormatter {
 
     private static func collapsedStatus(for summary: AgentTranscriptClusterSummary?) -> AgentTranscriptCollapsedSummaryStatus {
         guard let summary else { return .neutral }
-        if summary.containsFailure { return .failure }
-        if summary.containsWarning { return .warning }
-        if summary.containsRunningWork { return .running }
+        if summary.containsFailure {
+            return .failure
+        }
+        if summary.containsWarning {
+            return .warning
+        }
+        if summary.containsRunningWork {
+            return .running
+        }
         return .neutral
     }
 
@@ -2311,14 +2554,112 @@ enum AgentTranscriptIO {
         nextSequenceIndex: Int? = nil,
         policy: AgentTranscriptImportPolicy = .canonical,
         compact: Bool = true,
-        protection: AgentTranscriptProjectionProtection = .none
+        protection: AgentTranscriptProjectionProtection = .none,
+        quietLocalBaselines: [UUID: AgentTranscriptQuietLocalTurn] = [:]
     ) -> AgentTranscript {
         let transcript = importLegacyItems(
             filteredLegacyItems(items, policy: policy),
             terminalState: terminalState,
-            nextSequenceIndex: nextSequenceIndex
+            nextSequenceIndex: nextSequenceIndex,
+            quietLocalBaselines: quietLocalBaselines
         )
         return compact ? AgentTranscriptCompactor.compact(transcript, protection: protection) : transcript
+    }
+
+    /// Stage only the current final source unit, before any grouping/counting/anchor work.
+    /// The returned value is display input only; the caller retains the canonical transcript.
+    static func stagingQuietCandidate(
+        _ candidate: AgentRunQuietLedger.DisplayCandidate?, in transcript: AgentTranscript
+    ) -> AgentTranscript {
+        guard let candidate, let index = transcript.turns.indices.last,
+              transcript.turns[index].id == candidate.turnID,
+              transcript.turns[index].retentionTier == .full else { return transcript }
+        var local = transcript
+        for spanIndex in local.turns[index].responseSpans.indices {
+            local.turns[index].responseSpans[spanIndex].activities.removeAll {
+                $0.sequenceIndex >= candidate.startKey && ($0.itemKind != .system || $0.id == candidate.wakeID)
+            }
+            local.turns[index].responseSpans[spanIndex].fullRenderGroupedHistoryCache = nil
+        }
+        local.turns[index].summary = candidate.local.summary
+        local.turns[index].quietLocal = candidate.local
+        local.turns[index].conclusionActivityID = candidate.local.conclusionActivityID
+        local.turns[index].completedAt = candidate.local.completedAt
+        local.turns[index].terminalState = .completed
+        return local
+    }
+
+    /// A shallow view at the existing projection boundary. Activities stay canonical; the
+    /// leaf/descriptor passes exclude certified members while doing their normal work.
+    fileprivate static func quietLocalProjectionTurn(_ turn: AgentTranscriptTurn) -> AgentTranscriptTurn {
+        guard let baseline = turn.quietLocal else { return turn }
+        // Retention keeps the canonical conclusion. If it differs from the local anchor,
+        // its own certificate must still be present; damaged metadata cannot hide that row.
+        // Full source is handled in the existing leaf passes, without another history scan.
+        var retainedConclusionIsCertified = turn.retentionTier == .full || turn.conclusionActivityID == nil
+            || turn.conclusionActivityID == baseline.conclusionActivityID
+        var localConclusionIsRenderable = turn.retentionTier == .full || baseline.conclusionActivityID == nil
+            || AgentDisplayableText.hasDisplayableBody(baseline.summary?.conclusionText ?? "")
+            || AgentDisplayableText.hasDisplayableBody(baseline.summary?.compactConclusionText ?? "")
+        // Use the same retained-activity inspection for both the canonical witness and
+        // an ordinary conclusion whose text is still retained. Full turns do not scan.
+        if !retainedConclusionIsCertified || !localConclusionIsRenderable {
+            activityInspection: for span in turn.responseSpans {
+                for activity in span.activities {
+                    if activity.id == turn.conclusionActivityID, activity.quietCheckInWakeID != nil {
+                        retainedConclusionIsCertified = true
+                    }
+                    if activity.id == baseline.conclusionActivityID, AgentDisplayableText.hasDisplayableBody(activity.text) {
+                        localConclusionIsRenderable = true
+                    }
+                    if retainedConclusionIsCertified, localConclusionIsRenderable {
+                        break activityInspection
+                    }
+                }
+            }
+        }
+        let complete = retainedConclusionIsCertified && localConclusionIsRenderable && baseline.completedAt != nil && (
+            turn.retentionTier == .full ||
+                (baseline.summary != nil && (turn.retentionTier == .archived || turn.responseSpans.allSatisfy { $0.quietLocal != nil }))
+        )
+        guard complete else {
+            var ordinary = turn
+            ordinary.quietLocal = nil
+            return ordinary
+        }
+        var local = turn
+        // Saved certification excludes the canonical quiet conclusion even while a
+        // successor is active or not yet qualified. Do not complete that active turn.
+        local.conclusionActivityID = baseline.conclusionActivityID
+        if turn.isCompleted {
+            local.completedAt = baseline.completedAt
+        }
+        local.summary = baseline.summary
+        return local
+    }
+
+    #if DEBUG
+        /// Inject only the already-established ordinary baseline. No classification/lifecycle is faked.
+        static func test_installQuietLocalBaseline(
+            _ ordinaryTurn: AgentTranscriptTurn, in transcript: inout AgentTranscript
+        ) {
+            guard let index = transcript.turns.firstIndex(where: { $0.id == ordinaryTurn.id }) else {
+                preconditionFailure("The exact ordinary turn must still be retained")
+            }
+            transcript.turns[index].quietLocal = AgentTranscriptQuietLocalTurn(
+                summary: nil,
+                conclusionActivityID: ordinaryTurn.conclusionActivityID,
+                completedAt: ordinaryTurn.completedAt
+            )
+        }
+    #endif
+
+    private static func quietLocalBaselines(in transcript: AgentTranscript) -> [UUID: AgentTranscriptQuietLocalTurn] {
+        Dictionary(transcript.turns.compactMap { turn in
+            guard turn.retentionTier == .full, let baseline = turn.quietLocal,
+                  baseline.completedAt != nil else { return nil }
+            return (turn.id, baseline)
+        }, uniquingKeysWith: { _, _ in AgentTranscriptQuietLocalTurn(summary: nil, conclusionActivityID: nil, completedAt: nil) })
     }
 
     static func runtimeNormalizedTranscript(
@@ -2348,14 +2689,7 @@ enum AgentTranscriptIO {
         #endif
         let rows = transcript.turns
             .filter { $0.retentionTier == .full }
-            .flatMap { turn in
-                var rows: [AgentChatItem] = []
-                if let request = turn.request {
-                    rows.append(request.toItem())
-                }
-                rows.append(contentsOf: turn.allActivities.map { $0.toItem() })
-                return rows
-            }
+            .flatMap(fullRows)
             .sorted { lhs, rhs in
                 if lhs.sequenceIndex == rhs.sequenceIndex {
                     return lhs.timestamp < rhs.timestamp
@@ -2464,7 +2798,8 @@ enum AgentTranscriptIO {
                 continue
             }
             if let matchedIndex = remainingWorkingTurns.firstIndex(where: { $0.id == turn.id }) {
-                mergedTurns.append(remainingWorkingTurns.remove(at: matchedIndex))
+                let replacement = remainingWorkingTurns.remove(at: matchedIndex)
+                mergedTurns.append(replacement)
             } else if !remainingWorkingTurns.isEmpty {
                 mergedTurns.append(remainingWorkingTurns.removeFirst())
             } else {
@@ -2519,7 +2854,8 @@ enum AgentTranscriptIO {
                 nextSequenceIndex: nextSequenceIndex,
                 policy: policy,
                 compact: false,
-                protection: protection
+                protection: protection,
+                quietLocalBaselines: quietLocalBaselines(in: existingWorkingTranscript)
             )
         }
         var mergedTranscript = transcriptByReplacingWorkingTurns(
@@ -2590,7 +2926,8 @@ enum AgentTranscriptIO {
             nextSequenceIndex: nextSequenceIndex,
             policy: policy,
             compact: false,
-            protection: protection
+            protection: protection,
+            quietLocalBaselines: existingTranscript.turns.last.map { quietLocalBaselines(in: .init(turns: [$0])) } ?? [:]
         )
         guard rebuiltSuffixTranscript.turns.count == 1,
               let rebuiltFinalTurn = rebuiltSuffixTranscript.turns.first,
@@ -2671,7 +3008,15 @@ enum AgentTranscriptIO {
                 continue
             }
             switch items[index].kind {
-            case .toolCall:
+            case .toolCall, .toolResult:
+                // Completed results are never force-finalized. Pending calls do not need this check.
+                if items[index].kind == .toolResult,
+                   runningToolResultStatusWord(from: items[index].toolResultJSON) == nil
+                {
+                    consecutiveNonToolItems = 0
+                    continue
+                }
+                // Preserve the explicit RepoPrompt exclusion for both pending calls and results.
                 if let toolName = items[index].toolName,
                    MCPIntegrationHelper.isRepoPromptToolNameAfterNormalization(toolName),
                    !includeExplicitRepoPromptToolCalls
@@ -2681,29 +3026,7 @@ enum AgentTranscriptIO {
                 }
                 let fallback = terminalFallbackToolResult(for: terminalState, item: items[index])
                 var updated = items[index]
-                updated.kind = .toolResult
-                updated.toolResultJSON = fallback.json
-                updated.text = fallback.json
-                updated.toolIsError = fallback.isError
-                items[index] = updated
-                finalizedCount += 1
-                consecutiveNonToolItems = 0
-            case .toolResult:
-                guard runningToolResultStatusWord(from: items[index].toolResultJSON) != nil else {
-                    consecutiveNonToolItems = 0
-                    continue
-                }
-                // Skip running/pending RepoPrompt tool results the same way as pending tool calls —
-                // they should not be force-finalized when the tool name has already been normalized.
-                if let toolName = items[index].toolName,
-                   MCPIntegrationHelper.isRepoPromptToolNameAfterNormalization(toolName),
-                   !includeExplicitRepoPromptToolCalls
-                {
-                    consecutiveNonToolItems = 0
-                    continue
-                }
-                let fallback = terminalFallbackToolResult(for: terminalState, item: items[index])
-                var updated = items[index]
+                if updated.kind == .toolCall { updated.kind = .toolResult }
                 updated.toolResultJSON = fallback.json
                 updated.text = fallback.json
                 updated.toolIsError = fallback.isError
@@ -2800,11 +3123,14 @@ enum AgentTranscriptIO {
     }
 
     private static func runningToolResultStatusWord(from raw: String?) -> String? {
-        guard let object = toolResultObject(from: raw),
+        guard let object = AgentToolResultProcessingContext.toolResultObject(from: raw),
               let rawStatus = toolResultString(object: object, key: "status")?
               .trimmingCharacters(in: .whitespacesAndNewlines)
               .lowercased()
         else {
+            return nil
+        }
+        if AgentTranscriptToolStatusSemantics.isBackgroundOracleResult(object) {
             return nil
         }
         switch rawStatus {
@@ -2813,18 +3139,6 @@ enum AgentTranscriptIO {
         default:
             return nil
         }
-    }
-
-    private static func toolResultObject(from raw: String?) -> [String: Any]? {
-        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !raw.isEmpty,
-              let data = raw.data(using: .utf8),
-              let json = try? JSONSerialization.jsonObject(with: data),
-              let object = json as? [String: Any]
-        else {
-            return nil
-        }
-        return object
     }
 
     private static func toolResultString(object: [String: Any], key: String) -> String? {
@@ -2874,7 +3188,8 @@ enum AgentTranscriptIO {
     static func importLegacyItems(
         _ items: [AgentChatItem],
         terminalState: AgentSessionRunState? = nil,
-        nextSequenceIndex: Int? = nil
+        nextSequenceIndex: Int? = nil,
+        quietLocalBaselines: [UUID: AgentTranscriptQuietLocalTurn] = [:]
     ) -> AgentTranscript {
         guard !items.isEmpty else {
             return AgentTranscript(version: 3, turns: [], nextSequenceIndex: nextSequenceIndex ?? 0)
@@ -2888,6 +3203,9 @@ enum AgentTranscriptIO {
         var turns: [AgentTranscriptTurn] = []
         var currentTurn: AgentTranscriptTurn?
         var currentSpan: AgentTranscriptProviderResponseSpan?
+        // The observed span array is not read until flush. Accumulate locally to avoid
+        // copying its growing activity prefix on every observed-property append.
+        var currentSpanActivities: [AgentTranscriptActivity] = []
         var pendingStableExecutionIDsByToolName: [String: [String]] = [:]
         let processingContext = AgentToolResultProcessingContext()
 
@@ -2907,6 +3225,10 @@ enum AgentTranscriptIO {
         func flushCurrentTurn(isCompleted: Bool, terminalState: AgentSessionRunState?) {
             guard var turn = currentTurn else { return }
             if var span = currentSpan {
+                if !currentSpanActivities.isEmpty {
+                    span.activities = currentSpanActivities
+                }
+                currentSpanActivities = []
                 finalizeSpan(&span, isCompleted: isCompleted)
                 turn.responseSpans.append(span)
             }
@@ -2934,6 +3256,11 @@ enum AgentTranscriptIO {
                     completedAt: nil
                 )
             }
+            if let turnID = currentTurn?.id, currentTurn?.quietLocal == nil,
+               let baseline = quietLocalBaselines[turnID], baseline.completedAt != nil
+            {
+                currentTurn?.quietLocal = baseline
+            }
             if currentSpan == nil, let turnID = currentTurn?.id {
                 currentSpan = AgentTranscriptProviderResponseSpan(
                     id: deterministicSpanID(turnID: turnID, ordinal: currentTurn?.responseSpans.count ?? 0),
@@ -2957,10 +3284,13 @@ enum AgentTranscriptIO {
                     id: deterministicSpanID(turnID: item.id, ordinal: 0),
                     startedAt: item.timestamp
                 )
+                if let baseline = quietLocalBaselines[item.id], baseline.completedAt != nil {
+                    currentTurn?.quietLocal = baseline
+                }
                 continue
             }
             ensureCurrentTurn(for: item)
-            guard var span = currentSpan else { continue }
+            guard currentSpan != nil else { continue }
             var toolExecution = AgentTranscriptToolNormalizer.toolExecution(for: item, context: processingContext)
             if var resolvedToolExecution = toolExecution {
                 let normalizedToolName = AgentTranscriptToolNormalizer.normalizedToolName(item.toolName) ?? ""
@@ -2982,12 +3312,11 @@ enum AgentTranscriptIO {
             let activity = AgentTranscriptActivity(
                 from: item,
                 toolExecution: toolExecution,
-                role: role(for: item),
+                role: AgentTranscriptActivity.defaultRole(for: item),
                 sealsAssistantBoundary: sealsAssistantBoundary(for: item, toolExecution: toolExecution)
             )
-            span.activities.append(activity)
-            span.lastActivityAt = item.timestamp
-            currentSpan = span
+            currentSpanActivities.append(activity)
+            currentSpan?.lastActivityAt = item.timestamp
             currentTurn?.lastActivityAt = item.timestamp
         }
         let shouldCloseTrailingTurn = !(terminalState?.isActive ?? false)
@@ -3004,14 +3333,14 @@ enum AgentTranscriptIO {
         )
     }
 
+    private static func fullRows(for turn: AgentTranscriptTurn) -> [AgentChatItem] {
+        var rows = turn.request.map { [$0.toItem()] } ?? []
+        rows.append(contentsOf: turn.allActivities.map { $0.toItem() })
+        return rows
+    }
+
     static func flattenFullTranscript(_ transcript: AgentTranscript) -> [AgentChatItem] {
-        var rows: [AgentChatItem] = []
-        for turn in transcript.turns {
-            if let request = turn.request {
-                rows.append(request.toItem())
-            }
-            rows.append(contentsOf: turn.allActivities.map { $0.toItem() })
-        }
+        let rows = transcript.turns.flatMap(fullRows)
         return rows.sorted { lhs, rhs in
             if lhs.sequenceIndex == rhs.sequenceIndex {
                 return lhs.timestamp < rhs.timestamp
@@ -3084,8 +3413,12 @@ enum AgentTranscriptIO {
     static func latestErrorText(from transcript: AgentTranscript, latestTurnOnly: Bool) -> String? {
         let turns = latestTurnOnly ? transcript.turns.suffix(1) : transcript.turns[...]
         for turn in turns.reversed() {
-            for activity in turn.allActivities.reversed() where activity.itemKind == .error {
-                let trimmed = activity.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let liveErrors = turn.allActivities.reversed().filter { $0.itemKind == .error }
+                .map { ($0.sequenceIndex, $0.text) }
+            let retainedErrors = (turn.summary?.normalizedRecoveryDiagnostics ?? [])
+                .filter { $0.itemKind == .error }.map { ($0.sequenceIndex, $0.text) }
+            for (_, text) in (liveErrors + retainedErrors).sorted(by: { $0.0 > $1.0 }) {
+                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !trimmed.isEmpty {
                     return trimmed
                 }
@@ -3223,29 +3556,22 @@ enum AgentTranscriptIO {
 
         for turn in transcript.turns {
             if let request = turn.request {
-                examinedRowCount += 1
-                var metrics = categories[.user] ?? .init()
-                metrics.examinedCount += 1
-                categories[.user] = metrics
-                let rendered = renderUserMessage?(request) ?? request.text
-                userAuthoredUTF8Bytes += rendered.utf8.count
+                let line = replayUserLine(
+                    request,
+                    renderUserMessage: renderUserMessage,
+                    examinedRowCount: &examinedRowCount,
+                    userAuthoredUTF8Bytes: &userAuthoredUTF8Bytes,
+                    categories: &categories
+                )
                 recordLine(
-                    "<user>\(rendered)</user>",
+                    line,
                     category: .user,
                     writer: &writer,
                     categories: &categories
                 )
             }
             for activity in renderableRows(for: turn, includeArchivedPresentation: true) {
-                guard activity.kind != .user else { continue }
-                examinedRowCount += 1
-                guard let category = conversationReplayCategory(for: activity.kind) else { continue }
-                var metrics = categories[category] ?? .init()
-                metrics.examinedCount += 1
-                categories[category] = metrics
-                if AgentTranscriptToolVisibilityPolicy.shouldSuppressRow(activity) {
-                    continue
-                }
+                guard admitReplayActivity(activity, examinedRowCount: &examinedRowCount, categories: &categories) else { continue }
                 switch activity.kind {
                 case .assistant, .assistantInline:
                     if AgentDisplayableText.hasDisplayableBody(activity.text) {
@@ -3342,13 +3668,13 @@ enum AgentTranscriptIO {
 
         for turn in transcript.turns {
             if let request = turn.request {
-                examinedRowCount += 1
-                var metrics = categories[.user] ?? .init()
-                metrics.examinedCount += 1
-                categories[.user] = metrics
-                let rendered = renderUserMessage?(request) ?? request.text
-                userAuthoredUTF8Bytes += rendered.utf8.count
-                let line = "<user>\(rendered)</user>"
+                let line = replayUserLine(
+                    request,
+                    renderUserMessage: renderUserMessage,
+                    examinedRowCount: &examinedRowCount,
+                    userAuthoredUTF8Bytes: &userAuthoredUTF8Bytes,
+                    categories: &categories
+                )
                 appendItem(BoundedReplayItem(
                     category: .user,
                     line: line,
@@ -3367,15 +3693,7 @@ enum AgentTranscriptIO {
             })?.id
 
             for activity in rows {
-                guard activity.kind != .user else { continue }
-                examinedRowCount += 1
-                guard let category = conversationReplayCategory(for: activity.kind) else { continue }
-                var metrics = categories[category] ?? .init()
-                metrics.examinedCount += 1
-                categories[category] = metrics
-                if AgentTranscriptToolVisibilityPolicy.shouldSuppressRow(activity) {
-                    continue
-                }
+                guard admitReplayActivity(activity, examinedRowCount: &examinedRowCount, categories: &categories) else { continue }
 
                 switch activity.kind {
                 case .assistant, .assistantInline:
@@ -3548,6 +3866,36 @@ enum AgentTranscriptIO {
         )
     }
 
+    private static func replayUserLine(
+        _ request: AgentTranscriptRequestAnchor,
+        renderUserMessage: ((AgentTranscriptRequestAnchor) -> String)?,
+        examinedRowCount: inout Int,
+        userAuthoredUTF8Bytes: inout Int,
+        categories: inout [AgentConversationReplayCategory: AgentConversationReplayCategoryMetrics]
+    ) -> String {
+        examinedRowCount += 1
+        var metrics = categories[.user] ?? .init()
+        metrics.examinedCount += 1
+        categories[.user] = metrics
+        let rendered = renderUserMessage?(request) ?? request.text
+        userAuthoredUTF8Bytes += rendered.utf8.count
+        return "<user>\(rendered)</user>"
+    }
+
+    private static func admitReplayActivity(
+        _ activity: AgentChatItem,
+        examinedRowCount: inout Int,
+        categories: inout [AgentConversationReplayCategory: AgentConversationReplayCategoryMetrics]
+    ) -> Bool {
+        guard activity.kind != .user else { return false }
+        examinedRowCount += 1
+        guard let category = conversationReplayCategory(for: activity.kind) else { return false }
+        var metrics = categories[category] ?? .init()
+        metrics.examinedCount += 1
+        categories[category] = metrics
+        return !AgentTranscriptToolVisibilityPolicy.shouldSuppressRow(activity)
+    }
+
     private static func emptyConversationReplayCategoryMetrics() -> [AgentConversationReplayCategory: AgentConversationReplayCategoryMetrics] {
         Dictionary(uniqueKeysWithValues: AgentConversationReplayCategory.allCases.map { ($0, .init()) })
     }
@@ -3597,7 +3945,8 @@ enum AgentTranscriptIO {
 
     /// Drop-priority tiers for fork transcript items (higher number = dropped first).
     private enum ForkItemDropPriority: Int, Comparable {
-        /// User messages and conclusion assistant messages (last assistant per turn).
+        /// User messages, conclusion assistant messages (last assistant per turn), and
+        /// recovery diagnostics.
         case essential = 0
         /// System summaries and error messages.
         case context = 1
@@ -3675,7 +4024,11 @@ enum AgentTranscriptIO {
                 case .system:
                     let trimmed = row.text.trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !trimmed.isEmpty else { continue }
-                    forkItems.append(ForkItem(pos: pos, payload: .tagged(tag: "system", text: trimmed), dropPriority: .context, turnID: tid))
+                    // Recovery diagnostics are the last survivors of per-item budget
+                    // trimming (dropped only with their whole turn in step 2): they are
+                    // the only durable record of a provider-thread transition.
+                    let dropPriority: ForkItemDropPriority = row.recoveryDiagnostic == nil ? .context : .essential
+                    forkItems.append(ForkItem(pos: pos, payload: .tagged(tag: "system", text: trimmed), dropPriority: dropPriority, turnID: tid))
                     pos += 1
                 case .error:
                     let trimmed = row.text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -3686,9 +4039,10 @@ enum AgentTranscriptIO {
                     guard !AgentTranscriptToolVisibilityPolicy.shouldSuppressRow(row),
                           let toolName = AgentTranscriptToolVisibilityPolicy.normalizedVisibleToolName(row.toolName) else { continue }
                     let args = truncateArgs(row.toolArgsJSON, max: maxToolArgsCharacters)
+                    let name = escapeTranscriptXML(toolName, attribute: true)
                     let xml = args.isEmpty
-                        ? "<tool_call name=\"\(toolName)\"/>"
-                        : "<tool_call name=\"\(toolName)\">\(args)</tool_call>"
+                        ? "<tool_call name=\"\(name)\"/>"
+                        : "<tool_call name=\"\(name)\">\(escapeTranscriptXML(args))</tool_call>"
                     forkItems.append(ForkItem(pos: pos, payload: .rawXML(xml), dropPriority: .toolCall, turnID: tid))
                     pos += 1
                 case .toolResult, .thinking:
@@ -3740,7 +4094,9 @@ enum AgentTranscriptIO {
             for idx in nonEssentialSorted {
                 dropIndices.insert(idx)
                 currentRendered = renderedOutputCount(excluding: dropIndices)
-                if currentRendered <= maxTranscriptItems { break }
+                if currentRendered <= maxTranscriptItems {
+                    break
+                }
             }
 
             // Step 2: If still over budget, drop essential items in whole-turn groups
@@ -3751,7 +4107,9 @@ enum AgentTranscriptIO {
                 var essentialByTurn: [UUID: [Int]] = [:]
                 for idx in forkItems.indices where forkItems[idx].dropPriority == .essential {
                     guard let turnID = forkItems[idx].turnID else { continue }
-                    if essentialByTurn[turnID] == nil { turnOrder.append(turnID) }
+                    if essentialByTurn[turnID] == nil {
+                        turnOrder.append(turnID)
+                    }
                     essentialByTurn[turnID, default: []].append(idx)
                 }
                 for turnID in turnOrder {
@@ -3807,7 +4165,7 @@ enum AgentTranscriptIO {
         for output in outputs {
             switch output {
             case let .tagged(tag, text):
-                lines.append("<\(tag)>\(text)</\(tag)>")
+                lines.append("<\(tag)>\(escapeTranscriptXML(text))</\(tag)>")
             case let .rawXML(xml):
                 lines.append(xml)
             }
@@ -3817,6 +4175,29 @@ enum AgentTranscriptIO {
         }
         lines.append("</transcript>")
         return lines.joined(separator: "\n")
+    }
+
+    /// Encode dynamic XML fields. XML 1.0 cannot represent disallowed scalars
+    /// even as numeric references, so substitute a visible replacement in the export.
+    private static func escapeTranscriptXML(_ text: String, attribute: Bool = false) -> String {
+        var escaped = String()
+        escaped.reserveCapacity(text.utf8.count)
+        for scalar in text.unicodeScalars {
+            switch scalar.value {
+            case 0x26: escaped += "&amp;"
+            case 0x3C: escaped += "&lt;"
+            case 0x3E: escaped += "&gt;"
+            case 0x22 where attribute: escaped += "&quot;"
+            case 0x9 where attribute: escaped += "&#9;"
+            case 0xA where attribute: escaped += "&#10;"
+            case 0xD: escaped += "&#13;"
+            case 0x9, 0xA, 0x20 ... 0xD7FF, 0xE000 ... 0xFFFD, 0x10000 ... 0x10FFFF:
+                escaped.unicodeScalars.append(scalar)
+            default:
+                escaped += "\u{FFFD}"
+            }
+        }
+        return escaped
     }
 
     /// Builds a spartan XML transcript for MCP log monitoring.
@@ -3901,6 +4282,9 @@ enum AgentTranscriptIO {
             }
             if let summaryItemID = turn.summary?.middleSummaryItemID {
                 rowIDs.append(summaryItemID)
+            }
+            if let diagnostics = turn.summary?.normalizedRecoveryDiagnostics {
+                rowIDs.append(contentsOf: diagnostics.map(\.id))
             }
             if turn.conclusionActivityID == nil, turn.summary != nil {
                 rowIDs.append(deterministicConclusionItemID(for: turn.id))
@@ -4001,10 +4385,14 @@ enum AgentTranscriptIO {
                 if row.kind == .thinking {
                     continue
                 }
-                // Rewrite baked system summary rows with handoff-friendly text
+                // Rewrite baked system summary rows with handoff-friendly text. Only the
+                // generated middle-summary row is rewritten — genuine `.system` rows
+                // (e.g. recovery notices) keep their text.
                 let emittedRow: AgentChatItem
                 let isSummaryRow: Bool
-                if row.kind == .system {
+                if row.kind == .system,
+                   row.id == turnsByID[block.turnID]?.summary?.middleSummaryItemID
+                {
                     let handoffText: String? = {
                         // Prefer collapsedSummary with toolSummary (has tool names, narration)
                         if let cs = collapsedSummaryByTurnID[block.turnID],
@@ -4134,7 +4522,9 @@ enum AgentTranscriptIO {
                 let entry = entries[i]
                 if isDisplayableAssistantEntry(entry) {
                     assistantIndices.append(i)
-                    if toolBeforeSeen { hasToolBefore.insert(i) }
+                    if toolBeforeSeen {
+                        hasToolBefore.insert(i)
+                    }
                 } else if entry.isToolBoundary {
                     toolBeforeSeen = true
                 }
@@ -4146,7 +4536,9 @@ enum AgentTranscriptIO {
             for i in segment.reversed() {
                 let entry = entries[i]
                 if isDisplayableAssistantEntry(entry) {
-                    if toolAfterSeen { hasToolAfter.insert(i) }
+                    if toolAfterSeen {
+                        hasToolAfter.insert(i)
+                    }
                 } else if entry.isToolBoundary {
                     toolAfterSeen = true
                 }
@@ -4174,7 +4566,9 @@ enum AgentTranscriptIO {
 
         logHandoffDebug("filterIntermediateAssistant dropped=\(dropIndices.count) truncated=\(truncateIndices.count)")
         return entries.enumerated().compactMap { index, entry in
-            if dropIndices.contains(index) { return nil }
+            if dropIndices.contains(index) {
+                return nil
+            }
             if truncateIndices.contains(index) {
                 return truncateAssistantEntry(entry)
             }
@@ -4257,6 +4651,7 @@ enum AgentTranscriptIO {
             containsRunningWork: false
         )
         switch semantic {
+        case .computerUse: parts.append("Computer Use · \(summary.toolCount) actions")
         case .running: parts.append("Running")
         case .exploredAndEdited: parts.append("Explored & edited")
         case .madeChanges: parts.append("Made changes")
@@ -4426,31 +4821,9 @@ enum AgentTranscriptIO {
     private static func renderableRows(for turn: AgentTranscriptTurn, includeArchivedPresentation: Bool) -> [AgentChatItem] {
         switch turn.retentionTier {
         case .full:
-            var rows: [AgentChatItem] = []
-            if let request = turn.request {
-                rows.append(request.toItem())
-            }
-            rows.append(contentsOf: turn.allActivities.map { $0.toItem() })
-            return rows
+            fullRows(for: turn)
         case .condensed, .summary, .archived:
-            return AgentTranscriptProjectionBuilder.rows(for: turn, archived: turn.retentionTier == .archived)
-        }
-    }
-
-    private static func role(for item: AgentChatItem) -> AgentTranscriptActivityRole {
-        switch item.kind {
-        case .assistant, .assistantInline:
-            .assistant
-        case .toolCall, .toolResult:
-            .toolExecution
-        case .system:
-            .system
-        case .error:
-            .error
-        case .thinking:
-            .thinking
-        case .user:
-            .note
+            AgentTranscriptProjectionBuilder.rows(for: turn, archived: turn.retentionTier == .archived)
         }
     }
 
@@ -4490,21 +4863,45 @@ enum AgentTranscriptIO {
         } else {
             turn.completedAt = nil
         }
-        let assistantActivities = activities.filter {
-            ($0.itemKind == .assistant || $0.itemKind == .assistantInline)
-                && AgentDisplayableText.hasDisplayableBody($0.text)
+        // The same conclusion-selection pass serves canonical and certified local views.
+        // A carrier must already exist unless every certified member is an independently
+        // certified host marker. A late marker may land after a new user request; capture
+        // that recipient's ordinary state here, never borrow the older wake's baseline.
+        var canonicalConclusion = ConclusionInputs()
+        var localConclusion = ConclusionInputs()
+        var hasLocalInputs = turn.quietLocal != nil
+        var hasCertifiedMember = false
+        var allCertifiedMembersAreHostMarkers = true
+        for activity in activities {
+            if let wakeID = activity.quietCheckInWakeID {
+                hasCertifiedMember = true
+                let isHostMarker = activity.itemKind == .system && wakeID == activity.id
+                allCertifiedMembersAreHostMarkers = allCertifiedMembersAreHostMarkers && isHostMarker
+                if !hasLocalInputs, isHostMarker {
+                    localConclusion = canonicalConclusion
+                    hasLocalInputs = true
+                }
+            } else if hasLocalInputs {
+                localConclusion.append(activity)
+            }
+            canonicalConclusion.append(activity)
         }
-        let lastMiddleSequenceIndex = activities.last(where: {
-            $0.itemKind != .assistant && $0.itemKind != .assistantInline
-        })?.sequenceIndex ?? Int.min
-        let trailingAssistantActivities = assistantActivities.filter { $0.sequenceIndex > lastMiddleSequenceIndex }
-        turn.conclusionActivityID = trailingAssistantActivities.reversed().first(where: \.isSubstantiveAssistant)?.id
-            ?? trailingAssistantActivities.last?.id
-        for index in turn.responseSpans.indices {
-            turn.responseSpans[index].collapsedSummary = buildCollapsedSummary(
-                for: turn.responseSpans[index],
-                in: turn
+        turn.conclusionActivityID = canonicalConclusion.conclusionID
+        if !hasCertifiedMember {
+            turn.quietLocal = nil
+        }
+        if hasCertifiedMember, turn.quietLocal != nil || allCertifiedMembersAreHostMarkers {
+            turn.quietLocal = AgentTranscriptQuietLocalTurn(
+                summary: nil, conclusionActivityID: localConclusion.conclusionID,
+                completedAt: localConclusion.lastActivityAt ?? turn.request?.timestamp ?? turn.startedAt
             )
+        }
+        for index in turn.responseSpans.indices {
+            let summaries = buildCollapsedSummaries(for: turn.responseSpans[index], in: turn)
+            turn.responseSpans[index].collapsedSummary = summaries.canonical
+            if turn.quietLocal != nil {
+                turn.responseSpans[index].quietLocal = AgentTranscriptQuietLocalSpan(collapsedSummary: summaries.local)
+            }
         }
         if isCompleted, turn.retentionTier == .full {
             let toolCount = AgentTranscriptProjectionBuilder.standaloneToolBlockCount(for: turn)
@@ -4525,96 +4922,148 @@ enum AgentTranscriptIO {
         } else {
             turn.frozenDetailedToolTailLimit = nil
         }
-        turn.summary = buildSummary(for: turn)
+        // Keep both outputs from the already-required passes: this same build may
+        // downshift before a full-tier trim has cleared the canonical summary.
+        let summaries = buildSummaries(for: turn)
+        turn.summary = summaries.canonical
+        turn.quietLocal?.summary = summaries.local
+    }
+
+    private struct ConclusionInputs {
+        var lastMiddleSequenceIndex = Int.min
+        var lastAssistant: AgentTranscriptActivity?
+        var lastSubstantiveAssistant: AgentTranscriptActivity?
+        var lastActivityAt: Date?
+
+        var conclusionID: UUID? {
+            lastSubstantiveAssistant?.id ?? lastAssistant?.id
+        }
+
+        mutating func append(_ activity: AgentTranscriptActivity) {
+            lastActivityAt = activity.timestamp
+            guard activity.itemKind == .assistant || activity.itemKind == .assistantInline else {
+                lastMiddleSequenceIndex = activity.sequenceIndex
+                lastAssistant = nil
+                lastSubstantiveAssistant = nil
+                return
+            }
+            guard activity.sequenceIndex > lastMiddleSequenceIndex,
+                  AgentDisplayableText.hasDisplayableBody(activity.text) else { return }
+            lastAssistant = activity
+            if activity.isSubstantiveAssistant {
+                lastSubstantiveAssistant = activity
+            }
+        }
+    }
+
+    /// Both views share the existing source pass. Only execution metadata and bounded
+    /// summary contributions are accumulated, never another retained activity history.
+    private struct SummaryInputs {
+        var activityCount = 0
+        var middleCount = 0
+        var assistantCount = 0
+        var progressCount = 0
+        var noteCount = 0
+        var hadError = false
+        var conclusion: AgentTranscriptActivity?
+        var lastUserInteractionAt: Date?
+        var lastAssistantText: String?
+        var lastThinkingText: String?
+        var executionIDs: [String] = []
+        var executionByID: [String: AgentTranscriptToolExecution] = [:]
+        var recoveryDiagnostics: [AgentTranscriptRecoveryDiagnostic] = []
+
+        var executions: [AgentTranscriptToolExecution] {
+            executionIDs.compactMap { executionByID[$0] }
+        }
+
+        mutating func append(_ activity: AgentTranscriptActivity, conclusionID: UUID?) {
+            activityCount += 1
+            if activity.id == conclusionID, conclusion == nil {
+                conclusion = activity
+            }
+            hadError = hadError || activity.itemKind == .error
+            if activity.itemKind == .user || activity.itemKind == .toolResult,
+               AgentTranscriptIO.isUserInteractionItem(activity.toItem())
+            {
+                lastUserInteractionAt = max(lastUserInteractionAt ?? activity.timestamp, activity.timestamp)
+            }
+            if var diagnostic = activity.recoveryDiagnostic {
+                diagnostic.align(to: activity.id, timestamp: activity.timestamp, sequenceIndex: activity.sequenceIndex)
+                recoveryDiagnostics.append(diagnostic)
+            }
+            guard !AgentTranscriptToolVisibilityPolicy.shouldSuppressActivity(activity) else { return }
+            if activity.itemKind == .toolCall || activity.itemKind == .toolResult, let execution = activity.toolExecution {
+                if let existing = executionByID[execution.stableExecutionID] {
+                    executionByID[execution.stableExecutionID] = AgentTranscriptToolStatusSemantics.mergePrecedence(existing.status) <= AgentTranscriptToolStatusSemantics.mergePrecedence(execution.status)
+                        ? mergedToolExecutionMetadata(execution, with: existing)
+                        : mergedToolExecutionMetadata(existing, with: execution)
+                } else {
+                    executionIDs.append(execution.stableExecutionID)
+                    executionByID[execution.stableExecutionID] = execution
+                }
+            }
+            guard activity.id != conclusionID else { return }
+            middleCount += 1
+            if activity.itemKind == .assistant || activity.itemKind == .assistantInline, AgentDisplayableText.hasDisplayableBody(activity.text) {
+                assistantCount += 1
+                lastAssistantText = activity.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            if activity.itemKind == .thinking {
+                progressCount += 1
+                lastThinkingText = activity.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            if activity.itemKind == .system || activity.itemKind == .error {
+                noteCount += 1
+            }
+        }
+    }
+
+    fileprivate static func buildSummaries(for turn: AgentTranscriptTurn) -> (canonical: AgentTranscriptTurnSummary?, local: AgentTranscriptTurnSummary?) {
+        let activities = turn.allActivities
+        #if DEBUG
+            AgentTranscriptDebugInstrumentation.emitSummaryTraversal(.init(phase: "turn-summary", turnID: turn.id, activityCount: activities.count))
+        #endif
+        var canonical = SummaryInputs()
+        var local = SummaryInputs()
+        for activity in activities {
+            canonical.append(activity, conclusionID: turn.conclusionActivityID)
+            if let baseline = turn.quietLocal, activity.quietCheckInWakeID == nil {
+                local.append(activity, conclusionID: baseline.conclusionActivityID)
+            }
+        }
+        return (
+            turnSummary(canonical, in: turn, previous: turn.summary),
+            turn.quietLocal.map { turnSummary(local, in: turn, previous: $0.summary) } ?? nil
+        )
     }
 
     fileprivate static func buildSummary(for turn: AgentTranscriptTurn) -> AgentTranscriptTurnSummary? {
-        let activities = turn.allActivities
-        guard turn.request != nil || !activities.isEmpty else { return nil }
-        let conclusion = conclusionActivity(in: turn)
-        let toolActivities = activities.filter {
-            ($0.itemKind == .toolCall || $0.itemKind == .toolResult)
-                && !AgentTranscriptToolVisibilityPolicy.shouldSuppressActivity($0)
-        }
-        let toolExecutions = latestToolExecutions(from: toolActivities)
+        buildSummaries(for: turn).canonical
+    }
+
+    private static func turnSummary(_ inputs: SummaryInputs, in turn: AgentTranscriptTurn, previous: AgentTranscriptTurnSummary?) -> AgentTranscriptTurnSummary? {
+        guard turn.request != nil || inputs.activityCount > 0 || turn.quietLocal != nil else { return nil }
+        let toolExecutions = inputs.executions
         let notableTools = Array(NSOrderedSet(array: toolExecutions.compactMap { summarizedToolName($0.toolName) })) as? [String] ?? toolExecutions.compactMap { summarizedToolName($0.toolName) }
         let keyPaths = Array(NSOrderedSet(array: toolExecutions.flatMap(\.keyPaths))) as? [String] ?? []
         let hadWarning = toolExecutions.contains { $0.status == .warning }
-        let hadError = activities.contains { $0.itemKind == .error } || toolExecutions.contains { execution in
-            execution.status == .failed || execution.status == .cancelled
-        }
-        let middleActivities = activities.filter {
-            $0.id != turn.conclusionActivityID && !AgentTranscriptToolVisibilityPolicy.shouldSuppressActivity($0)
-        }
+        let hadError = inputs.hadError || toolExecutions.contains { $0.status == .failed || $0.status == .cancelled }
         let middleSummaryText = middleSummaryText(
-            for: turn.request,
-            activities: middleActivities,
-            toolCount: toolExecutions.count,
-            notableTools: notableTools,
-            keyPaths: keyPaths,
-            hadWarning: hadWarning,
-            hadError: hadError
+            for: turn.request, activityCount: inputs.middleCount, assistantMessageCount: inputs.assistantCount,
+            toolCount: toolExecutions.count, notableTools: notableTools, keyPaths: keyPaths, hadWarning: hadWarning, hadError: hadError
         )
-        let conclusionText = conclusion?.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        var lastUserInteractionAt = turn.request?.timestamp
-        for activity in activities where isUserInteractionItem(activity.toItem()) {
-            let timestamp = activity.timestamp
-            lastUserInteractionAt = max(lastUserInteractionAt ?? timestamp, timestamp)
-        }
+        let conclusionText = inputs.conclusion?.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let diagnostics = AgentTranscriptRecoveryDiagnostic.normalizedList((previous?.recoveryDiagnostics ?? []) + inputs.recoveryDiagnostics)
+        let lastUserInteractionAt = [turn.request?.timestamp, inputs.lastUserInteractionAt].compactMap(\.self).max()
         return AgentTranscriptTurnSummary(
-            middleSummaryItemID: deterministicSummaryItemID(for: turn.id),
-            requestText: turn.request?.text,
-            conclusionText: conclusionText,
-            compactConclusionText: compactConclusionText(from: conclusionText),
-            middleSummaryText: middleSummaryText,
-            toolCount: toolExecutions.count,
-            notableToolNames: Array(notableTools.prefix(6)),
-            keyPaths: Array(keyPaths.prefix(8)),
-            compactedActivityCount: max(0, middleActivities.count),
-            hadWarning: hadWarning,
-            hadError: hadError,
-            lastUserInteractionAt: lastUserInteractionAt
+            middleSummaryItemID: deterministicSummaryItemID(for: turn.id), requestText: turn.request?.text,
+            conclusionText: conclusionText, compactConclusionText: compactConclusionText(from: conclusionText), middleSummaryText: middleSummaryText,
+            toolCount: toolExecutions.count, notableToolNames: Array(notableTools.prefix(6)), keyPaths: Array(keyPaths.prefix(8)),
+            compactedActivityCount: inputs.middleCount, hadWarning: hadWarning, hadError: hadError,
+            lastUserInteractionAt: lastUserInteractionAt,
+            recoveryDiagnostics: diagnostics.isEmpty ? nil : diagnostics
         )
-    }
-
-    private static func latestToolExecutions(from activities: [AgentTranscriptActivity]) -> [AgentTranscriptToolExecution] {
-        var orderedExecutionIDs: [String] = []
-        var latestByExecutionID: [String: AgentTranscriptToolExecution] = [:]
-        for activity in activities {
-            guard let execution = activity.toolExecution else { continue }
-            if latestByExecutionID[execution.stableExecutionID] == nil {
-                orderedExecutionIDs.append(execution.stableExecutionID)
-                latestByExecutionID[execution.stableExecutionID] = execution
-                continue
-            }
-            if let existing = latestByExecutionID[execution.stableExecutionID],
-               toolStatusRank(existing.status) <= toolStatusRank(execution.status)
-            {
-                latestByExecutionID[execution.stableExecutionID] = mergedToolExecutionMetadata(execution, with: existing)
-            } else if let existing = latestByExecutionID[execution.stableExecutionID] {
-                latestByExecutionID[execution.stableExecutionID] = mergedToolExecutionMetadata(existing, with: execution)
-            }
-        }
-        return orderedExecutionIDs.compactMap { latestByExecutionID[$0] }
-    }
-
-    private static func toolStatusRank(_ status: AgentTranscriptToolStatus) -> Int {
-        switch status {
-        case .pending:
-            0
-        case .running:
-            1
-        case .unknown:
-            2
-        case .success:
-            3
-        case .warning:
-            4
-        case .failed:
-            5
-        case .cancelled:
-            6
-        }
     }
 
     private static func summarizedToolName(_ rawToolName: String?) -> String? {
@@ -4624,117 +5073,55 @@ enum AgentTranscriptIO {
         return normalized
     }
 
+    fileprivate static func buildCollapsedSummaries(
+        for span: AgentTranscriptProviderResponseSpan, in turn: AgentTranscriptTurn
+    ) -> (canonical: AgentTranscriptGroupedHistorySummary?, local: AgentTranscriptGroupedHistorySummary?) {
+        #if DEBUG
+            AgentTranscriptDebugInstrumentation.emitSummaryTraversal(.init(phase: "span-summary", turnID: turn.id, activityCount: span.activities.count))
+        #endif
+        var canonical = SummaryInputs()
+        var local = SummaryInputs()
+        for activity in span.activities {
+            // Span tool statistics exclude the conclusion as well, matching the original owner.
+            if activity.id != turn.conclusionActivityID {
+                canonical.append(activity, conclusionID: turn.conclusionActivityID)
+            }
+            if let baseline = turn.quietLocal, activity.quietCheckInWakeID == nil, activity.id != baseline.conclusionActivityID {
+                local.append(activity, conclusionID: baseline.conclusionActivityID)
+            }
+        }
+        return (collapsedSummary(canonical), turn.quietLocal == nil ? nil : collapsedSummary(local))
+    }
+
     fileprivate static func buildCollapsedSummary(
-        for span: AgentTranscriptProviderResponseSpan,
-        in turn: AgentTranscriptTurn
+        for span: AgentTranscriptProviderResponseSpan, in turn: AgentTranscriptTurn
     ) -> AgentTranscriptGroupedHistorySummary? {
-        let visibleActivities = span.activities.filter {
-            $0.id != turn.conclusionActivityID && !AgentTranscriptToolVisibilityPolicy.shouldSuppressActivity($0)
-        }
-        guard !visibleActivities.isEmpty else { return nil }
-        let hiddenAssistantCount = visibleActivities.count(where: {
-            ($0.itemKind == .assistant || $0.itemKind == .assistantInline)
-                && AgentDisplayableText.hasDisplayableBody($0.text)
-        })
-        let hiddenProgressCount = visibleActivities.count(where: { $0.itemKind == .thinking })
-        let hiddenNoteCount = visibleActivities.count(where: {
-            $0.itemKind == .system || $0.itemKind == .error
-        })
-        let hiddenToolCardCount = latestToolExecutions(from: visibleActivities.filter {
-            $0.itemKind == .toolCall || $0.itemKind == .toolResult
-        }).count
+        buildCollapsedSummaries(for: span, in: turn).canonical
+    }
+
+    private static func collapsedSummary(_ inputs: SummaryInputs) -> AgentTranscriptGroupedHistorySummary? {
+        guard inputs.middleCount > 0 else { return nil }
         return AgentTranscriptGroupedHistorySummary(
-            hiddenToolCardCount: hiddenToolCardCount,
-            hiddenAssistantCount: hiddenAssistantCount,
-            hiddenProgressCount: hiddenProgressCount,
-            hiddenNoteCount: hiddenNoteCount,
-            toolSummary: collapsedToolSummary(from: visibleActivities)
+            hiddenToolCardCount: inputs.executions.count, hiddenAssistantCount: inputs.assistantCount,
+            hiddenProgressCount: inputs.progressCount, hiddenNoteCount: inputs.noteCount,
+            toolSummary: collapsedToolSummary(from: inputs)
         )
     }
 
-    private static func collapsedToolSummary(from activities: [AgentTranscriptActivity]) -> AgentTranscriptClusterSummary? {
-        let toolExecutions = latestToolExecutions(from: activities.filter {
-            ($0.itemKind == .toolCall || $0.itemKind == .toolResult)
-                && !AgentTranscriptToolVisibilityPolicy.shouldSuppressActivity($0)
-        })
+    private static func collapsedToolSummary(from inputs: SummaryInputs) -> AgentTranscriptClusterSummary? {
+        let toolExecutions = inputs.executions
         guard !toolExecutions.isEmpty else { return nil }
-        let toolNames = Array(NSOrderedSet(array: toolExecutions.compactMap {
-            summarizedToolName($0.toolName)
-        })) as? [String] ?? toolExecutions.compactMap { summarizedToolName($0.toolName) }
-        var toolNameCounts: [String: Int] = [:]
-        for execution in toolExecutions {
-            guard let toolName = summarizedToolName(execution.toolName) else { continue }
-            toolNameCounts[toolName, default: 0] += 1
-        }
-        let keyPaths = Array(NSOrderedSet(array: toolExecutions.flatMap(\.keyPaths))) as? [String] ?? []
-        let allToolNames = toolNameCounts.isEmpty ? toolNames : Array(toolNameCounts.keys.sorted())
-        let narration = latestCollapsedNarrationText(from: activities)
-        let shortNarration: String? = narration.flatMap {
-            let sanitized = $0.sanitizedForDisplay
-            guard !sanitized.isEmpty else { return nil }
-            return sanitized.count > 120 ? String(sanitized.prefix(120)) + "…" : sanitized
-        }
-        let toolGroups = ClusterToolCategory.buildGroups(toolNames: allToolNames, counts: toolNameCounts)
-        let summary = AgentTranscriptClusterSummary(
-            toolCount: toolExecutions.count,
-            toolNames: Array(toolNames.prefix(6)),
-            toolNameCounts: toolNameCounts,
-            toolGroups: toolGroups,
-            keyPaths: Array(keyPaths.prefix(6)),
-            containsRunningWork: toolExecutions.contains { $0.status == .running || $0.status == .pending },
-            containsFailure: toolExecutions.contains { $0.status == .failed || $0.status == .cancelled },
-            containsWarning: toolExecutions.contains { $0.status == .warning },
-            shortNarration: shortNarration
+        let narration = inputs.lastAssistantText ?? inputs.lastThinkingText.flatMap { $0.isEmpty ? nil : $0 }
+        return AgentTranscriptSummaryTextFormatter.clusterSummary(
+            executions: toolExecutions, shortNarration: narration.flatMap(AgentTranscriptSummaryTextFormatter.displayNarration)
         )
-        return AgentTranscriptClusterSummary(
-            toolCount: summary.toolCount,
-            toolNames: summary.toolNames,
-            toolNameCounts: summary.toolNameCounts,
-            toolGroups: summary.toolGroups,
-            keyPaths: summary.keyPaths,
-            containsRunningWork: summary.containsRunningWork,
-            containsFailure: summary.containsFailure,
-            containsWarning: summary.containsWarning,
-            shortNarration: summary.shortNarration,
-            collapsedDisplay: AgentTranscriptSummaryTextFormatter.collapsedDisplay(
-                for: summary,
-                fallbackCount: summary.toolCount
-            )
-        )
-    }
-
-    private static func latestCollapsedNarrationText(from activities: [AgentTranscriptActivity]) -> String? {
-        let latestAssistantText = activities.reversed().first(where: {
-            ($0.itemKind == .assistant || $0.itemKind == .assistantInline)
-                && AgentDisplayableText.hasDisplayableBody($0.text)
-        })?.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let latestAssistantText {
-            return latestAssistantText
-        }
-
-        let latestThinkingText = activities.reversed().first(where: {
-            $0.itemKind == .thinking
-        })?.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let latestThinkingText, !latestThinkingText.isEmpty {
-            return latestThinkingText
-        }
-        return nil
     }
 
     private static func middleSummaryText(
-        for request: AgentTranscriptRequestAnchor?,
-        activities: [AgentTranscriptActivity],
-        toolCount: Int,
-        notableTools: [String],
-        keyPaths: [String],
-        hadWarning: Bool,
-        hadError: Bool
+        for request: AgentTranscriptRequestAnchor?, activityCount: Int, assistantMessageCount: Int,
+        toolCount: Int, notableTools: [String], keyPaths: [String], hadWarning: Bool, hadError: Bool
     ) -> String? {
-        guard !activities.isEmpty else { return nil }
-        let assistantMessageCount = activities.count(where: {
-            ($0.itemKind == .assistant || $0.itemKind == .assistantInline)
-                && AgentDisplayableText.hasDisplayableBody($0.text)
-        })
+        guard activityCount > 0 else { return nil }
         var parts: [String] = []
         if toolCount > 0 {
             parts.append("\(toolCount) tool\(toolCount == 1 ? "" : "s") called")
@@ -5291,41 +5678,30 @@ enum AgentTranscriptCompactor {
             alreadyOrderedSpanCount: inout Int,
             sortedSpanCount: inout Int
         ) -> Int {
-            guard limit > 0 else { return 0 }
-            var countedToolExecutionCount = 0
-            var seenExecutionIDs: Set<String> = []
-            for span in turn.responseSpans {
+            visibleToolSignalCount(in: turn, limit: limit, orderedActivities: { span in
                 spansInspected += 1
-                let activities: [AgentTranscriptActivity]
                 if activitiesAreInTranscriptOrder(span.activities) {
                     alreadyOrderedSpanCount += 1
-                    activities = span.activities
-                } else {
-                    sortedSpanCount += 1
-                    activities = span.activities.sorted(by: transcriptActivityPrecedes)
+                    return span.activities
                 }
-                for activity in activities {
-                    activitiesInspected += 1
-                    guard activity.itemKind == .toolCall || activity.itemKind == .toolResult else { continue }
-                    guard !AgentTranscriptToolVisibilityPolicy.shouldSuppressActivity(activity) else { continue }
-                    let stableExecutionID = activity.toolExecution?.stableExecutionID ?? activity.id.uuidString
-                    guard seenExecutionIDs.insert(stableExecutionID).inserted else { continue }
-                    countedToolExecutionCount += 1
-                    if countedToolExecutionCount >= limit {
-                        return countedToolExecutionCount
-                    }
-                }
-            }
-            return countedToolExecutionCount
+                sortedSpanCount += 1
+                return span.activities.sorted(by: transcriptActivityPrecedes)
+            }, inspectActivity: { activitiesInspected += 1 })
         }
     #endif
 
-    private static func visibleToolSignalCount(in turn: AgentTranscriptTurn, limit: Int) -> Int {
+    private static func visibleToolSignalCount(
+        in turn: AgentTranscriptTurn,
+        limit: Int,
+        orderedActivities: (AgentTranscriptProviderResponseSpan) -> [AgentTranscriptActivity] = transcriptOrderedActivities,
+        inspectActivity: () -> Void = {}
+    ) -> Int {
         guard limit > 0 else { return 0 }
         var countedToolExecutionCount = 0
         var seenExecutionIDs: Set<String> = []
         for span in turn.responseSpans {
-            for activity in transcriptOrderedActivities(in: span) {
+            for activity in orderedActivities(span) {
+                inspectActivity()
                 guard activity.itemKind == .toolCall || activity.itemKind == .toolResult else { continue }
                 guard !AgentTranscriptToolVisibilityPolicy.shouldSuppressActivity(activity) else { continue }
                 let stableExecutionID = activity.toolExecution?.stableExecutionID ?? activity.id.uuidString
@@ -5383,20 +5759,34 @@ enum AgentTranscriptCompactor {
     private static func trimTurnForRetention(_ turn: inout AgentTranscriptTurn) {
         switch turn.retentionTier {
         case .full:
+            turn.quietLocal?.summary = nil
             turn.summary = nil
             for index in turn.responseSpans.indices {
                 turn.responseSpans[index].collapsedSummary = nil
+                turn.responseSpans[index].quietLocal = nil
             }
         case .condensed, .summary, .archived:
             let snapshot = turn
+            // Capture both views in the owner's already-required summary passes, before
+            // the existing destructive trim. Never merge a lossy prefix into new work.
             if turn.summary == nil {
-                turn.summary = AgentTranscriptIO.buildSummary(for: snapshot)
+                let summaries = AgentTranscriptIO.buildSummaries(for: snapshot)
+                turn.summary = summaries.canonical
+                turn.quietLocal?.summary = summaries.local
             }
             for index in turn.responseSpans.indices {
                 trimSpanForRetention(&turn.responseSpans[index], in: snapshot, tier: turn.retentionTier)
             }
             if let summary = turn.summary {
                 turn.summary = normalizeSummaryForRetention(summary, tier: turn.retentionTier)
+            }
+            if let summary = turn.quietLocal?.summary {
+                turn.quietLocal?.summary = normalizeSummaryForRetention(summary, tier: turn.retentionTier)
+            }
+            if turn.retentionTier == .archived {
+                for index in turn.responseSpans.indices {
+                    turn.responseSpans[index].quietLocal = nil
+                }
             }
         }
     }
@@ -5411,6 +5801,11 @@ enum AgentTranscriptCompactor {
         }
         if span.completedAt == nil, span.lifecycle != .open {
             span.completedAt = span.lastActivityAt ?? span.startedAt
+        }
+        if turn.summary == nil, turn.quietLocal != nil, span.quietLocal == nil, tier != .full {
+            let summaries = AgentTranscriptIO.buildCollapsedSummaries(for: span, in: turn)
+            span.collapsedSummary = span.collapsedSummary ?? summaries.canonical
+            span.quietLocal = AgentTranscriptQuietLocalSpan(collapsedSummary: summaries.local)
         }
         switch tier {
         case .full:
@@ -5457,12 +5852,24 @@ enum AgentTranscriptCompactor {
 struct AgentTranscriptTurnProjectionCache: Equatable {
     struct ValidationToken: Equatable {
         let turnID: UUID
+        // Retained paths and request metadata can change after the turn has completed.
+        let request: AgentTranscriptRequestAnchor?
         let retentionTier: AgentTranscriptRetentionTier
         let isCompleted: Bool
         let responseSpanCount: Int
         let activityCount: Int
         let conclusionActivityID: UUID?
         let frozenDetailedToolTailLimit: Int?
+        var quietLocal: AgentTranscriptQuietLocalTurn?
+        var excludingQuiet: Bool = false
+        var replyPresentation: Bool = false
+        var activityRevisions: [UUID] = []
+        var effectiveTailLimit: Int?
+        var presentationSummary: AgentTranscriptTurnSummary?
+        var presentationCompletedAt: Date?
+        var presentationLastActivityAt: Date?
+        var presentationStartedAt: Date?
+        var presentationSpanSummaries: [AgentTranscriptGroupedHistorySummary?] = []
     }
 
     let token: ValidationToken
@@ -5479,7 +5886,372 @@ struct AgentTranscriptProjectionBuildResult: Equatable {
     let updatedTurnCaches: [UUID: AgentTranscriptTurnProjectionCache]
 }
 
+enum AgentTranscriptReplyClassifier {
+    enum State {
+        case inactive, awaitingReply, inReply
+
+        mutating func consume(_ activity: AgentTranscriptActivity) -> Bool {
+            switch activity.itemKind {
+            case .user:
+                self = .awaitingReply
+            case .assistant, .assistantInline:
+                guard AgentDisplayableText.hasDisplayableBody(activity.text), self != .inactive else { return false }
+                self = .inReply
+                return true
+            case .toolCall, .toolResult:
+                if self == .inReply { self = .inactive }
+            default:
+                break
+            }
+            return false
+        }
+    }
+
+    /// Classifies ordered activities without inferring intent from their text or length.
+    static func replyActivityIDs(in activities: [AgentTranscriptActivity], startsAfterUser: Bool = false) -> Set<UUID> {
+        var state: State = startsAfterUser ? .awaitingReply : .inactive
+        var ids = Set<UUID>()
+        for activity in activities where state.consume(activity) {
+            ids.insert(activity.id)
+        }
+        return ids
+    }
+}
+
+/// Ordered ranges of hidden work and visible replies within a collapsible prefix.
+/// Indices refer to the input leaves and preserve their original order.
+struct AgentTranscriptReplySplitPlan: Equatable {
+    enum Segment: Equatable {
+        case group(Range<Int>)
+        case reply(Int)
+    }
+
+    let segments: [Segment]
+
+    init(replyFlags: [Bool]) {
+        self.init(leafCount: replyFlags.count, replyIndices: replyFlags.indices.filter { replyFlags[$0] })
+    }
+
+    init(leafCount: Int, replyIndices: [Int], breakIndices: [Int] = []) {
+        var segments: [Segment] = []
+        var runStart = 0
+        var replyCursor = 0
+        var breakCursor = 0
+        while replyCursor < replyIndices.count || breakCursor < breakIndices.count {
+            let reply = replyCursor < replyIndices.count ? replyIndices[replyCursor] : leafCount
+            let boundary = breakCursor < breakIndices.count ? breakIndices[breakCursor] : leafCount
+            let index = min(reply, boundary)
+            guard index < leafCount else { break }
+            if runStart < index { segments.append(.group(runStart ..< index)) }
+            runStart = index
+            if boundary == index { breakCursor += 1 }
+            if reply == index {
+                segments.append(.reply(index))
+                runStart = index + 1
+                replyCursor += 1
+            }
+        }
+        if runStart < leafCount { segments.append(.group(runStart ..< leafCount)) }
+        self.segments = segments
+    }
+}
+
 enum AgentTranscriptProjectionBuilder {
+    private static func anchorIsHidden(_ anchor: AgentTranscriptAnchor?, sourceIDs: Set<UUID>) -> Bool {
+        switch anchor {
+        case let .activity(_, _, id), let .conclusion(_, id): sourceIDs.contains(id)
+        default: false
+        }
+    }
+
+    struct DisplayMaskResult {
+        let presentation: AgentTranscriptPresentationSnapshot
+        let archivedBlocks: [AgentTranscriptRenderBlock]
+        let blockVisits: Int
+        let rowVisits: Int
+        let anchorVisits: Int
+        var archiveBlockVisits = 0
+        var archiveRowVisits = 0
+    }
+
+    /// The existing transform's temporary identity/count contribution, retained only with the
+    /// derived display cache. No independently maintained source index or history revision.
+    struct DisplayMaskRegion {
+        let blocks: [AgentTranscriptRenderBlock]
+        let removedRowIDs: Set<UUID>
+        let blockIDs: Set<String>
+        let originalTurnIDs: Set<UUID>
+        let retainedTurnIDs: Set<UUID>
+        let changed: Bool
+        let presentedRowCount: Int
+        let blockVisits: Int
+        let rowVisits: Int
+    }
+
+    static func maskArchiveForLocalDisplay(
+        _ archive: AgentArchivedTranscriptSnapshot, hiddenSourceIDs: Set<UUID>
+    ) -> DisplayMaskRegion {
+        maskDisplayRegion(archive.blocks, rowAnchorIndex: archive.rowAnchorIndex, hiddenSourceIDs: hiddenSourceIDs)
+    }
+
+    private static func maskDisplayRegion(
+        _ blocks: [AgentTranscriptRenderBlock], rowAnchorIndex: [UUID: AgentTranscriptAnchor], hiddenSourceIDs: Set<UUID>
+    ) -> DisplayMaskRegion {
+        let context = AgentTranscriptProjectionBuildContext()
+        var blockVisits = 0
+        var rowVisits = 0
+        var removedRowIDs = Set<UUID>()
+        var mutations = 0
+        var blockIDs = Set<String>()
+        var originalTurnIDs = Set<UUID>()
+        var retainedTurnIDs = Set<UUID>()
+        var presentedRowCount = 0
+        func hideRow(_ row: AgentChatItem) -> Bool {
+            hiddenSourceIDs.contains(row.id) || anchorIsHidden(rowAnchorIndex[row.id], sourceIDs: hiddenSourceIDs)
+        }
+        func masked(_ blocks: [AgentTranscriptRenderBlock], topLevel: Bool = false) -> [AgentTranscriptRenderBlock] {
+            let initialMutations = mutations
+            let result = blocks.compactMap { block -> AgentTranscriptRenderBlock? in
+                let before = mutations
+                blockVisits += 1
+                originalTurnIDs.insert(block.turnID)
+                let rows = block.rows.filter { row in
+                    rowVisits += 1
+                    let hidden = hideRow(row) || (block.kind == .conclusion && anchorIsHidden(block.primaryAnchor, sourceIDs: hiddenSourceIDs))
+                    if hidden {
+                        mutations += 1
+                        removedRowIDs.insert(row.id)
+                    }
+                    return !hidden
+                }
+                var grouped = block.groupedHistory
+                var inputs = block.displaySummaryInputs
+                if let history = grouped {
+                    if !history.sections.isEmpty {
+                        let childStart = mutations
+                        let children = masked(history.sections.flatMap(\.childBlocks))
+                        let childrenChanged = mutations != childStart
+                        let priorInputCount = inputs.count
+                        inputs = inputs.filter { input in
+                            !input.rows.contains { row in
+                                rowVisits += 1
+                                return hiddenSourceIDs.contains(row.id)
+                            }
+                        }
+                        let prefixChanged = inputs.count != priorInputCount
+                        if prefixChanged {
+                            mutations += 1
+                        }
+                        if childrenChanged || prefixChanged {
+                            guard !children.isEmpty else { return nil }
+                            let childInputs = children.map(displaySummaryInput)
+                            grouped = .init(
+                                summary: displaySummary(for: inputs + childInputs, preservingTools: history.summary, countedInputs: childInputs),
+                                sections: childrenChanged
+                                    ? groupedHistorySections(for: children, spanID: block.spanID ?? block.turnID, context: context)
+                                    : history.sections
+                            )
+                        }
+                    } else if !inputs.isEmpty {
+                        var changed = false
+                        inputs = inputs.compactMap { input in
+                            let surviving = input.rows.filter { row in
+                                rowVisits += 1
+                                return !hiddenSourceIDs.contains(row.id)
+                            }
+                            let ids = input.activityIDs.filter { !hiddenSourceIDs.contains($0) }
+                            changed = changed || surviving.count != input.rows.count || ids.count != input.activityIDs.count
+                            guard !surviving.isEmpty || !ids.isEmpty else { return nil }
+                            return .init(
+                                blockID: input.blockID,
+                                kind: input.kind,
+                                primaryAnchor: input.primaryAnchor,
+                                anchorActivityID: input.anchorActivityID.flatMap { hiddenSourceIDs.contains($0) ? nil : $0 } ?? ids.first,
+                                activityIDs: ids,
+                                rows: surviving
+                            )
+                        }
+                        if changed {
+                            mutations += 1
+                        }
+                        guard !inputs.isEmpty else { return nil }
+                        if changed {
+                            grouped = .init(summary: displaySummary(for: inputs, preservingTools: history.summary), sections: [])
+                        }
+                    }
+                }
+                let ids = block.activityIDs.filter { !hiddenSourceIDs.contains($0) }
+                if ids.count != block.activityIDs.count {
+                    mutations += 1
+                }
+                func retain(_ result: AgentTranscriptRenderBlock) -> AgentTranscriptRenderBlock {
+                    retainedTurnIDs.insert(result.turnID)
+                    if topLevel {
+                        blockIDs.insert(result.id)
+                        // presentedItemCount reads only the already visited block and rows.count.
+                        presentedRowCount += presentedItemCount(for: result)
+                    }
+                    return result
+                }
+                guard mutations != before else { return retain(block) }
+                if block.groupedHistory == nil, block.collapsedHistoryRange == nil, rows.isEmpty {
+                    return nil
+                }
+                // A hidden first anchor cannot hide visible siblings. Prefer a surviving source row.
+                let anchorID = block.anchorActivityID.flatMap { hiddenSourceIDs.contains($0) ? nil : $0 } ?? ids.first
+                let primary = anchorIsHidden(block.primaryAnchor, sourceIDs: hiddenSourceIDs)
+                    ? anchorID.flatMap { rowAnchorIndex[$0] } ?? rows.first.flatMap { rowAnchorIndex[$0.id] }
+                    : block.primaryAnchor
+                let summary = block.clusterSummary == nil ? nil : clusterSummary(for: rows, context: context)
+                var result = AgentTranscriptRenderBlock(
+                    id: block.id, kind: block.kind, turnID: block.turnID, spanID: block.spanID,
+                    retentionTier: block.retentionTier, rows: rows, isArchived: block.isArchived,
+                    primaryAnchor: primary, anchorActivityID: anchorID, activityIDs: ids,
+                    clusterSummary: summary, groupedHistory: grouped, collapsedHistoryRange: block.collapsedHistoryRange,
+                    defaultPresentation: block.defaultPresentation
+                )
+                result.displaySummaryInputs = inputs
+                return retain(result)
+            }
+            return mutations == initialMutations ? blocks : result
+        }
+        let result = masked(blocks, topLevel: true)
+        return .init(
+            blocks: result, removedRowIDs: removedRowIDs, blockIDs: blockIDs,
+            originalTurnIDs: originalTurnIDs, retainedTurnIDs: retainedTurnIDs, changed: mutations != 0,
+            presentedRowCount: presentedRowCount, blockVisits: blockVisits, rowVisits: rowVisits
+        )
+    }
+
+    /// Pure local-UI transform. Never installed in a canonical/session projection or used by Read.
+    static func maskForLocalDisplay(
+        _ base: AgentTranscriptPresentationSnapshot,
+        archivedBlocks: [AgentTranscriptRenderBlock],
+        hiddenSourceIDs: Set<UUID>,
+        reusableArchive: DisplayMaskRegion? = nil
+    ) -> DisplayMaskResult {
+        guard !hiddenSourceIDs.isEmpty else {
+            return .init(presentation: base, archivedBlocks: archivedBlocks, blockVisits: 0, rowVisits: 0, anchorVisits: 0)
+        }
+        let visible = maskDisplayRegion(base.visibleBlocks, rowAnchorIndex: base.rowAnchorIndex, hiddenSourceIDs: hiddenSourceIDs)
+        let working = maskDisplayRegion(base.workingBlocks, rowAnchorIndex: base.rowAnchorIndex, hiddenSourceIDs: hiddenSourceIDs)
+        let archive = reusableArchive ?? maskDisplayRegion(archivedBlocks, rowAnchorIndex: base.rowAnchorIndex, hiddenSourceIDs: hiddenSourceIDs)
+        let archiveBlocksVisited = reusableArchive == nil ? archive.blockVisits : 0
+        let archiveRowsVisited = reusableArchive == nil ? archive.rowVisits : 0
+        var rowVisits = visible.rowVisits + working.rowVisits + archiveRowsVisited
+        var anchorVisits = 0
+        func removed(_ id: UUID) -> Bool {
+            hiddenSourceIDs.contains(id) || visible.removedRowIDs.contains(id)
+                || working.removedRowIDs.contains(id) || archive.removedRowIDs.contains(id)
+        }
+        func rows(_ input: [AgentChatItem]) -> [AgentChatItem] {
+            var changed = false
+            let result = input.filter { row in
+                rowVisits += 1
+                let hide = removed(row.id) || anchorIsHidden(base.rowAnchorIndex[row.id], sourceIDs: hiddenSourceIDs)
+                changed = changed || hide
+                return !hide
+            }
+            return changed ? result : input
+        }
+        let visibleRows = rows(base.visibleRows)
+        let workingRows = rows(base.workingRows)
+        let blockVisits = visible.blockVisits + working.blockVisits + archiveBlocksVisited
+        guard visible.changed || working.changed || archive.changed
+            || visibleRows.count != base.visibleRows.count || workingRows.count != base.workingRows.count
+        else {
+            return .init(
+                presentation: base, archivedBlocks: archive.blocks, blockVisits: blockVisits, rowVisits: rowVisits, anchorVisits: 0,
+                archiveBlockVisits: archiveBlocksVisited, archiveRowVisits: archiveRowsVisited
+            )
+        }
+        let rowAnchors = base.rowAnchorIndex.filter { id, anchor in
+            anchorVisits += 1
+            return !removed(id) && !anchorIsHidden(anchor, sourceIDs: hiddenSourceIDs)
+        }
+        let blockAnchors = base.anchorBlockIndex.filter { anchor, block in
+            anchorVisits += 1
+            // Reuse the archive's already-computed contribution: no archive-containing union/map.
+            return (visible.blockIDs.contains(block) || working.blockIDs.contains(block) || archive.blockIDs.contains(block)) && !anchorIsHidden(anchor, sourceIDs: hiddenSourceIDs)
+        }
+        let old = base.metadata
+        func retained(_ id: UUID?) -> UUID? {
+            id.flatMap { removed($0) ? nil : $0 }
+        }
+        func lostTurn(_ target: UUID) -> Bool {
+            let wasMaterialized = visible.originalTurnIDs.contains(target) || working.originalTurnIDs.contains(target) || archive.originalTurnIDs.contains(target)
+            let survives = visible.retainedTurnIDs.contains(target) || working.retainedTurnIDs.contains(target) || archive.retainedTurnIDs.contains(target)
+            return wasMaterialized && !survives
+        }
+        let metadata = AgentTranscriptPresentationMetadata(
+            latestUserMessageID: retained(old.latestUserMessageID),
+            latestTurnID: old.latestTurnID.flatMap { lostTurn($0) ? visible.blocks.last?.turnID : $0 },
+            dynamicSummaryLockTargetTurnID: old.dynamicSummaryLockTargetTurnID.flatMap { lostTurn($0) ? nil : $0 },
+            recentAssistantItemIDs: old.recentAssistantItemIDs.filter { !removed($0) },
+            activeContextBuilderCallItemID: retained(old.activeContextBuilderCallItemID),
+            activeContextBuilderResultItemID: retained(old.activeContextBuilderResultItemID), mostRecentEditItemID: retained(old.mostRecentEditItemID)
+        )
+        let presentation = AgentTranscriptPresentationSnapshot(
+            tabID: base.tabID, revision: base.revision, visibleBlocks: visible.blocks, workingBlocks: working.blocks,
+            visibleRows: visibleRows, workingRows: workingRows, rowAnchorIndex: rowAnchors, anchorBlockIndex: blockAnchors,
+            archivedHistoryState: archive.changed
+                ? .init(hasArchivedHistory: !archive.blocks.isEmpty, presentedRowCount: archive.presentedRowCount, blockCount: archive.blocks.count)
+                : base.archivedHistoryState,
+            isCompressedHistoryRevealed: base.isCompressedHistoryRevealed, isTranscriptWindowExpanded: base.isTranscriptWindowExpanded,
+            isWindowCappedWhileActive: base.isWindowCappedWhileActive, bindingsHydrated: base.bindingsHydrated,
+            hydratedPersistentBinding: base.hydratedPersistentBinding, hydratedBindingTransitionGeneration: base.hydratedBindingTransitionGeneration,
+            performanceSnapshot: base.performanceSnapshot, metadata: metadata,
+            rawToolResultPayloadRenderRevisionByItemID: base.rawToolResultPayloadRenderRevisionByItemID
+        )
+        return .init(
+            presentation: presentation, archivedBlocks: archive.blocks, blockVisits: blockVisits, rowVisits: rowVisits, anchorVisits: anchorVisits,
+            archiveBlockVisits: archiveBlocksVisited, archiveRowVisits: archiveRowsVisited
+        )
+    }
+
+    private static func displaySummary(
+        for inputs: [AgentTranscriptDisplaySummaryInput], preservingTools original: AgentTranscriptGroupedHistorySummary,
+        countedInputs: [AgentTranscriptDisplaySummaryInput]? = nil
+    ) -> AgentTranscriptGroupedHistorySummary {
+        let rows = inputs.flatMap(\.rows)
+        let narration = rows.last(where: { $0.hasAssistantBody })?.narration
+            ?? (rows.contains(where: \.hasAssistantBody) ? nil : rows.last(where: { $0.kind == .thinking })?.narration)
+        let toolSummary = original.toolSummary.map { tool in
+            let value = AgentTranscriptClusterSummary(
+                toolCount: tool.toolCount, toolNames: tool.toolNames, toolNameCounts: tool.toolNameCounts, toolGroups: tool.toolGroups,
+                keyPaths: tool.keyPaths, containsRunningWork: tool.containsRunningWork, containsFailure: tool.containsFailure,
+                containsWarning: tool.containsWarning, shortNarration: narration
+            )
+            return AgentTranscriptClusterSummary(
+                toolCount: value.toolCount, toolNames: value.toolNames, toolNameCounts: value.toolNameCounts, toolGroups: value.toolGroups,
+                keyPaths: value.keyPaths, containsRunningWork: value.containsRunningWork, containsFailure: value.containsFailure,
+                containsWarning: value.containsWarning, shortNarration: narration,
+                collapsedDisplay: AgentTranscriptSummaryTextFormatter.collapsedDisplay(for: value, fallbackCount: value.toolCount)
+            )
+        }
+        // With zero tools the existing cluster builder still emits narration metadata for any rows.
+        let narrationSummary = toolSummary ?? (rows.isEmpty ? nil : AgentTranscriptClusterSummary(
+            toolCount: 0, toolNames: [], keyPaths: [], containsRunningWork: false, containsFailure: false,
+            containsWarning: false, shortNarration: narration
+        ))
+        let countedRows = countedInputs?.flatMap(\.rows) ?? rows
+        let summary = AgentTranscriptGroupedHistorySummary(
+            hiddenToolCardCount: original.hiddenToolCardCount,
+            hiddenAssistantCount: countedRows.count(where: \.hasAssistantBody),
+            hiddenProgressCount: countedRows.count(where: { $0.kind == .thinking }),
+            hiddenNoteCount: countedRows.count(where: { $0.kind == .system || $0.kind == .error }),
+            toolSummary: narrationSummary
+        )
+        return .init(
+            hiddenToolCardCount: summary.hiddenToolCardCount,
+            hiddenAssistantCount: summary.hiddenAssistantCount,
+            hiddenProgressCount: summary.hiddenProgressCount,
+            hiddenNoteCount: summary.hiddenNoteCount,
+            toolSummary: summary.toolSummary,
+            collapsedDisplay: AgentTranscriptSummaryTextFormatter.collapsedDisplay(summary: summary)
+        )
+    }
+
     private static func debugRowSummary(_ item: AgentChatItem) -> String {
         let label = item.toolName ?? item.kind.rawValue
         return "\(item.sequenceIndex):\(item.kind.rawValue):\(label):stream=\(item.isStreaming)"
@@ -5525,7 +6297,8 @@ enum AgentTranscriptProjectionBuilder {
     /// must use the returned transcript; this method is not cache-only.
     static func refreshCompletedFullTurnGroupedHistoryCaches(
         in transcript: AgentTranscript,
-        reusablePrefixTurnCount: Int? = nil
+        reusablePrefixTurnCount: Int? = nil,
+        onSummaryRebuild: ((UUID) -> Void)? = nil
     ) -> AgentTranscript {
         var updatedTranscript = transcript
         let context = AgentTranscriptProjectionBuildContext()
@@ -5559,6 +6332,7 @@ enum AgentTranscriptProjectionBuilder {
                     for: span,
                     in: turn,
                     archived: false,
+                    context: context,
                     emittedConclusionActivityIDs: &emittedConclusionActivityIDs
                 )
                 guard let plan = groupedHistoryCollapsePlan(
@@ -5572,10 +6346,12 @@ enum AgentTranscriptProjectionBuilder {
                 didCollapseTurn = true
                 if let cache = span.fullRenderGroupedHistoryCache,
                    cache.detailedToolTailLimit == detailedToolTailLimit,
-                   cache.collapseDigest == plan.collapseDigest
+                   cache.collapseDigest == plan.collapseDigest,
+                   cache.activityRevision == span.activityRevision
                 {
                     continue
                 }
+                onSummaryRebuild?(turn.id)
                 let summary = groupedHistorySummary(
                     for: plan.groupedPrefix,
                     summarySourceBlocks: plan.collapsedPrefix,
@@ -5584,6 +6360,7 @@ enum AgentTranscriptProjectionBuilder {
                 updatedTranscript.turns[turnIndex].responseSpans[spanIndex].fullRenderGroupedHistoryCache = .init(
                     detailedToolTailLimit: detailedToolTailLimit,
                     collapseDigest: plan.collapseDigest,
+                    activityRevision: span.activityRevision,
                     summary: summary
                 )
             }
@@ -5610,7 +6387,10 @@ enum AgentTranscriptProjectionBuilder {
         if let frozenLimit = normalizedFrozenDetailedToolTailLimit(for: turn) {
             guard frozenLimit == detailedToolTailLimit else { return false }
             return turn.responseSpans.allSatisfy { span in
-                span.fullRenderGroupedHistoryCache?.detailedToolTailLimit == detailedToolTailLimit
+                (
+                    span.fullRenderGroupedHistoryCache?.detailedToolTailLimit == detailedToolTailLimit
+                        && span.fullRenderGroupedHistoryCache?.activityRevision == span.activityRevision
+                )
                     || span.fullRenderGroupedHistoryCache == nil
             }
         }
@@ -5621,13 +6401,15 @@ enum AgentTranscriptProjectionBuilder {
     static func build(
         from transcript: AgentTranscript,
         protection: AgentTranscriptProjectionProtection = .none,
-        context: AgentToolResultProcessingContext? = nil
+        context: AgentToolResultProcessingContext? = nil,
+        excludingQuiet: Bool = false
     ) -> AgentTranscriptProjection {
         buildWithCaches(
             from: transcript,
             protection: protection,
             turnCaches: [:],
-            context: context
+            context: context,
+            excludingQuiet: excludingQuiet
         ).projection
     }
 
@@ -5635,14 +6417,20 @@ enum AgentTranscriptProjectionBuilder {
         from transcript: AgentTranscript,
         protection: AgentTranscriptProjectionProtection = .none,
         turnCaches: [UUID: AgentTranscriptTurnProjectionCache],
-        context: AgentToolResultProcessingContext? = nil
+        context: AgentToolResultProcessingContext? = nil,
+        excludingQuiet: Bool = false,
+        replyPresentation: Bool = false,
+        onReplyClassification: ((UUID) -> Void)? = nil
     ) -> AgentTranscriptProjectionBuildResult {
         buildProjection(
             from: transcript,
             protection: protection,
             reusablePrefix: nil,
             turnCaches: turnCaches,
-            processingContext: context
+            processingContext: context,
+            excludingQuiet: excludingQuiet,
+            replyPresentation: replyPresentation,
+            onReplyClassification: onReplyClassification
         )
     }
 
@@ -5651,12 +6439,19 @@ enum AgentTranscriptProjectionBuilder {
         previousTranscript: AgentTranscript,
         previousProjection: AgentTranscriptProjection,
         previousProtection: AgentTranscriptProjectionProtection,
+        previousExcludingQuiet: Bool = false,
+        previousReplyPresentation: Bool = false,
         protection: AgentTranscriptProjectionProtection = .none,
         reusableFrozenPrefixTurnCount: Int,
-        context: AgentToolResultProcessingContext? = nil
-    ) -> AgentTranscriptProjection? {
+        turnCaches: [UUID: AgentTranscriptTurnProjectionCache] = [:],
+        context: AgentToolResultProcessingContext? = nil,
+        excludingQuiet: Bool = false,
+        replyPresentation: Bool = false
+    ) -> AgentTranscriptProjectionBuildResult? {
         guard reusableFrozenPrefixTurnCount > 0,
               protection == previousProtection,
+              excludingQuiet == previousExcludingQuiet,
+              replyPresentation == previousReplyPresentation,
               AgentTranscriptIO.validatedReusableFrozenPrefixTurnCount(in: transcript) == reusableFrozenPrefixTurnCount,
               previousTranscript.turns.count >= reusableFrozenPrefixTurnCount,
               transcript.turns.count > reusableFrozenPrefixTurnCount,
@@ -5676,9 +6471,13 @@ enum AgentTranscriptProjectionBuilder {
             from: transcript,
             protection: protection,
             reusablePrefix: reusablePrefix,
-            turnCaches: [:],
-            processingContext: context
-        ).projection
+            // Historical-mode cache tokens predate presentation revision fields;
+            // retain its previous suffix-rebuild behavior rather than reusing them.
+            turnCaches: replyPresentation ? turnCaches : [:],
+            processingContext: context,
+            excludingQuiet: excludingQuiet,
+            replyPresentation: replyPresentation
+        )
     }
 
     private static func buildProjection(
@@ -5686,13 +6485,16 @@ enum AgentTranscriptProjectionBuilder {
         protection: AgentTranscriptProjectionProtection,
         reusablePrefix: ReusableProjectionPrefix?,
         turnCaches: [UUID: AgentTranscriptTurnProjectionCache],
-        processingContext: AgentToolResultProcessingContext? = nil
+        processingContext: AgentToolResultProcessingContext? = nil,
+        excludingQuiet: Bool = false,
+        replyPresentation: Bool = false,
+        onReplyClassification: ((UUID) -> Void)? = nil
     ) -> AgentTranscriptProjectionBuildResult {
         #if DEBUG
             let startedAt = Date.timeIntervalSinceReferenceDate
         #endif
-        let context = AgentTranscriptProjectionBuildContext(processingContext: processingContext ?? AgentToolResultProcessingContext())
-        let detailedToolTailLimits = detailedToolTailLimits(for: transcript)
+        let context = AgentTranscriptProjectionBuildContext(processingContext: processingContext ?? AgentToolResultProcessingContext(), excludingQuiet: excludingQuiet, replyPresentation: replyPresentation)
+        let detailedToolTailLimits = detailedToolTailLimits(for: transcript, excludingQuiet: excludingQuiet)
         var workingBlocks: [AgentTranscriptRenderBlock] = reusablePrefix?.workingBlocks ?? []
         var archivedBlocks: [AgentTranscriptRenderBlock] = reusablePrefix?.archivedBlocks ?? []
         var workingRows: [AgentChatItem] = reusablePrefix?.workingRows ?? []
@@ -5704,11 +6506,15 @@ enum AgentTranscriptProjectionBuilder {
         var updatedTurnCaches = turnCaches.filter { transcriptTurnIDs.contains($0.key) }
         var cacheHitCount = 0
 
-        for turn in transcript.turns.dropFirst(reusablePrefix?.turnCount ?? 0) {
+        for canonicalTurn in transcript.turns.dropFirst(reusablePrefix?.turnCount ?? 0) {
+            let turn = excludingQuiet ? AgentTranscriptIO.quietLocalProjectionTurn(canonicalTurn) : canonicalTurn
             if let cachedProjection = cachedProjection(
                 for: turn,
                 protectedTurnID: protectedTurnID,
-                turnCaches: updatedTurnCaches
+                turnCaches: updatedTurnCaches,
+                excludingQuiet: excludingQuiet,
+                replyPresentation: replyPresentation,
+                effectiveTailLimit: detailedToolTailLimits[turn.id] ?? 0
             ) {
                 appendCachedProjectionState(
                     cachedProjection,
@@ -5727,6 +6533,8 @@ enum AgentTranscriptProjectionBuilder {
                 for: turn,
                 detailedToolTailLimit: detailedToolTailLimits[turn.id] ?? 0,
                 context: context,
+                replyPresentation: replyPresentation,
+                onReplyClassification: onReplyClassification,
                 workingBlocks: &workingBlocks,
                 archivedBlocks: &archivedBlocks,
                 workingRows: &workingRows,
@@ -5737,7 +6545,7 @@ enum AgentTranscriptProjectionBuilder {
             if turn.isCompleted, turn.id != protectedTurnID {
                 updatedTurnCaches[turn.id] = projectionCache(
                     for: turn,
-                    token: validationToken(for: turn),
+                    token: validationToken(for: turn, excludingQuiet: excludingQuiet, replyPresentation: replyPresentation, effectiveTailLimit: detailedToolTailLimits[turn.id] ?? 0),
                     workingBlocks: appendedState.workingBlocks,
                     archivedBlocks: appendedState.archivedBlocks,
                     workingRows: appendedState.workingRows,
@@ -5791,21 +6599,42 @@ enum AgentTranscriptProjectionBuilder {
         for transcript: AgentTranscript,
         projection: AgentTranscriptProjection,
         protection: AgentTranscriptProjectionProtection = .none,
-        existingTurnCaches: [UUID: AgentTranscriptTurnProjectionCache] = [:]
+        existingTurnCaches: [UUID: AgentTranscriptTurnProjectionCache] = [:],
+        excludingQuiet: Bool = false,
+        replyPresentation: Bool = false
     ) -> [UUID: AgentTranscriptTurnProjectionCache] {
         let transcriptTurnIDs = Set(transcript.turns.map(\.id))
         let protectedTurnID = protection.protectedTurnID
+        let tailLimits = detailedToolTailLimits(for: transcript, excludingQuiet: excludingQuiet)
         var updatedTurnCaches = existingTurnCaches.filter { transcriptTurnIDs.contains($0.key) }
+        // Group the whole-projection collections once; per-turn filters would make this O(turns × blocks).
+        let workingBlocksByTurn = Dictionary(grouping: projection.workingBlocks, by: \.turnID)
+        let archivedBlocksByTurn = Dictionary(grouping: projection.archivedBlocks, by: \.turnID)
+        var rowAnchorsByTurn: [UUID: [UUID: AgentTranscriptAnchor]] = [:]
+        for (rowID, anchor) in projection.rowAnchorIndex {
+            rowAnchorsByTurn[turnID(for: anchor), default: [:]][rowID] = anchor
+        }
+        var anchorBlocksByTurn: [UUID: [AgentTranscriptAnchor: String]] = [:]
+        for (anchor, blockID) in projection.anchorBlockIndex {
+            anchorBlocksByTurn[turnID(for: anchor), default: [:]][anchor] = blockID
+        }
         for turn in transcript.turns {
             guard turn.isCompleted else {
                 updatedTurnCaches.removeValue(forKey: turn.id)
                 continue
             }
             guard turn.id != protectedTurnID else { continue }
+            let turnWorkingBlocks = workingBlocksByTurn[turn.id] ?? []
+            let turnArchivedBlocks = archivedBlocksByTurn[turn.id] ?? []
             updatedTurnCaches[turn.id] = projectionCache(
                 for: turn,
-                token: validationToken(for: turn),
-                projection: projection
+                token: validationToken(for: turn, excludingQuiet: excludingQuiet, replyPresentation: replyPresentation, effectiveTailLimit: tailLimits[turn.id] ?? 0),
+                workingBlocks: turnWorkingBlocks,
+                archivedBlocks: turnArchivedBlocks,
+                workingRows: projectionRows(for: turnWorkingBlocks),
+                archivedRows: projectionRows(for: turnArchivedBlocks),
+                rowAnchorIndex: rowAnchorsByTurn[turn.id] ?? [:],
+                anchorBlockIndex: anchorBlocksByTurn[turn.id] ?? [:]
             )
         }
         return updatedTurnCaches
@@ -5839,7 +6668,7 @@ enum AgentTranscriptProjectionBuilder {
         guard turn.retentionTier == .summary else { return 0 }
         // Must remain exactly equivalent to `estimatedBlockCount`'s `.summary` contribution:
         // summary archival subtracts this value locally instead of rebuilding full pressure.
-        return compactTierBlockCount(for: turn)
+        return compactTierCount(for: turn, countingRows: false)
     }
 
     static func projectionCounts(for transcript: AgentTranscript) -> AgentTranscriptProjectionCounts {
@@ -5854,7 +6683,7 @@ enum AgentTranscriptProjectionBuilder {
                     detailedToolTailLimit: detailedToolTailLimits[turn.id] ?? 0
                 )
             case .condensed, .summary:
-                compactTierVisibleRowCount(for: turn)
+                compactTierCount(for: turn, countingRows: true)
             case .archived:
                 compactedVisibleRowCount(for: turn)
             }
@@ -6057,6 +6886,8 @@ enum AgentTranscriptProjectionBuilder {
         for turn: AgentTranscriptTurn,
         detailedToolTailLimit: Int,
         context: AgentTranscriptProjectionBuildContext,
+        replyPresentation: Bool,
+        onReplyClassification: ((UUID) -> Void)?,
         workingBlocks: inout [AgentTranscriptRenderBlock],
         archivedBlocks: inout [AgentTranscriptRenderBlock],
         workingRows: inout [AgentChatItem],
@@ -6065,6 +6896,9 @@ enum AgentTranscriptProjectionBuilder {
         anchorBlockIndex: inout [AgentTranscriptAnchor: String]
     ) -> AppendedProjectionState {
         let archived = turn.retentionTier == .archived
+        if replyPresentation, !archived {
+            onReplyClassification?(turn.id)
+        }
         let blocks = blocksForTurn(
             turn,
             archived: archived,
@@ -6096,7 +6930,7 @@ enum AgentTranscriptProjectionBuilder {
         rowAnchorIndex.merge(appendedRowAnchorIndex) { _, new in new }
 
         var appendedAnchorBlockIndex: [AgentTranscriptAnchor: String] = [:]
-        registerBlockAnchors(for: turn, blocks: blocks, into: &appendedAnchorBlockIndex)
+        registerBlockAnchors(for: turn, blocks: blocks, replyPresentation: replyPresentation, into: &appendedAnchorBlockIndex)
         anchorBlockIndex.merge(appendedAnchorBlockIndex) { _, new in new }
 
         return AppendedProjectionState(
@@ -6109,27 +6943,44 @@ enum AgentTranscriptProjectionBuilder {
         )
     }
 
-    static func validationToken(for turn: AgentTranscriptTurn) -> AgentTranscriptTurnProjectionCache.ValidationToken {
-        .init(
+    static func validationToken(for turn: AgentTranscriptTurn, excludingQuiet: Bool = false, replyPresentation: Bool = false, effectiveTailLimit: Int? = nil) -> AgentTranscriptTurnProjectionCache.ValidationToken {
+        let turn = excludingQuiet ? AgentTranscriptIO.quietLocalProjectionTurn(turn) : turn
+        return .init(
             turnID: turn.id,
+            request: turn.request,
             retentionTier: turn.retentionTier,
             isCompleted: turn.isCompleted,
             responseSpanCount: turn.responseSpans.count,
-            activityCount: turn.allActivities.count,
+            activityCount: turn.responseSpans.reduce(0) { $0 + $1.activities.count },
             conclusionActivityID: turn.conclusionActivityID,
-            frozenDetailedToolTailLimit: turn.frozenDetailedToolTailLimit
+            frozenDetailedToolTailLimit: turn.frozenDetailedToolTailLimit,
+            quietLocal: turn.quietLocal,
+            excludingQuiet: excludingQuiet,
+            replyPresentation: replyPresentation,
+            activityRevisions: replyPresentation ? turn.responseSpans.map(\.activityRevision) : [],
+            effectiveTailLimit: replyPresentation ? effectiveTailLimit : nil,
+            presentationSummary: replyPresentation ? turn.summary : nil,
+            presentationCompletedAt: replyPresentation ? turn.completedAt : nil,
+            presentationLastActivityAt: replyPresentation ? turn.lastActivityAt : nil,
+            presentationStartedAt: replyPresentation ? turn.startedAt : nil,
+            presentationSpanSummaries: replyPresentation ? turn.responseSpans.map { span in
+                excludingQuiet && turn.quietLocal != nil ? span.quietLocal?.collapsedSummary : span.collapsedSummary
+            } : []
         )
     }
 
     private static func cachedProjection(
         for turn: AgentTranscriptTurn,
         protectedTurnID: UUID?,
-        turnCaches: [UUID: AgentTranscriptTurnProjectionCache]
+        turnCaches: [UUID: AgentTranscriptTurnProjectionCache],
+        excludingQuiet: Bool = false,
+        replyPresentation: Bool = false,
+        effectiveTailLimit: Int? = nil
     ) -> AgentTranscriptTurnProjectionCache? {
         guard turn.isCompleted,
               turn.id != protectedTurnID,
               let cachedProjection = turnCaches[turn.id],
-              cachedProjection.token == validationToken(for: turn)
+              cachedProjection.token == validationToken(for: turn, excludingQuiet: excludingQuiet, replyPresentation: replyPresentation, effectiveTailLimit: effectiveTailLimit)
         else {
             return nil
         }
@@ -6171,25 +7022,6 @@ enum AgentTranscriptProjectionBuilder {
             archivedRows: archivedRows,
             rowAnchorIndex: rowAnchorIndex.filter { turnID(for: $0.value) == turn.id },
             anchorBlockIndex: anchorBlockIndex.filter { turnID(for: $0.key) == turn.id }
-        )
-    }
-
-    private static func projectionCache(
-        for turn: AgentTranscriptTurn,
-        token: AgentTranscriptTurnProjectionCache.ValidationToken,
-        projection: AgentTranscriptProjection
-    ) -> AgentTranscriptTurnProjectionCache {
-        let workingBlocks = projection.workingBlocks.filter { $0.turnID == turn.id }
-        let archivedBlocks = projection.archivedBlocks.filter { $0.turnID == turn.id }
-        return projectionCache(
-            for: turn,
-            token: token,
-            workingBlocks: workingBlocks,
-            archivedBlocks: archivedBlocks,
-            workingRows: projectionRows(for: workingBlocks),
-            archivedRows: projectionRows(for: archivedBlocks),
-            rowAnchorIndex: projection.rowAnchorIndex,
-            anchorBlockIndex: projection.anchorBlockIndex
         )
     }
 
@@ -6260,31 +7092,186 @@ enum AgentTranscriptProjectionBuilder {
         return updatedTranscript
     }
 
-    fileprivate static func groupedHistoryWouldCollapse(
+    private struct ReplySpanToolState {
+        var currentExecutionID: String?
+        var hasCurrentExecution = false
+        var previousWasCompanion = false
+        var slot = -1
+        var emittedKeys = Set<String>()
+    }
+
+    private static func updateReplySpanToolState(
+        _ state: inout ReplySpanToolState,
+        activity: AgentTranscriptActivity,
+        turn: AgentTranscriptTurn
+    ) -> Int? {
+        guard classify(activity: activity, in: turn) == .standaloneTool else {
+            state.hasCurrentExecution = false
+            state.previousWasCompanion = false
+            return nil
+        }
+        let executionID = activity.toolExecution?.stableExecutionID
+        if !state.hasCurrentExecution || state.currentExecutionID != executionID {
+            let companion = isComputerUseCompanionLeaf(firstActivity: activity, stableExecutionID: executionID, emittedToolExecutionKeys: &state.emittedKeys)
+            if !companion || !state.previousWasCompanion { state.slot += 1 }
+            state.previousWasCompanion = companion
+            state.currentExecutionID = executionID
+            state.hasCurrentExecution = true
+        }
+        return state.slot
+    }
+
+    private static func replyPresentationInfo(in turn: AgentTranscriptTurn, excludingQuiet: Bool, detailedToolTailLimit: Int) -> (ids: [UUID: Set<UUID>], buckets: [UUID: Int], toolSlots: [UUID: Int], ordinals: [UUID: Int], orderedBySpan: [UUID: [AgentTranscriptActivity]]) {
+        var state: AgentTranscriptReplyClassifier.State = turn.request == nil ? .inactive : .awaitingReply
+        var result: [UUID: Set<UUID>] = [:]
+        var buckets: [UUID: Int] = [:]
+        var orderedBySpan: [UUID: [AgentTranscriptActivity]] = [:]
+        var toolSlots: [UUID: Int] = [:]
+        var ordinals: [UUID: Int] = [:]
+        var spanToolStates: [UUID: ReplySpanToolState] = [:]
+        var bucket = 0
+        // A provider's spans may overlap in transcript order. Classify the request's
+        // activities together, with stable span/row tie breakers, rather than ending
+        // a reply on a later tool from a span visited too early.
+        let ordered = turn.responseSpans.enumerated().flatMap { spanIndex, span in
+            span.activities.enumerated().map { activityIndex, activity in
+                (spanIndex: spanIndex, activityIndex: activityIndex, spanID: span.id, activity: activity)
+            }
+        }.sorted { lhs, rhs in
+            if lhs.activity.sequenceIndex != rhs.activity.sequenceIndex {
+                return lhs.activity.sequenceIndex < rhs.activity.sequenceIndex
+            }
+            if lhs.activity.timestamp != rhs.activity.timestamp {
+                return lhs.activity.timestamp < rhs.activity.timestamp
+            }
+            if lhs.spanIndex != rhs.spanIndex { return lhs.spanIndex < rhs.spanIndex }
+            return lhs.activityIndex < rhs.activityIndex
+        }
+        for entry in ordered {
+            orderedBySpan[entry.spanID, default: []].append(entry.activity)
+        }
+        var visibleAssistants = Set<UUID>()
+        if turn.responseSpans.count > 1 {
+            for span in turn.responseSpans {
+                let activities = orderedBySpan[span.id] ?? []
+                var emitted = Set<UUID>()
+                let descriptors = fullSpanLeafDescriptors(for: span, in: turn, emittedConclusionActivityIDs: &emitted, excludingQuiet: excludingQuiet, preorderedActivities: activities)
+                let content = descriptors.filter { $0.kind != .conclusion }
+                let toolIndices = content.indices.filter { content[$0].kind == .standaloneTool || content[$0].kind == .activityCluster }
+                var end = 0
+                if !toolIndices.isEmpty {
+                    if detailedToolTailLimit <= 0 {
+                        end = content.count
+                    } else if toolIndices.count > detailedToolTailLimit {
+                        end = toolIndices[toolIndices.count - detailedToolTailLimit]
+                        while end > 0, content[end - 1].kind != .standaloneTool, content[end - 1].kind != .activityCluster {
+                            end -= 1
+                        }
+                    }
+                }
+                if turn.request == nil, end > 0, shouldBufferLeadingAssistant(in: content.prefix(end)), let id = content.first?.activityID {
+                    visibleAssistants.insert(id)
+                }
+                for descriptor in content.dropFirst(end) where descriptor.kind == .standaloneAssistant {
+                    if let id = descriptor.activityID { visibleAssistants.insert(id) }
+                }
+            }
+        }
+        for (ordinal, entry) in ordered.enumerated() {
+            let activity = entry.activity
+            ordinals[activity.id] = ordinal
+            guard !(excludingQuiet && turn.quietLocal != nil && activity.quietCheckInWakeID != nil) else { continue }
+            if isSuppressedActivity(activity) {
+                if activity.itemKind == .toolCall || activity.itemKind == .toolResult { _ = state.consume(activity) }
+                continue
+            }
+            if turn.responseSpans.count > 1,
+               let slot = updateReplySpanToolState(&spanToolStates[entry.spanID, default: ReplySpanToolState()], activity: activity, turn: turn)
+            {
+                toolSlots[activity.id] = slot
+            }
+            buckets[activity.id] = bucket
+            let isReply = state.consume(activity)
+            if isReply { result[entry.spanID, default: []].insert(activity.id) }
+            if isReply || visibleAssistants.contains(activity.id) || (activity.id == turn.conclusionActivityID && AgentDisplayableText.hasDisplayableBody(activity.text)) {
+                bucket += 1
+            }
+        }
+        if turn.responseSpans.count <= 1 || bucket == 0 { buckets.removeAll() }
+        return (result, buckets, toolSlots, ordinals, orderedBySpan)
+    }
+
+    /// Internal for tests; production callers stay inside this enum.
+    static func groupedHistoryWouldCollapse(
         in turn: AgentTranscriptTurn,
-        detailedToolTailLimit: Int
+        detailedToolTailLimit: Int,
+        excludingQuiet: Bool = false,
+        replyPresentation: Bool = false
     ) -> Bool {
+        let turn = excludingQuiet ? AgentTranscriptIO.quietLocalProjectionTurn(turn) : turn
         guard turn.retentionTier == .full else { return false }
         var emittedConclusionActivityIDs = Set<UUID>()
         for span in turn.responseSpans {
-            let leafBlocks = fullSpanLeafBlocks(
+            let leafDescriptors = fullSpanLeafDescriptors(
                 for: span,
                 in: turn,
-                archived: false,
-                emittedConclusionActivityIDs: &emittedConclusionActivityIDs
+                emittedConclusionActivityIDs: &emittedConclusionActivityIDs, excludingQuiet: excludingQuiet
             )
-            if groupedHistoryCollapsePlan(
-                in: leafBlocks,
-                spanID: span.id,
-                detailedToolTailLimit: detailedToolTailLimit
-            ) != nil {
+            if groupedHistoryDescriptorsWouldCollapse(
+                leafDescriptors,
+                detailedToolTailLimit: detailedToolTailLimit,
+                replyPresentation: replyPresentation
+            ) {
                 return true
             }
         }
         return false
     }
 
-    fileprivate static func normalizedFrozenDetailedToolTailLimit(for turn: AgentTranscriptTurn) -> Int? {
+    /// Descriptor-level mirror of `groupedHistoryCollapsePlan`'s nil/non-nil decision so
+    /// the probe answers "would collapse" without constructing blocks or cluster
+    /// summaries. Per-span leaves share one spanID, so the plan's cross-span walk-back
+    /// guard has no descriptor equivalent.
+    private static func groupedHistoryDescriptorsWouldCollapse(
+        _ leafDescriptors: [CollapsibleLeafDescriptor],
+        detailedToolTailLimit: Int,
+        replyPresentation: Bool = false
+    ) -> Bool {
+        let contentDescriptors = leafDescriptors.filter { $0.kind != .conclusion }
+        let toolIndices = contentDescriptors.indices.filter {
+            contentDescriptors[$0].kind == .standaloneTool || contentDescriptors[$0].kind == .activityCluster
+        }
+        guard !toolIndices.isEmpty else { return false }
+        let collapsedPrefix: ArraySlice<CollapsibleLeafDescriptor>
+        if detailedToolTailLimit <= 0 {
+            collapsedPrefix = contentDescriptors[...]
+        } else {
+            guard toolIndices.count > detailedToolTailLimit else { return false }
+            let firstKeptToolIndex = toolIndices[toolIndices.count - detailedToolTailLimit]
+            var detailedStartIndex = firstKeptToolIndex
+            while detailedStartIndex > 0 {
+                let previousDescriptor = contentDescriptors[detailedStartIndex - 1]
+                if previousDescriptor.kind == .standaloneTool || previousDescriptor.kind == .activityCluster {
+                    break
+                }
+                detailedStartIndex -= 1
+            }
+            collapsedPrefix = contentDescriptors.prefix(detailedStartIndex)
+        }
+        guard !collapsedPrefix.isEmpty else { return false }
+        // Every qualifying prefix contains an omitted tool or cluster, which remains
+        // grouped even when replies split that prefix. No reply scan is needed here.
+        if replyPresentation { return true }
+        // The plan returns nil when the whole prefix buffers into one leading assistant.
+        if collapsedPrefix.count == 1,
+           shouldBufferLeadingAssistant(in: collapsedPrefix)
+        {
+            return false
+        }
+        return true
+    }
+
+    fileprivate static func normalizedFrozenDetailedToolTailLimit(for turn: AgentTranscriptTurn, excludingQuiet: Bool = false) -> Int? {
         guard turn.retentionTier == .full,
               turn.isCompleted,
               let rawFrozen = turn.frozenDetailedToolTailLimit
@@ -6292,21 +7279,22 @@ enum AgentTranscriptProjectionBuilder {
             return nil
         }
         let frozen = max(0, rawFrozen)
-        guard standaloneToolBlockCount(for: turn) > frozen else { return nil }
-        return groupedHistoryWouldCollapse(in: turn, detailedToolTailLimit: frozen) ? frozen : nil
+        guard standaloneToolBlockCount(for: turn, excludingQuiet: excludingQuiet) > frozen else { return nil }
+        return groupedHistoryWouldCollapse(in: turn, detailedToolTailLimit: frozen, excludingQuiet: excludingQuiet) ? frozen : nil
     }
 
-    fileprivate static func detailedToolTailLimits(for transcript: AgentTranscript) -> [UUID: Int] {
+    fileprivate static func detailedToolTailLimits(for transcript: AgentTranscript, excludingQuiet: Bool = false) -> [UUID: Int] {
         var remainingBudget = globalDetailedToolTailLimit
         var limits: [UUID: Int] = [:]
 
-        for turn in transcript.turns.reversed() {
+        for canonicalTurn in transcript.turns.reversed() {
+            let turn = excludingQuiet ? AgentTranscriptIO.quietLocalProjectionTurn(canonicalTurn) : canonicalTurn
             guard turn.retentionTier == .full else {
                 limits[turn.id] = 0
                 continue
             }
-            let visibleToolCeiling = normalizedFrozenDetailedToolTailLimit(for: turn)
-                ?? standaloneToolBlockCount(for: turn)
+            let visibleToolCeiling = normalizedFrozenDetailedToolTailLimit(for: turn, excludingQuiet: excludingQuiet)
+                ?? standaloneToolBlockCount(for: turn, excludingQuiet: excludingQuiet)
             let visibleToolCount = min(visibleToolCeiling, remainingBudget)
             limits[turn.id] = visibleToolCount
             remainingBudget = max(0, remainingBudget - visibleToolCount)
@@ -6390,12 +7378,7 @@ enum AgentTranscriptProjectionBuilder {
     private static func isEligibleForDetailedTailBoost(in turn: AgentTranscriptTurn) -> Bool {
         var previousSpanExceededBaseThreshold = false
         for span in turn.responseSpans {
-            let orderedActivities = span.activities.sorted { lhs, rhs in
-                if lhs.sequenceIndex == rhs.sequenceIndex {
-                    return lhs.timestamp < rhs.timestamp
-                }
-                return lhs.sequenceIndex < rhs.sequenceIndex
-            }
+            let orderedActivities = activitiesInRenderOrder(span.activities)
             var seenStandaloneToolBlockCount = 0
             var hasOpenStandaloneToolBlock = false
             var openToolExecutionID: String?
@@ -6431,15 +7414,16 @@ enum AgentTranscriptProjectionBuilder {
         return detailedToolTailBoostToolNames.contains(toolName)
     }
 
-    fileprivate static func standaloneToolBlockCount(for turn: AgentTranscriptTurn) -> Int {
+    fileprivate static func standaloneToolBlockCount(for turn: AgentTranscriptTurn, excludingQuiet: Bool = false) -> Int {
         var emittedConclusionActivityIDs = Set<UUID>()
         return turn.responseSpans.reduce(into: 0) { partial, span in
             let kinds = fullSpanLeafBlockKinds(
                 for: span,
                 in: turn,
-                emittedConclusionActivityIDs: &emittedConclusionActivityIDs
+                emittedConclusionActivityIDs: &emittedConclusionActivityIDs, excludingQuiet: excludingQuiet
             )
-            partial += kinds.count(where: { $0 == .standaloneTool })
+            // A companion cluster is one visible tool leaf for tail-budget purposes.
+            partial += kinds.count(where: { $0 == .standaloneTool || $0 == .activityCluster })
         }
     }
 
@@ -6473,17 +7457,19 @@ enum AgentTranscriptProjectionBuilder {
                     context: context
                 )
             case .archived:
-                compactedBlocks(for: turn, archived: archived)
+                if context.replyPresentation {
+                    archivedReplyBlocks(for: turn, archived: archived, context: context)
+                } else {
+                    compactedBlocks(for: turn, archived: archived, excludingQuiet: context.excludingQuiet)
+                }
             }
         }
-        return unsortedBlocks.enumerated().sorted { lhs, rhs in
-            let lhsSequence = blockSequenceIndex(lhs.element)
-            let rhsSequence = blockSequenceIndex(rhs.element)
-            if lhsSequence == rhsSequence {
-                return lhs.offset < rhs.offset
-            }
-            return lhsSequence < rhsSequence
-        }.map(\.element)
+        if context.replyPresentation, turn.retentionTier != .full, !protectDetachedFocus { return unsortedBlocks }
+        guard unsortedBlocks.count > 1 else { return unsortedBlocks }
+        let sequences = unsortedBlocks.map(blockSequenceIndex)
+        return unsortedBlocks.indices.sorted { lhs, rhs in
+            sequences[lhs] == sequences[rhs] ? lhs < rhs : sequences[lhs] < sequences[rhs]
+        }.map { unsortedBlocks[$0] }
     }
 
     private static func blockSequenceIndex(_ block: AgentTranscriptRenderBlock) -> Int {
@@ -6506,7 +7492,7 @@ enum AgentTranscriptProjectionBuilder {
         case .full:
             estimatedFullBlockCount(for: turn, detailedToolTailLimit: detailedToolTailLimit)
         case .condensed, .summary:
-            compactTierBlockCount(for: turn)
+            compactTierCount(for: turn, countingRows: false)
         case .archived:
             0
         }
@@ -6516,33 +7502,9 @@ enum AgentTranscriptProjectionBuilder {
         compactedRows(for: turn).count
     }
 
-    private static func compactTierBlockCount(for turn: AgentTranscriptTurn) -> Int {
+    private static func compactTierCount(for turn: AgentTranscriptTurn, countingRows: Bool) -> Int {
         var count = turn.request == nil ? 0 : 1
-        var emittedConclusionActivityIDs = Set<UUID>()
-        for span in turn.responseSpans {
-            if span.activities.isEmpty {
-                if span.collapsedSummary != nil {
-                    count += 1
-                }
-                continue
-            }
-            let leafDescriptors = fullSpanLeafDescriptors(
-                for: span,
-                in: turn,
-                emittedConclusionActivityIDs: &emittedConclusionActivityIDs
-            )
-            let contentCount = leafDescriptors.count(where: { $0.kind != .conclusion })
-            let conclusionCount = leafDescriptors.count(where: { $0.kind == .conclusion })
-            count += (contentCount > 0 ? 1 : 0) + conclusionCount
-        }
-        if emittedConclusionActivityIDs.isEmpty, conclusionRow(for: turn) != nil {
-            count += 1
-        }
-        return count
-    }
-
-    private static func compactTierVisibleRowCount(for turn: AgentTranscriptTurn) -> Int {
-        var count = turn.request == nil ? 0 : 1
+        count += recoveryDiagnosticBlocks(for: turn, archived: false).count
         var emittedConclusionActivityIDs = Set<UUID>()
         for span in turn.responseSpans {
             if span.activities.isEmpty {
@@ -6561,7 +7523,7 @@ enum AgentTranscriptProjectionBuilder {
             }
             count += leafDescriptors
                 .filter { $0.kind == .conclusion }
-                .reduce(0) { $0 + $1.rowCount }
+                .reduce(0) { $0 + (countingRows ? $1.rowCount : 1) }
         }
         if emittedConclusionActivityIDs.isEmpty, conclusionRow(for: turn) != nil {
             count += 1
@@ -6574,6 +7536,12 @@ enum AgentTranscriptProjectionBuilder {
         if let request = turn.request?.toItem() {
             rows.append(request)
         }
+        // Recovery notices precede the turn's summarized work (the fresh thread starts
+        // before any retained activity), so they sit directly after the request — the
+        // same fixed position the block builders and history get_session use.
+        rows.append(
+            contentsOf: turn.summary?.normalizedRecoveryDiagnostics.map(recoveryDiagnosticRow) ?? []
+        )
         if let summaryRow = middleSummaryRow(for: turn) {
             rows.append(summaryRow)
         }
@@ -6581,6 +7549,49 @@ enum AgentTranscriptProjectionBuilder {
             rows.append(conclusionRow)
         }
         return rows
+    }
+
+    /// Rebuilds the original system/error notice kind for a summary-carried diagnostic,
+    /// reusing the originating activity's identity so anchors and cutoff handling stay
+    /// stable and the notice renders exactly once.
+    private static func recoveryDiagnosticRow(
+        _ diagnostic: AgentTranscriptRecoveryDiagnostic
+    ) -> AgentChatItem {
+        AgentChatItem(
+            id: diagnostic.id,
+            timestamp: diagnostic.timestamp,
+            kind: diagnostic.itemKind,
+            text: diagnostic.text,
+            sequenceIndex: diagnostic.sequenceIndex,
+            isStreaming: false,
+            recoveryDiagnostic: diagnostic
+        )
+    }
+
+    /// Standalone-note blocks for a turn's summary-carried recovery diagnostics. Skips
+    /// any diagnostic whose originating row is still among the turn's retained
+    /// activities — the live row already renders, so a second block would collide on
+    /// `activityBlockID`.
+    private static func recoveryDiagnosticBlocks(
+        for turn: AgentTranscriptTurn,
+        archived: Bool
+    ) -> [AgentTranscriptRenderBlock] {
+        let retainedActivityIDs = Set(turn.allActivities.map(\.id))
+        return (turn.summary?.normalizedRecoveryDiagnostics ?? [])
+            .filter { !retainedActivityIDs.contains($0.id) }
+            .map { diagnostic in
+                AgentTranscriptRenderBlock(
+                    id: activityBlockID(diagnostic.id, fallback: turn.id),
+                    kind: .standaloneNote,
+                    turnID: turn.id,
+                    retentionTier: turn.retentionTier,
+                    rows: [recoveryDiagnosticRow(diagnostic)],
+                    isArchived: archived,
+                    primaryAnchor: nil,
+                    anchorActivityID: diagnostic.id,
+                    activityIDs: [diagnostic.id]
+                )
+            }
     }
 
     private static func estimatedFullBlockCount(for turn: AgentTranscriptTurn, detailedToolTailLimit: Int) -> Int {
@@ -6600,22 +7611,36 @@ enum AgentTranscriptProjectionBuilder {
         return count
     }
 
-    private static func fullTurnVisibleRowCount(
+    static func fullTurnVisibleRowCount(
         for turn: AgentTranscriptTurn,
-        detailedToolTailLimit: Int
+        detailedToolTailLimit: Int,
+        replyPresentation: Bool = false,
+        excludingQuiet: Bool = false
     ) -> Int {
+        let turn = excludingQuiet ? AgentTranscriptIO.quietLocalProjectionTurn(turn) : turn
         var count = turn.request == nil ? 0 : 1
+        let info = replyPresentation ? replyPresentationInfo(in: turn, excludingQuiet: excludingQuiet, detailedToolTailLimit: detailedToolTailLimit) : nil
+        let replies = info?.ids ?? [:]
         var emittedConclusionActivityIDs = Set<UUID>()
         for span in turn.responseSpans {
+            let replyIDs = replies[span.id] ?? []
             let leafDescriptors = fullSpanLeafDescriptors(
                 for: span,
                 in: turn,
-                emittedConclusionActivityIDs: &emittedConclusionActivityIDs
+                emittedConclusionActivityIDs: &emittedConclusionActivityIDs,
+                excludingQuiet: excludingQuiet,
+                replyIDs: replyIDs,
+                replyBuckets: info?.buckets ?? [:],
+                toolSlots: info?.toolSlots ?? [:],
+                preorderedActivities: info?.orderedBySpan[span.id]
             )
-            count += collapsedVisibleRowCount(
+            count += collapsedPresentationMetrics(
                 for: leafDescriptors,
-                detailedToolTailLimit: detailedToolTailLimit
-            )
+                detailedToolTailLimit: detailedToolTailLimit,
+                replyPresentation: replyPresentation,
+                hasReplyBuckets: !(info?.buckets.isEmpty ?? true),
+                protectBufferedNarration: turn.request != nil
+            ).visibleRowCount
         }
         if emittedConclusionActivityIDs.isEmpty, conclusionRow(for: turn) != nil {
             count += 1
@@ -6637,103 +7662,274 @@ enum AgentTranscriptProjectionBuilder {
         return collapsedBlockCount(for: leafDescriptors, detailedToolTailLimit: detailedToolTailLimit)
     }
 
-    private static func fullSpanLeafBlockKinds(
+    private static func activitiesInRenderOrder(_ activities: [AgentTranscriptActivity]) -> [AgentTranscriptActivity] {
+        guard !activities.isEmpty else { return activities }
+        var previousSequence = activities[0].sequenceIndex
+        var previousTimestamp = activities[0].timestamp
+        for index in activities.indices.dropFirst() {
+            let sequence = activities[index].sequenceIndex, timestamp = activities[index].timestamp
+            if sequence < previousSequence || (sequence == previousSequence && timestamp < previousTimestamp) {
+                let keys = activities.indices.map { (index: $0, sequence: activities[$0].sequenceIndex, timestamp: activities[$0].timestamp) }
+                return keys.sorted { lhs, rhs in
+                    if lhs.sequence != rhs.sequence { return lhs.sequence < rhs.sequence }
+                    if lhs.timestamp != rhs.timestamp { return lhs.timestamp < rhs.timestamp }
+                    return lhs.index < rhs.index
+                }.map { activities[$0.index] }
+            }
+            previousSequence = sequence
+            previousTimestamp = timestamp
+        }
+        return activities
+    }
+
+    /// Internal for tests; production callers stay inside this enum.
+    static func fullSpanLeafBlockKinds(
         for span: AgentTranscriptProviderResponseSpan,
         in turn: AgentTranscriptTurn,
-        emittedConclusionActivityIDs: inout Set<UUID>
+        emittedConclusionActivityIDs: inout Set<UUID>,
+        excludingQuiet: Bool = false
     ) -> [AgentTranscriptRenderBlockKind] {
-        let orderedActivities = span.activities.sorted { lhs, rhs in
-            if lhs.sequenceIndex == rhs.sequenceIndex {
-                return lhs.timestamp < rhs.timestamp
-            }
-            return lhs.sequenceIndex < rhs.sequenceIndex
-        }
+        let orderedActivities = activitiesInRenderOrder(span.activities)
         var kinds: [AgentTranscriptRenderBlockKind] = []
+        var leafIsCompanion: [Bool] = []
         var currentToolExecutionID: String?
-        for activity in orderedActivities {
-            guard !isSuppressedActivity(activity) else { continue }
-            switch classify(activity: activity, in: turn) {
+        var emittedToolExecutionKeys = Set<String>()
+        visitProjectionActivities(orderedActivities, in: turn, excludingQuiet: excludingQuiet) { activity, classification in
+            switch classification {
             case .conclusion:
                 currentToolExecutionID = nil
                 if emittedConclusionActivityIDs.insert(activity.id).inserted {
                     kinds.append(.conclusion)
+                    leafIsCompanion.append(false)
                 }
             case .standaloneTool:
                 let stableExecutionID = activity.toolExecution?.stableExecutionID
                 if currentToolExecutionID != stableExecutionID {
                     kinds.append(.standaloneTool)
+                    leafIsCompanion.append(isComputerUseCompanionLeaf(
+                        firstActivity: activity,
+                        stableExecutionID: stableExecutionID,
+                        emittedToolExecutionKeys: &emittedToolExecutionKeys
+                    ))
                     currentToolExecutionID = stableExecutionID
                 }
             case .standaloneAssistant:
                 currentToolExecutionID = nil
                 kinds.append(.standaloneAssistant)
+                leafIsCompanion.append(false)
             case .standaloneNote:
                 currentToolExecutionID = nil
                 kinds.append(.standaloneNote)
+                leafIsCompanion.append(false)
             }
         }
-        return kinds
+        return mergedComputerUseCompanionLeafKinds(kinds, isCompanionLeaf: leafIsCompanion)
     }
 
-    private static func fullSpanLeafDescriptors(
+    /// Internal for tests; production callers stay inside this enum.
+    static func fullSpanLeafDescriptors(
         for span: AgentTranscriptProviderResponseSpan,
         in turn: AgentTranscriptTurn,
-        emittedConclusionActivityIDs: inout Set<UUID>
+        emittedConclusionActivityIDs: inout Set<UUID>,
+        excludingQuiet: Bool = false,
+        replyIDs: Set<UUID> = [],
+        replyBuckets: [UUID: Int] = [:],
+        toolSlots: [UUID: Int] = [:],
+        preorderedActivities: [AgentTranscriptActivity]? = nil
     ) -> [CollapsibleLeafDescriptor] {
-        let orderedActivities = span.activities.sorted { lhs, rhs in
-            if lhs.sequenceIndex == rhs.sequenceIndex {
-                return lhs.timestamp < rhs.timestamp
-            }
-            return lhs.sequenceIndex < rhs.sequenceIndex
-        }
+        let orderedActivities = preorderedActivities ?? activitiesInRenderOrder(span.activities)
         var descriptors: [CollapsibleLeafDescriptor] = []
+        var leafIsCompanion: [Bool] = []
         var currentToolExecutionID: String?
         var currentToolRowCount = 0
+        var currentToolReplyBucket = 0
+        var currentToolSlot: Int?
+        var currentToolIsCompanion = false
+        var emittedToolExecutionKeys = Set<String>()
 
         func flushStandaloneToolDescriptor() {
             guard currentToolRowCount > 0 else { return }
-            descriptors.append(.init(kind: .standaloneTool, rowCount: currentToolRowCount))
+            descriptors.append(.init(kind: .standaloneTool, rowCount: currentToolRowCount, replyBucket: currentToolReplyBucket, toolSlot: currentToolSlot))
+            leafIsCompanion.append(currentToolIsCompanion)
             currentToolExecutionID = nil
             currentToolRowCount = 0
+            currentToolIsCompanion = false
         }
 
-        for activity in orderedActivities {
-            guard !isSuppressedActivity(activity) else { continue }
-            switch classify(activity: activity, in: turn) {
+        visitProjectionActivities(orderedActivities, in: turn, excludingQuiet: excludingQuiet) { activity, classification in
+            switch classification {
             case .conclusion:
                 flushStandaloneToolDescriptor()
                 if emittedConclusionActivityIDs.insert(activity.id).inserted {
                     descriptors.append(.init(kind: .conclusion, rowCount: 1))
+                    leafIsCompanion.append(false)
                 }
             case .standaloneTool:
                 let stableExecutionID = activity.toolExecution?.stableExecutionID
                 if currentToolRowCount > 0,
-                   currentToolExecutionID == stableExecutionID
+                   currentToolExecutionID == stableExecutionID,
+                   currentToolReplyBucket == (replyBuckets[activity.id] ?? 0)
                 {
                     currentToolRowCount += 1
                 } else {
                     flushStandaloneToolDescriptor()
                     currentToolExecutionID = stableExecutionID
+                    currentToolReplyBucket = replyBuckets[activity.id] ?? 0
+                    currentToolSlot = toolSlots[activity.id]
                     currentToolRowCount = 1
+                    currentToolIsCompanion = isComputerUseCompanionLeaf(
+                        firstActivity: activity,
+                        stableExecutionID: stableExecutionID,
+                        emittedToolExecutionKeys: &emittedToolExecutionKeys
+                    )
                 }
             case .standaloneAssistant:
                 flushStandaloneToolDescriptor()
                 descriptors.append(.init(
                     kind: .standaloneAssistant,
-                    rowCount: 1
+                    rowCount: 1,
+                    isReply: replyIDs.contains(activity.id),
+                    replyBucket: replyBuckets[activity.id] ?? 0,
+                    activityID: activity.id
                 ))
+                leafIsCompanion.append(false)
             case .standaloneNote:
                 flushStandaloneToolDescriptor()
                 descriptors.append(.init(
                     kind: .standaloneNote,
                     rowCount: 1,
-                    containsProgressNote: activity.itemKind == .thinking
+                    containsProgressNote: activity.itemKind == .thinking,
+                    replyBucket: replyBuckets[activity.id] ?? 0
                 ))
+                leafIsCompanion.append(false)
             }
         }
 
         flushStandaloneToolDescriptor()
-        return descriptors
+        return mergedComputerUseCompanionLeafDescriptors(descriptors, isCompanionLeaf: leafIsCompanion, useReplyBuckets: !replyBuckets.isEmpty)
+    }
+
+    /// A tool leaf joins a companion run only when its first activity is qualified with
+    /// the reserved companion server and the execution has not already been emitted in
+    /// an earlier leaf. A continuation fragment split by a boundary stays standalone,
+    /// so one logical call can never be counted in two places.
+    private static func isComputerUseCompanionLeaf(
+        firstActivity: AgentTranscriptActivity,
+        stableExecutionID: String?,
+        emittedToolExecutionKeys: inout Set<String>
+    ) -> Bool {
+        let executionKey = stableExecutionID ?? "\u{0}activity:\(firstActivity.id.uuidString)"
+        let isFirstExecutionLeaf = emittedToolExecutionKeys.insert(executionKey).inserted
+        return isFirstExecutionLeaf
+            && MCPIntegrationHelper.isComputerUseCompanionToolName(firstActivity.toolExecution?.toolName)
+    }
+
+    /// One merge mechanic shared by the block, kind, and descriptor projections so all
+    /// three collapse the same runs: each run of >= 2 consecutive companion-flagged
+    /// leaves becomes one leaf produced by `makeCluster`. Singletons stay untouched.
+    private static func mergedComputerUseCompanionLeaves<Leaf>(
+        _ leaves: [Leaf],
+        isCompanionLeaf: [Bool],
+        replyBuckets: [Int] = [],
+        onUnmergedLeaf: ((Int, Int) -> Void)? = nil,
+        makeCluster: (ArraySlice<Leaf>) -> Leaf
+    ) -> [Leaf] {
+        precondition(leaves.count == isCompanionLeaf.count)
+        var mergeByStart: [Int: Int] = [:]
+        var index = 0
+        var outputIndex = 0
+        while index < isCompanionLeaf.count {
+            guard isCompanionLeaf[index] else {
+                onUnmergedLeaf?(index, outputIndex)
+                outputIndex += 1
+                index += 1
+                continue
+            }
+            var end = index + 1
+            while end < isCompanionLeaf.count, isCompanionLeaf[end],
+                  replyBuckets.isEmpty || replyBuckets[end] == replyBuckets[index]
+            {
+                end += 1
+            }
+            if end - index >= 2 {
+                mergeByStart[index] = end - index
+            }
+            outputIndex += 1
+            index = end
+        }
+        guard !mergeByStart.isEmpty else { return leaves }
+        var merged: [Leaf] = []
+        merged.reserveCapacity(leaves.count)
+        index = 0
+        while index < leaves.count {
+            if let length = mergeByStart[index] {
+                merged.append(makeCluster(leaves[index ..< index + length]))
+                index += length
+            } else {
+                merged.append(leaves[index])
+                index += 1
+            }
+        }
+        return merged
+    }
+
+    /// Consecutive companion executions collapse into one expandable activity cluster.
+    private static func mergeComputerUseCompanionToolBlocks(
+        in blocks: [AgentTranscriptRenderBlock],
+        leafIsCompanion: [Bool],
+        turn: AgentTranscriptTurn,
+        spanID: UUID,
+        archived: Bool,
+        context: AgentTranscriptProjectionBuildContext
+    ) -> [AgentTranscriptRenderBlock] {
+        var conclusionsBefore = 0
+        return mergedComputerUseCompanionLeaves(
+            blocks,
+            isCompanionLeaf: leafIsCompanion,
+            replyBuckets: context.activityReplyBuckets.isEmpty ? [] : blocks.map { $0.activityIDs.first.flatMap { context.activityReplyBuckets[$0] } ?? 0 },
+            onUnmergedLeaf: { sourceIndex, outputIndex in
+                let block = blocks[sourceIndex]
+                if block.kind == .conclusion {
+                    if context.replyPresentation { context.spanConclusionCuts.append((outputIndex - conclusionsBefore, block)) }
+                    conclusionsBefore += 1
+                }
+                if context.replyPresentation, block.kind == .standaloneAssistant,
+                   let id = block.activityIDs.first, context.spanReplyIDs.contains(id)
+                {
+                    context.spanReplyIndices.append(outputIndex - conclusionsBefore)
+                }
+            }
+        ) { childBlocks in
+            activityClusterBlock(
+                for: Array(childBlocks),
+                turn: turn,
+                spanID: spanID,
+                archived: archived,
+                context: context,
+                isComputerUseCompanionRun: true
+            )
+        }
+    }
+
+    /// Kind-path mirror of `mergeComputerUseCompanionToolBlocks` so tool-tail budgeting
+    /// counts the same collapsed runs the renderer emits.
+    private static func mergedComputerUseCompanionLeafKinds(
+        _ kinds: [AgentTranscriptRenderBlockKind],
+        isCompanionLeaf: [Bool]
+    ) -> [AgentTranscriptRenderBlockKind] {
+        mergedComputerUseCompanionLeaves(kinds, isCompanionLeaf: isCompanionLeaf) { _ in .activityCluster }
+    }
+
+    /// Descriptor-path mirror: a merged cluster presents one row, matching
+    /// `presentedItemCount(for:)` for `.activityCluster`.
+    private static func mergedComputerUseCompanionLeafDescriptors(
+        _ descriptors: [CollapsibleLeafDescriptor],
+        isCompanionLeaf: [Bool],
+        useReplyBuckets: Bool = false
+    ) -> [CollapsibleLeafDescriptor] {
+        mergedComputerUseCompanionLeaves(descriptors, isCompanionLeaf: isCompanionLeaf, replyBuckets: useReplyBuckets ? descriptors.map(\.replyBucket) : []) { children in
+            .init(kind: .activityCluster, rowCount: 1, replyBucket: children.first?.replyBucket ?? 0, toolSlot: children.first?.toolSlot)
+        }
     }
 
     private static func collapsedBlockCount(
@@ -6763,13 +7959,32 @@ enum AgentTranscriptProjectionBuilder {
 
     private static func collapsedPresentationMetrics(
         for leafDescriptors: [CollapsibleLeafDescriptor],
-        detailedToolTailLimit: Int
+        detailedToolTailLimit: Int,
+        replyPresentation: Bool = false,
+        hasReplyBuckets: Bool = false,
+        protectBufferedNarration: Bool = true
     ) -> CollapsedPresentationMetrics {
-        let conclusionDescriptors = leafDescriptors.filter { $0.kind == .conclusion }
-        let conclusionBlockCount = conclusionDescriptors.count
-        let conclusionRowCount = conclusionDescriptors.reduce(0) { $0 + $1.rowCount }
-        let contentDescriptors = leafDescriptors.filter { $0.kind != .conclusion }
-        let toolIndices = contentDescriptors.indices.filter { contentDescriptors[$0].kind == .standaloneTool }
+        var conclusionBlockCount = 0
+        var conclusionRowCount = 0
+        var conclusionCuts: [Int] = []
+        var contentDescriptors: [CollapsibleLeafDescriptor] = []
+        for descriptor in leafDescriptors {
+            if descriptor.kind == .conclusion {
+                conclusionBlockCount += 1
+                conclusionRowCount += descriptor.rowCount
+                if replyPresentation { conclusionCuts.append(contentDescriptors.count) }
+            } else {
+                contentDescriptors.append(descriptor)
+            }
+        }
+        var toolIndices: [Int] = []
+        var lastSlot: Int?
+        for index in contentDescriptors.indices {
+            let descriptor = contentDescriptors[index]
+            guard descriptor.kind == .standaloneTool || descriptor.kind == .activityCluster else { continue }
+            if descriptor.toolSlot == nil || descriptor.toolSlot != lastSlot { toolIndices.append(index) }
+            lastSlot = descriptor.toolSlot
+        }
         guard !toolIndices.isEmpty else {
             return .init(
                 visibleBlockCount: contentDescriptors.count + conclusionBlockCount,
@@ -6791,7 +8006,7 @@ enum AgentTranscriptProjectionBuilder {
             var computedDetailedStartIndex = firstKeptToolIndex
             while computedDetailedStartIndex > 0 {
                 let previousDescriptor = contentDescriptors[computedDetailedStartIndex - 1]
-                if previousDescriptor.kind == .standaloneTool {
+                if previousDescriptor.kind == .standaloneTool || previousDescriptor.kind == .activityCluster {
                     break
                 }
                 computedDetailedStartIndex -= 1
@@ -6811,6 +8026,36 @@ enum AgentTranscriptProjectionBuilder {
         let bufferedLeadingDescriptor = shouldBufferLeadingAssistant(in: collapsedPrefix)
             ? collapsedPrefix.first
             : nil
+        let groupedPrefix = bufferedLeadingDescriptor == nil ? collapsedPrefix : collapsedPrefix.dropFirst()
+        var breaks = hasReplyBuckets ? Array(collapsedPrefix.indices.dropFirst().filter { collapsedPrefix[$0 - 1].replyBucket != collapsedPrefix[$0].replyBucket }) : []
+        if replyPresentation { breaks.append(contentsOf: conclusionCuts.filter { $0 > 0 && $0 < collapsedPrefix.count }) }
+        if bufferedLeadingDescriptor != nil, !protectBufferedNarration || bufferedLeadingDescriptor?.isReply == true, !conclusionCuts.contains(1) {
+            breaks.removeAll { $0 == 1 }
+        }
+        breaks = Array(Set(breaks)).sorted()
+        if replyPresentation, !breaks.isEmpty || groupedPrefix.contains(where: \.isReply) || (protectBufferedNarration && bufferedLeadingDescriptor != nil && bufferedLeadingDescriptor?.isReply == false) {
+            let descriptors = Array(collapsedPrefix)
+            var replies = descriptors.indices.filter { descriptors[$0].isReply }
+            if !protectBufferedNarration, bufferedLeadingDescriptor != nil, replies.first != 0 { replies.insert(0, at: 0) }
+            let plan = AgentTranscriptReplySplitPlan(
+                leafCount: descriptors.count,
+                replyIndices: replies,
+                breakIndices: breaks
+            )
+            var prefixBlocks = 0
+            var prefixRows = 0
+            for segment in plan.segments {
+                prefixBlocks += 1
+                switch segment {
+                case .group: prefixRows += 1
+                case let .reply(index): prefixRows += descriptors[index].rowCount
+                }
+            }
+            return .init(
+                visibleBlockCount: prefixBlocks + detailedSuffix.count + conclusionBlockCount,
+                visibleRowCount: prefixRows + detailedSuffix.reduce(0) { $0 + $1.rowCount } + conclusionRowCount
+            )
+        }
         return .init(
             visibleBlockCount: 1 + (bufferedLeadingDescriptor == nil ? 0 : 1) + detailedSuffix.count + conclusionBlockCount,
             visibleRowCount: 1
@@ -6878,11 +8123,20 @@ enum AgentTranscriptProjectionBuilder {
     private static func groupedHistoryCollapsePlan(
         in leafBlocks: [AgentTranscriptRenderBlock],
         spanID: UUID,
-        detailedToolTailLimit: Int
+        detailedToolTailLimit: Int,
+        toolSlots: [UUID: Int] = [:]
     ) -> GroupedHistoryCollapsePlan? {
         let conclusionBlocks = leafBlocks.filter { $0.kind == .conclusion }
         let contentBlocks = leafBlocks.filter { $0.kind != .conclusion }
-        let toolIndices = contentBlocks.indices.filter { contentBlocks[$0].kind == .standaloneTool }
+        var toolIndices: [Int] = []
+        var lastSlot: Int?
+        for index in contentBlocks.indices {
+            let block = contentBlocks[index]
+            guard block.kind == .standaloneTool || block.kind == .activityCluster else { continue }
+            let slot = block.activityIDs.first.flatMap { toolSlots[$0] }
+            if slot == nil || slot != lastSlot { toolIndices.append(index) }
+            lastSlot = slot
+        }
         guard !toolIndices.isEmpty else { return nil }
 
         let collapsedPrefix: [AgentTranscriptRenderBlock]
@@ -6896,7 +8150,10 @@ enum AgentTranscriptProjectionBuilder {
             var detailedStartIndex = firstKeptToolIndex
             while detailedStartIndex > 0 {
                 let previousBlock = contentBlocks[detailedStartIndex - 1]
-                if previousBlock.kind == .standaloneTool || previousBlock.spanID != spanID {
+                if previousBlock.kind == .standaloneTool
+                    || previousBlock.kind == .activityCluster
+                    || previousBlock.spanID != spanID
+                {
                     break
                 }
                 detailedStartIndex -= 1
@@ -6999,31 +8256,65 @@ enum AgentTranscriptProjectionBuilder {
         case standaloneNote
     }
 
+    private static func requestBlocks(for turn: AgentTranscriptTurn, archived: Bool) -> [AgentTranscriptRenderBlock] {
+        guard let request = turn.request else { return [] }
+        return [.init(
+            id: requestBlockID(request.id), kind: .request, turnID: turn.id,
+            retentionTier: turn.retentionTier, rows: [request.toItem()], isArchived: archived,
+            primaryAnchor: requestAnchor(for: turn.id)
+        )]
+    }
+
+    private static func conclusionBlock(row: AgentChatItem, turn: AgentTranscriptTurn, archived: Bool) -> AgentTranscriptRenderBlock {
+        let activityID = turn.conclusionActivityID ?? row.id
+        return .init(
+            id: activityBlockID(activityID, fallback: turn.id), kind: .conclusion, turnID: turn.id,
+            retentionTier: turn.retentionTier, rows: [row], isArchived: archived,
+            primaryAnchor: conclusionAnchor(for: activityID, turnID: turn.id),
+            anchorActivityID: activityID, activityIDs: [activityID]
+        )
+    }
+
+    private static func preparedSpanLeafBlocks(
+        for span: AgentTranscriptProviderResponseSpan,
+        in turn: AgentTranscriptTurn,
+        archived: Bool,
+        context: AgentTranscriptProjectionBuildContext,
+        emittedConclusionActivityIDs: inout Set<UUID>,
+        replyIDs: Set<UUID>?,
+        repliesPreclassified: Bool,
+        preorderedActivities: [AgentTranscriptActivity]?
+    ) -> [AgentTranscriptRenderBlock] {
+        context.spanReplyIDs = replyIDs ?? []
+        context.spanReplyIndices.removeAll(keepingCapacity: true)
+        context.spanConclusionCuts.removeAll(keepingCapacity: true)
+        return fullSpanLeafBlocks(
+            for: span, in: turn, archived: archived, context: context,
+            emittedConclusionActivityIDs: &emittedConclusionActivityIDs,
+            repliesPreclassified: repliesPreclassified, preorderedActivities: preorderedActivities
+        )
+    }
+
     private static func fullBlocks(
         for turn: AgentTranscriptTurn,
         archived: Bool,
         detailedToolTailLimit: Int,
         context: AgentTranscriptProjectionBuildContext
     ) -> [AgentTranscriptRenderBlock] {
-        var blocks: [AgentTranscriptRenderBlock] = []
-        if let request = turn.request {
-            blocks.append(.init(
-                id: requestBlockID(request.id),
-                kind: .request,
-                turnID: turn.id,
-                retentionTier: turn.retentionTier,
-                rows: [request.toItem()],
-                isArchived: archived,
-                primaryAnchor: requestAnchor(for: turn.id)
-            ))
-        }
+        var blocks = requestBlocks(for: turn, archived: archived)
         var emittedConclusionActivityIDs = Set<UUID>()
+        context.replyState = turn.request == nil ? .inactive : .awaitingReply
+        let replyInfo = context.replyPresentation && turn.responseSpans.count > 1
+            ? replyPresentationInfo(in: turn, excludingQuiet: context.excludingQuiet, detailedToolTailLimit: detailedToolTailLimit) : nil
+        let repliesBySpan = replyInfo?.ids
+        context.activityReplyBuckets = replyInfo?.buckets ?? [:]
+        context.activityToolSlots = replyInfo?.toolSlots ?? [:]
         for span in turn.responseSpans {
-            let leafBlocks = fullSpanLeafBlocks(
-                for: span,
-                in: turn,
-                archived: archived,
-                emittedConclusionActivityIDs: &emittedConclusionActivityIDs
+            let leafBlocks = preparedSpanLeafBlocks(
+                for: span, in: turn, archived: archived, context: context,
+                emittedConclusionActivityIDs: &emittedConclusionActivityIDs,
+                replyIDs: repliesBySpan?[span.id], repliesPreclassified: repliesBySpan != nil,
+                preorderedActivities: replyInfo?.orderedBySpan[span.id]
             )
             blocks.append(contentsOf: collapseOlderHistory(
                 in: leafBlocks,
@@ -7035,20 +8326,24 @@ enum AgentTranscriptProjectionBuilder {
                 context: context
             ))
         }
+        if repliesBySpan != nil {
+            // Spans may be interleaved; place their rendered blocks in activity order.
+            let ordinals = replyInfo?.ordinals ?? [:]
+            let requestCount = turn.request == nil ? 0 : 1
+            var ranked: [(index: Int, block: AgentTranscriptRenderBlock, ordinal: Int)] = []
+            for (index, block) in blocks.dropFirst(requestCount).enumerated() {
+                let ordinal = block.activityIDs.compactMap { ordinals[$0] }.min() ?? Int.max
+                ranked.append((index, block, ordinal))
+            }
+            ranked.sort { lhs, rhs in
+                lhs.ordinal == rhs.ordinal ? lhs.index < rhs.index : lhs.ordinal < rhs.ordinal
+            }
+            blocks = Array(blocks.prefix(requestCount)) + ranked.map(\.block)
+        }
         if emittedConclusionActivityIDs.isEmpty,
            let conclusionRow = conclusionRow(for: turn)
         {
-            blocks.append(.init(
-                id: activityBlockID(turn.conclusionActivityID ?? conclusionRow.id, fallback: turn.id),
-                kind: .conclusion,
-                turnID: turn.id,
-                retentionTier: turn.retentionTier,
-                rows: [conclusionRow],
-                isArchived: archived,
-                primaryAnchor: conclusionAnchor(for: turn.conclusionActivityID ?? conclusionRow.id, turnID: turn.id),
-                anchorActivityID: turn.conclusionActivityID ?? conclusionRow.id,
-                activityIDs: turn.conclusionActivityID.map { [$0] } ?? [conclusionRow.id]
-            ))
+            blocks.append(conclusionBlock(row: conclusionRow, turn: turn, archived: archived))
         }
         return blocks
     }
@@ -7058,20 +8353,21 @@ enum AgentTranscriptProjectionBuilder {
         archived: Bool,
         context: AgentTranscriptProjectionBuildContext
     ) -> [AgentTranscriptRenderBlock] {
-        var blocks: [AgentTranscriptRenderBlock] = []
-        if let request = turn.request {
-            blocks.append(.init(
-                id: requestBlockID(request.id),
-                kind: .request,
-                turnID: turn.id,
-                retentionTier: turn.retentionTier,
-                rows: [request.toItem()],
-                isArchived: archived,
-                primaryAnchor: requestAnchor(for: turn.id)
-            ))
-        }
+        var blocks = requestBlocks(for: turn, archived: archived)
+        // Recovery diagnostics sit directly after the request — the notice precedes the
+        // turn's summarized work — matching compactedRows, compactedBlocks, and history.
+        blocks.append(contentsOf: recoveryDiagnosticBlocks(for: turn, archived: archived))
+        let fixedHeaderCount = blocks.count
+        let replyInfo = context.replyPresentation
+            ? replyPresentationInfo(in: turn, excludingQuiet: context.excludingQuiet, detailedToolTailLimit: 0) : nil
+        context.activityReplyBuckets = replyInfo?.buckets ?? [:]
+        context.activityToolSlots = replyInfo?.toolSlots ?? [:]
         var emittedConclusionActivityIDs = Set<UUID>()
-        for span in turn.responseSpans {
+        for canonicalSpan in turn.responseSpans {
+            var span = canonicalSpan
+            if context.excludingQuiet, turn.quietLocal != nil {
+                span.collapsedSummary = span.quietLocal?.collapsedSummary
+            }
             if span.activities.isEmpty {
                 if let collapsedSummary = span.collapsedSummary {
                     blocks.append(groupedHistoryBlock(
@@ -7085,15 +8381,40 @@ enum AgentTranscriptProjectionBuilder {
                 }
                 continue
             }
-            let leafBlocks = fullSpanLeafBlocks(
-                for: span,
-                in: turn,
-                archived: archived,
-                emittedConclusionActivityIDs: &emittedConclusionActivityIDs
+            let leafBlocks = preparedSpanLeafBlocks(
+                for: span, in: turn, archived: archived, context: context,
+                emittedConclusionActivityIDs: &emittedConclusionActivityIDs,
+                replyIDs: replyInfo?.ids[span.id], repliesPreclassified: replyInfo != nil,
+                preorderedActivities: replyInfo?.orderedBySpan[span.id]
             )
             let contentBlocks = leafBlocks.filter { $0.kind != .conclusion }
             let conclusionBlocks = leafBlocks.filter { $0.kind == .conclusion }
-            if !contentBlocks.isEmpty {
+            let buckets = context.activityReplyBuckets.isEmpty ? [] : contentBlocks.map { block in
+                block.activityIDs.first.flatMap { context.activityReplyBuckets[$0] } ?? 0
+            }
+            var breaks = Array(buckets.indices.dropFirst().filter { buckets[$0 - 1] != buckets[$0] })
+            breaks.append(contentsOf: context.spanConclusionCuts.map(\.index).filter { $0 > 0 && $0 < contentBlocks.count })
+            breaks = Array(Set(breaks)).sorted()
+            if replyInfo != nil, !context.spanReplyIndices.isEmpty || !breaks.isEmpty {
+                let split = AgentTranscriptReplySplitPlan(leafCount: contentBlocks.count, replyIndices: context.spanReplyIndices, breakIndices: breaks)
+                var emittedGroup = false
+                for segment in split.segments {
+                    switch segment {
+                    case let .reply(index):
+                        blocks.append(contentBlocks[index])
+                    case let .group(range):
+                        let children = Array(contentBlocks[range])
+                        guard let firstID = children.first?.activityIDs.first else { continue }
+                        let groupID = emittedGroup ? "\(groupedHistoryBlockID(turnID: turn.id, spanID: span.id)):\(firstID.uuidString.lowercased())" : nil
+                        let frozenSummary = emittedGroup ? nil : span.collapsedSummary
+                        emittedGroup = true
+                        blocks.append(groupedHistoryBlock(for: children, frozenSummary: frozenSummary, groupID: groupID, turn: turn, spanID: span.id, archived: archived, context: context))
+                    }
+                }
+                if !emittedGroup, let frozenSummary = span.collapsedSummary {
+                    blocks.append(groupedHistoryBlock(for: [], frozenSummary: frozenSummary, turn: turn, spanID: span.id, archived: archived, context: context))
+                }
+            } else if !contentBlocks.isEmpty || (context.replyPresentation && span.collapsedSummary != nil) || (context.excludingQuiet && turn.quietLocal != nil && span.quietLocal != nil && span.collapsedSummary != nil) {
                 blocks.append(groupedHistoryBlock(
                     for: contentBlocks,
                     frozenSummary: span.collapsedSummary,
@@ -7105,38 +8426,56 @@ enum AgentTranscriptProjectionBuilder {
             }
             blocks.append(contentsOf: conclusionBlocks)
         }
+        if let replyInfo {
+            var ranked: [(index: Int, block: AgentTranscriptRenderBlock, ordinal: Int, phase: Int)] = []
+            let conclusionOrdinal = turn.conclusionActivityID.flatMap { replyInfo.ordinals[$0] }
+            for (index, block) in blocks.dropFirst(fixedHeaderCount).enumerated() {
+                let sourceOrdinal = block.activityIDs.compactMap { replyInfo.ordinals[$0] }.min()
+                let summaryOnly = block.kind == .groupedHistory && block.activityIDs.isEmpty
+                let ordinal = sourceOrdinal ?? (summaryOnly ? conclusionOrdinal : nil) ?? Int.max
+                ranked.append((index, block, ordinal, summaryOnly ? -1 : 0))
+            }
+            ranked.sort { lhs, rhs in
+                if lhs.ordinal != rhs.ordinal { return lhs.ordinal < rhs.ordinal }
+                if lhs.phase != rhs.phase { return lhs.phase < rhs.phase }
+                return lhs.index < rhs.index
+            }
+            blocks = Array(blocks.prefix(fixedHeaderCount)) + ranked.map(\.block)
+        }
         if emittedConclusionActivityIDs.isEmpty,
-           let conclusionRow = conclusionRow(for: turn)
+           let conclusionRow = conclusionRow(for: turn, preserveFullCondensedText: context.excludingQuiet && turn.quietLocal != nil)
         {
-            blocks.append(.init(
-                id: activityBlockID(turn.conclusionActivityID ?? conclusionRow.id, fallback: turn.id),
-                kind: .conclusion,
-                turnID: turn.id,
-                retentionTier: turn.retentionTier,
-                rows: [conclusionRow],
-                isArchived: archived,
-                primaryAnchor: conclusionAnchor(for: turn.conclusionActivityID ?? conclusionRow.id, turnID: turn.id),
-                anchorActivityID: turn.conclusionActivityID ?? conclusionRow.id,
-                activityIDs: turn.conclusionActivityID.map { [$0] } ?? [conclusionRow.id]
-            ))
+            blocks.append(conclusionBlock(row: conclusionRow, turn: turn, archived: archived))
         }
         return blocks
     }
 
-    private static func compactedBlocks(for turn: AgentTranscriptTurn, archived: Bool) -> [AgentTranscriptRenderBlock] {
-        var blocks: [AgentTranscriptRenderBlock] = []
-        if let request = turn.request {
-            blocks.append(.init(
-                id: requestBlockID(request.id),
-                kind: .request,
-                turnID: turn.id,
-                retentionTier: turn.retentionTier,
-                rows: [request.toItem()],
-                isArchived: archived,
-                primaryAnchor: requestAnchor(for: turn.id)
-            ))
+    private static func archivedReplyBlocks(
+        for turn: AgentTranscriptTurn,
+        archived: Bool,
+        context: AgentTranscriptProjectionBuildContext
+    ) -> [AgentTranscriptRenderBlock] {
+        var blocks = compactedBlocks(for: turn, archived: archived, excludingQuiet: context.excludingQuiet)
+        guard turn.responseSpans.contains(where: { !$0.activities.isEmpty }) else { return blocks }
+        let info = replyPresentationInfo(in: turn, excludingQuiet: context.excludingQuiet, detailedToolTailLimit: 0)
+        for span in turn.responseSpans {
+            let ids = info.ids[span.id] ?? []
+            for activity in info.orderedBySpan[span.id] ?? [] where ids.contains(activity.id) && activity.id != turn.conclusionActivityID {
+                blocks.append(standaloneBlock(for: activity, renderClass: .standaloneAssistant, turn: turn, spanID: span.id, archived: archived))
+            }
         }
-        if let summaryRow = middleSummaryRow(for: turn) {
+        return blocks.enumerated().sorted { lhs, rhs in
+            let left = blockSequenceIndex(lhs.element), right = blockSequenceIndex(rhs.element)
+            return left == right ? lhs.offset < rhs.offset : left < right
+        }.map(\.element)
+    }
+
+    private static func compactedBlocks(for turn: AgentTranscriptTurn, archived: Bool, excludingQuiet: Bool = false) -> [AgentTranscriptRenderBlock] {
+        var blocks = requestBlocks(for: turn, archived: archived)
+        // Recovery diagnostics precede the summarized work; emit before the summary
+        // block so all surfaces agree on request → diagnostics → summary → conclusion.
+        blocks.append(contentsOf: recoveryDiagnosticBlocks(for: turn, archived: archived))
+        if let summaryRow = middleSummaryRow(for: turn, excludingQuiet: excludingQuiet) {
             blocks.append(.init(
                 id: summaryBlockID(summaryRow.id),
                 kind: .middleSummary,
@@ -7150,19 +8489,24 @@ enum AgentTranscriptProjectionBuilder {
             ))
         }
         if let conclusionRow = conclusionRow(for: turn) {
-            blocks.append(.init(
-                id: activityBlockID(turn.conclusionActivityID ?? conclusionRow.id, fallback: turn.id),
-                kind: .conclusion,
-                turnID: turn.id,
-                retentionTier: turn.retentionTier,
-                rows: [conclusionRow],
-                isArchived: archived,
-                primaryAnchor: conclusionAnchor(for: turn.conclusionActivityID ?? conclusionRow.id, turnID: turn.id),
-                anchorActivityID: turn.conclusionActivityID ?? conclusionRow.id,
-                activityIDs: turn.conclusionActivityID.map { [$0] } ?? [conclusionRow.id]
-            ))
+            blocks.append(conclusionBlock(row: conclusionRow, turn: turn, archived: archived))
         }
         return blocks
+    }
+
+    private static func visitProjectionActivities(
+        _ activities: [AgentTranscriptActivity],
+        in turn: AgentTranscriptTurn,
+        excludingQuiet: Bool,
+        visit: (AgentTranscriptActivity, ActivityRenderClass) -> Void
+    ) {
+        #if DEBUG
+            AgentTranscriptDebugInstrumentation.emitSummaryTraversal(.init(phase: "projection-descriptors", turnID: turn.id, activityCount: activities.count))
+        #endif
+        for activity in activities {
+            guard !(excludingQuiet && turn.quietLocal != nil && activity.quietCheckInWakeID != nil), !isSuppressedActivity(activity) else { continue }
+            visit(activity, classify(activity: activity, in: turn))
+        }
     }
 
     private static func classify(activity: AgentTranscriptActivity, in turn: AgentTranscriptTurn) -> ActivityRenderClass {
@@ -7185,19 +8529,25 @@ enum AgentTranscriptProjectionBuilder {
         for span: AgentTranscriptProviderResponseSpan,
         in turn: AgentTranscriptTurn,
         archived: Bool,
-        emittedConclusionActivityIDs: inout Set<UUID>
+        context: AgentTranscriptProjectionBuildContext,
+        emittedConclusionActivityIDs: inout Set<UUID>,
+        repliesPreclassified: Bool = false,
+        preorderedActivities: [AgentTranscriptActivity]? = nil
     ) -> [AgentTranscriptRenderBlock] {
-        let orderedActivities = span.activities.sorted { lhs, rhs in
-            if lhs.sequenceIndex == rhs.sequenceIndex {
-                return lhs.timestamp < rhs.timestamp
-            }
-            return lhs.sequenceIndex < rhs.sequenceIndex
-        }
+        let orderedActivities = preorderedActivities ?? activitiesInRenderOrder(span.activities)
         var blocks: [AgentTranscriptRenderBlock] = []
+        var leafIsCompanion: [Bool] = []
         var standaloneToolActivities: [AgentTranscriptActivity] = []
+        var emittedToolExecutionKeys = Set<String>()
 
         func flushStandaloneToolActivities() {
             guard !standaloneToolActivities.isEmpty else { return }
+            let first = standaloneToolActivities[0]
+            leafIsCompanion.append(isComputerUseCompanionLeaf(
+                firstActivity: first,
+                stableExecutionID: first.toolExecution?.stableExecutionID,
+                emittedToolExecutionKeys: &emittedToolExecutionKeys
+            ))
             blocks.append(standaloneToolBlock(
                 for: standaloneToolActivities,
                 turn: turn,
@@ -7207,8 +8557,22 @@ enum AgentTranscriptProjectionBuilder {
             standaloneToolActivities.removeAll(keepingCapacity: true)
         }
 
+        #if DEBUG
+            AgentTranscriptDebugInstrumentation.emitSummaryTraversal(.init(phase: "projection-leaves", turnID: turn.id, activityCount: orderedActivities.count))
+        #endif
         for activity in orderedActivities {
-            guard !isSuppressedActivity(activity) else { continue }
+            guard !(context.excludingQuiet && turn.quietLocal != nil && activity.quietCheckInWakeID != nil) else { continue }
+            if isSuppressedActivity(activity) {
+                if context.replyPresentation, !repliesPreclassified,
+                   activity.itemKind == .toolCall || activity.itemKind == .toolResult
+                {
+                    _ = context.replyState.consume(activity)
+                }
+                continue
+            }
+            if context.replyPresentation, !repliesPreclassified, context.replyState.consume(activity) {
+                context.spanReplyIDs.insert(activity.id)
+            }
             let renderClass = classify(activity: activity, in: turn)
             if renderClass == .conclusion {
                 flushStandaloneToolActivities()
@@ -7219,13 +8583,17 @@ enum AgentTranscriptProjectionBuilder {
                         spanID: span.id,
                         archived: archived
                     ))
+                    leafIsCompanion.append(false)
                 }
                 continue
             }
 
             switch renderClass {
             case .standaloneTool:
-                if standaloneToolActivities.first?.toolExecution?.stableExecutionID == activity.toolExecution?.stableExecutionID {
+                if let first = standaloneToolActivities.first,
+                   first.toolExecution?.stableExecutionID == activity.toolExecution?.stableExecutionID,
+                   context.activityReplyBuckets[first.id] == context.activityReplyBuckets[activity.id]
+                {
                     standaloneToolActivities.append(activity)
                 } else {
                     flushStandaloneToolActivities()
@@ -7240,13 +8608,21 @@ enum AgentTranscriptProjectionBuilder {
                     spanID: span.id,
                     archived: archived
                 ))
+                leafIsCompanion.append(false)
             case .conclusion:
                 break
             }
         }
 
         flushStandaloneToolActivities()
-        return blocks
+        return mergeComputerUseCompanionToolBlocks(
+            in: blocks,
+            leafIsCompanion: leafIsCompanion,
+            turn: turn,
+            spanID: span.id,
+            archived: archived,
+            context: context
+        )
     }
 
     private static func isDisplaylessAssistant(_ activity: AgentTranscriptActivity) -> Bool {
@@ -7271,21 +8647,90 @@ enum AgentTranscriptProjectionBuilder {
         guard let plan = groupedHistoryCollapsePlan(
             in: leafBlocks,
             spanID: spanID,
-            detailedToolTailLimit: detailedToolTailLimit
+            detailedToolTailLimit: detailedToolTailLimit,
+            toolSlots: context.activityToolSlots
         ) else {
+            if context.replyPresentation { return leafBlocks }
             let conclusionBlocks = leafBlocks.filter { $0.kind == .conclusion }
             let contentBlocks = leafBlocks.filter { $0.kind != .conclusion }
             return contentBlocks + conclusionBlocks
         }
 
+        if context.replyPresentation {
+            var replyIndices = Array(context.spanReplyIndices.prefix { $0 < plan.collapsedPrefix.count })
+            let bufferedCount = plan.bufferedLeadingAssistant == nil ? 0 : 1
+            let groupedHasReply = replyIndices.contains { $0 >= bufferedCount }
+            let bufferedNarration = turn.request != nil && bufferedCount == 1 && replyIndices.first != 0
+            let buckets = context.activityReplyBuckets.isEmpty ? [] : plan.collapsedPrefix.map { block in
+                block.activityIDs.first.flatMap { context.activityReplyBuckets[$0] } ?? 0
+            }
+            var breaks = Array(buckets.indices.dropFirst().filter { buckets[$0 - 1] != buckets[$0] })
+            breaks.append(contentsOf: context.spanConclusionCuts.map(\.index).filter { $0 > 0 && $0 < plan.collapsedPrefix.count })
+            if bufferedCount == 1, !bufferedNarration, !context.spanConclusionCuts.contains(where: { $0.index == 1 }) {
+                breaks.removeAll { $0 == 1 }
+            }
+            breaks = Array(Set(breaks)).sorted()
+            if groupedHasReply || bufferedNarration || !breaks.isEmpty {
+                if bufferedCount == 1, !bufferedNarration, replyIndices.first != 0 { replyIndices.insert(0, at: 0) }
+                let splitPlan = AgentTranscriptReplySplitPlan(leafCount: plan.collapsedPrefix.count, replyIndices: replyIndices, breakIndices: breaks)
+                var emittedGroup = false
+                var emittedConclusions = Set<String>()
+                var visible: [AgentTranscriptRenderBlock] = []
+                func emitConclusions(at index: Int) {
+                    for cut in context.spanConclusionCuts where cut.index == index {
+                        if emittedConclusions.insert(cut.block.id).inserted { visible.append(cut.block) }
+                    }
+                }
+                for segment in splitPlan.segments {
+                    switch segment {
+                    case let .reply(index):
+                        emitConclusions(at: index)
+                        visible.append(plan.collapsedPrefix[index])
+                    case let .group(range):
+                        emitConclusions(at: range.lowerBound)
+                        let children = Array(plan.collapsedPrefix[range])
+                        guard let firstID = children.first?.activityIDs.first else { continue }
+                        let groupID = emittedGroup
+                            ? "\(groupedHistoryBlockID(turnID: turn.id, spanID: spanID)):\(firstID.uuidString.lowercased())"
+                            : nil
+                        emittedGroup = true
+                        let summarySource = bufferedCount == 1 && range.lowerBound == 1 && range.upperBound == plan.collapsedPrefix.count
+                            ? plan.collapsedPrefix : nil
+                        visible.append(groupedHistoryBlock(
+                            for: children,
+                            summarySourceBlocks: summarySource,
+                            groupID: groupID,
+                            turn: turn, spanID: spanID, archived: archived, context: context
+                        ))
+                    }
+                }
+                for (index, block) in plan.detailedSuffix.enumerated() {
+                    emitConclusions(at: plan.collapsedPrefix.count + index)
+                    visible.append(block)
+                }
+                emitConclusions(at: plan.contentBlocks.count)
+                visible.append(contentsOf: plan.conclusionBlocks.filter { !emittedConclusions.contains($0.id) })
+                return visible
+            }
+        }
+
         var visibleBlocks: [AgentTranscriptRenderBlock] = []
+        var emittedConclusions = Set<String>()
+        func emitConclusions(at index: Int) {
+            guard context.replyPresentation else { return }
+            for cut in context.spanConclusionCuts where cut.index == index {
+                if emittedConclusions.insert(cut.block.id).inserted { visibleBlocks.append(cut.block) }
+            }
+        }
+        emitConclusions(at: 0)
         if let bufferedLeadingAssistant = plan.bufferedLeadingAssistant {
             visibleBlocks.append(bufferedLeadingAssistant)
         }
         if !plan.groupedPrefix.isEmpty {
-            let frozenSummary: AgentTranscriptGroupedHistorySummary? = if let cache = span.fullRenderGroupedHistoryCache,
+            let frozenSummary: AgentTranscriptGroupedHistorySummary? = if !(context.excludingQuiet && turn.quietLocal != nil), let cache = span.fullRenderGroupedHistoryCache,
                                                                           cache.detailedToolTailLimit == detailedToolTailLimit,
-                                                                          cache.collapseDigest == plan.collapseDigest
+                                                                          cache.collapseDigest == plan.collapseDigest,
+                                                                          cache.activityRevision == span.activityRevision
             {
                 cache.summary
             } else {
@@ -7301,10 +8746,12 @@ enum AgentTranscriptProjectionBuilder {
                 context: context
             ))
         }
-        if !plan.detailedSuffix.isEmpty {
-            visibleBlocks.append(contentsOf: plan.detailedSuffix)
+        for (index, block) in plan.detailedSuffix.enumerated() {
+            emitConclusions(at: plan.collapsedPrefix.count + index)
+            visibleBlocks.append(block)
         }
-        return visibleBlocks + plan.conclusionBlocks
+        emitConclusions(at: plan.contentBlocks.count)
+        return visibleBlocks + plan.conclusionBlocks.filter { !emittedConclusions.contains($0.id) }
     }
 
     private static func standaloneBlock(
@@ -7343,7 +8790,8 @@ enum AgentTranscriptProjectionBuilder {
         turn: AgentTranscriptTurn,
         spanID: UUID,
         archived: Bool,
-        context: AgentTranscriptProjectionBuildContext
+        context: AgentTranscriptProjectionBuildContext,
+        isComputerUseCompanionRun: Bool = false
     ) -> AgentTranscriptRenderBlock {
         let rows = childBlocks.flatMap(\.rows)
         let allActivityIDs = childBlocks.flatMap(\.activityIDs)
@@ -7359,7 +8807,12 @@ enum AgentTranscriptProjectionBuilder {
             primaryAnchor: childBlocks.first?.primaryAnchor,
             anchorActivityID: anchorActivityID,
             activityIDs: allActivityIDs,
-            clusterSummary: clusterSummary(for: rows, context: context),
+            clusterSummary: clusterSummary(
+                for: rows,
+                context: context,
+                isComputerUseCompanionRun: isComputerUseCompanionRun,
+                logicalRowGroups: isComputerUseCompanionRun ? childBlocks.map(\.rows) : nil
+            ),
             defaultPresentation: .collapsed
         )
     }
@@ -7390,6 +8843,7 @@ enum AgentTranscriptProjectionBuilder {
         for childBlocks: [AgentTranscriptRenderBlock],
         summarySourceBlocks: [AgentTranscriptRenderBlock]? = nil,
         frozenSummary: AgentTranscriptGroupedHistorySummary? = nil,
+        groupID: String? = nil,
         turn: AgentTranscriptTurn,
         spanID: UUID,
         archived: Bool,
@@ -7398,15 +8852,15 @@ enum AgentTranscriptProjectionBuilder {
         let allActivityIDs = childBlocks.flatMap(\.activityIDs)
         let summaryBlocks = summarySourceBlocks ?? childBlocks
         let presentationSummary = frozenSummary.map(sanitizedGroupedHistorySummaryForPresentation)
-        return .init(
-            id: groupedHistoryBlockID(turnID: turn.id, spanID: spanID),
+        var block = AgentTranscriptRenderBlock(
+            id: groupID ?? groupedHistoryBlockID(turnID: turn.id, spanID: spanID),
             kind: .groupedHistory,
             turnID: turn.id,
             spanID: spanID,
             retentionTier: turn.retentionTier,
             rows: [],
             isArchived: archived,
-            primaryAnchor: groupedHistoryAnchor(for: turn.id, spanID: spanID),
+            primaryAnchor: groupID == nil ? groupedHistoryAnchor(for: turn.id, spanID: spanID) : childBlocks.first?.primaryAnchor,
             anchorActivityID: allActivityIDs.first,
             activityIDs: allActivityIDs,
             groupedHistory: .init(
@@ -7424,6 +8878,30 @@ enum AgentTranscriptProjectionBuilder {
                     : []
             ),
             defaultPresentation: .collapsed
+        )
+        // Full sections already own their children. Only a buffered leading source, excluded
+        // from those sections but included in the frozen summary, needs the lightweight helper.
+        let summaryOnlyPrefix = summaryBlocks.prefix(max(0, summaryBlocks.count - childBlocks.count))
+        block.displaySummaryInputs = (turn.retentionTier == .full ? Array(summaryOnlyPrefix) : childBlocks)
+            .map(displaySummaryInput)
+
+        return block
+    }
+
+    private static func displaySummaryInput(_ child: AgentTranscriptRenderBlock) -> AgentTranscriptDisplaySummaryInput {
+        .init(
+            blockID: child.id, kind: child.kind, primaryAnchor: child.primaryAnchor,
+            anchorActivityID: child.anchorActivityID, activityIDs: child.activityIDs,
+            rows: child.rows.map { row in
+                let assistant = row.hasDisplayableAssistantBody
+                let thinking = row.kind == .thinking
+                return .init(
+                    id: row.id,
+                    kind: row.kind,
+                    hasAssistantBody: assistant,
+                    narration: assistant || thinking ? ownedDisplayNarration(row.text) : nil
+                )
+            }
         )
     }
 
@@ -7571,18 +9049,18 @@ enum AgentTranscriptProjectionBuilder {
         summarySourceBlocks: [AgentTranscriptRenderBlock]? = nil,
         context: AgentTranscriptProjectionBuildContext
     ) -> AgentTranscriptGroupedHistorySummary {
-        let hiddenAssistantCount = childBlocks.reduce(0) { partial, block in
-            partial + block.rows.filter(\.hasDisplayableAssistantBody).count
-        }
-        let hiddenProgressCount = childBlocks.reduce(0) { partial, block in
-            partial + block.rows.count(where: { $0.kind == .thinking })
-        }
-        let hiddenNoteCount = childBlocks.reduce(0) { partial, block in
-            partial + block.rows.count(where: { $0.kind == .system || $0.kind == .error })
+        var hiddenAssistantCount = 0, hiddenProgressCount = 0, hiddenNoteCount = 0, hiddenToolCardCount = 0
+        for block in childBlocks {
+            if block.kind == .standaloneTool || block.kind == .activityCluster { hiddenToolCardCount += 1 }
+            for row in block.rows {
+                if row.hasDisplayableAssistantBody { hiddenAssistantCount += 1 }
+                if row.kind == .thinking { hiddenProgressCount += 1 }
+                if row.kind == .system || row.kind == .error { hiddenNoteCount += 1 }
+            }
         }
         let summaryRows = (summarySourceBlocks ?? childBlocks).flatMap(\.rows)
         let summary = AgentTranscriptGroupedHistorySummary(
-            hiddenToolCardCount: childBlocks.count(where: { $0.kind == .standaloneTool }),
+            hiddenToolCardCount: hiddenToolCardCount,
             hiddenAssistantCount: hiddenAssistantCount,
             hiddenProgressCount: hiddenProgressCount,
             hiddenNoteCount: hiddenNoteCount,
@@ -7714,7 +9192,7 @@ enum AgentTranscriptProjectionBuilder {
         case .assistant:
             return ("Assistant updates", "text.bubble")
         case .tools:
-            let title = groupedSummaryTitle(from: sectionSummary)
+            let title = AgentTranscriptSummaryTextFormatter.summaryTitle(for: sectionSummary, fallbackCount: 0, fallbackTitle: "Earlier activity")
             return (title, "folder")
         case .progress:
             return ("Progress", "clock.arrow.trianglehead.counterclockwise.rotate.90")
@@ -7727,97 +9205,104 @@ enum AgentTranscriptProjectionBuilder {
 
     private static func clusterSummary(
         for rows: [AgentChatItem],
-        context: AgentTranscriptProjectionBuildContext
+        context: AgentTranscriptProjectionBuildContext,
+        isComputerUseCompanionRun: Bool = false,
+        logicalRowGroups: [[AgentChatItem]]? = nil
     ) -> AgentTranscriptClusterSummary? {
         guard !rows.isEmpty else { return nil }
-        let cacheKey = ClusterSummaryCacheKey(rowIDs: rows.map(\.id))
+        let shortNarration = latestNarrationText(from: rows).flatMap(AgentTranscriptSummaryTextFormatter.displayNarration)
+        // Group summaries can include a buffered assistant omitted from their sections.
+        // Only tool rows and displayed narration affect this aggregate, so share it
+        // across those views instead of normalizing/grouping the same tools twice.
+        let cacheKey = ClusterSummaryCacheKey(
+            rowIDs: rows.indices.compactMap { index in
+                let kind = rows[index].kind
+                return kind == .toolCall || kind == .toolResult ? rows[index].id : nil
+            },
+            isComputerUseCompanionRun: isComputerUseCompanionRun,
+            narrationUTF8: shortNarration.map { Array($0.utf8) }
+        )
         if let cached = context.clusterSummaryByRowIDs[cacheKey] {
             return cached
         }
-        let groupedExecutions = Dictionary(grouping: rows.compactMap { row -> (AgentChatItem, AgentTranscriptToolExecution)? in
+        // Companion clusters preserve the merger's logical grouping: one leaf is one
+        // execution even when rows re-derive distinct IDs (e.g. nil invocationID).
+        // Every other caller groups rows by the derived stable execution ID.
+        // Sort integer indices, never tuples containing a full AgentChatItem. In
+        // unoptimized builds a comparator's .last/subscript copies and retains all
+        // of that row's payload and attribution fields on every comparison.
+        var rowOrders: [(sequenceIndex: Int, timestamp: Date, id: UUID)] = []
+        var executions: [AgentTranscriptToolExecution] = []
+        func appendExecution(for row: borrowing AgentChatItem) -> Int? {
             guard let execution = AgentTranscriptToolNormalizer.toolExecution(
-                for: row,
-                context: context.processingContext
+                for: row, context: context.processingContext
             ) else { return nil }
-            return (row, execution)
-        }, by: { $0.1.stableExecutionID })
-        let orderedExecutionGroups = groupedExecutions.values
-            .map { grouped in
-                grouped.sorted { lhs, rhs in
-                    if lhs.0.sequenceIndex == rhs.0.sequenceIndex {
-                        return lhs.0.timestamp < rhs.0.timestamp
-                    }
-                    return lhs.0.sequenceIndex < rhs.0.sequenceIndex
+            let index = executions.count
+            rowOrders.append((row.sequenceIndex, row.timestamp, row.id))
+            executions.append(execution)
+            return index
+        }
+        var groups: [[Int]]
+        if let logicalRowGroups {
+            groups = logicalRowGroups.map { rows in rows.indices.compactMap { appendExecution(for: rows[$0]) } }
+        } else {
+            var byExecutionID: [String: [Int]] = [:]
+            for rowIndex in rows.indices {
+                guard let index = appendExecution(for: rows[rowIndex]) else { continue }
+                byExecutionID[executions[index].stableExecutionID, default: []].append(index)
+            }
+            groups = Array(byExecutionID.values)
+        }
+        groups = groups.map { indices in
+            indices.sorted { lhs, rhs in
+                let left = rowOrders[lhs], right = rowOrders[rhs]
+                if left.sequenceIndex == right.sequenceIndex {
+                    return left.timestamp < right.timestamp
                 }
+                return left.sequenceIndex < right.sequenceIndex
             }
-            .sorted { lhs, rhs in
-                guard let lhsLast = lhs.last?.0 else { return false }
-                guard let rhsLast = rhs.last?.0 else { return true }
-                if lhsLast.sequenceIndex == rhsLast.sequenceIndex {
-                    if lhsLast.timestamp == rhsLast.timestamp {
-                        return lhsLast.id.uuidString < rhsLast.id.uuidString
+        }
+        if logicalRowGroups == nil {
+            groups.sort { lhs, rhs in
+                guard let leftIndex = lhs.last else { return false }
+                guard let rightIndex = rhs.last else { return true }
+                let left = rowOrders[leftIndex], right = rowOrders[rightIndex]
+                if left.sequenceIndex == right.sequenceIndex {
+                    if left.timestamp == right.timestamp {
+                        return left.id.uuidString < right.id.uuidString
                     }
-                    return lhsLast.timestamp < rhsLast.timestamp
+                    return left.timestamp < right.timestamp
                 }
-                return lhsLast.sequenceIndex < rhsLast.sequenceIndex
-            }
-        let toolExecutions: [AgentTranscriptToolExecution] = orderedExecutionGroups.compactMap { orderedGroup in
-            guard let latestExecution = orderedGroup.last?.1 else { return nil }
-            return orderedGroup.dropLast().reduce(latestExecution) { partial, entry in
-                mergedToolExecutionMetadata(partial, with: entry.1)
+                return left.sequenceIndex < right.sequenceIndex
             }
         }
-        let toolNames = Array(NSOrderedSet(array: toolExecutions.compactMap {
-            let normalized = AgentTranscriptToolNormalizer.normalizedToolName($0.toolName) ?? ""
-            return normalized.isEmpty ? nil : normalized
-        })) as? [String] ?? []
-        var toolNameCounts: [String: Int] = [:]
-        for exec in toolExecutions {
-            let normalized = AgentTranscriptToolNormalizer.normalizedToolName(exec.toolName) ?? ""
-            if !normalized.isEmpty {
-                toolNameCounts[normalized, default: 0] += 1
+        let toolExecutions = groups.compactMap { indices -> AgentTranscriptToolExecution? in
+            guard let last = indices.last else { return nil }
+            return indices.dropLast().reduce(executions[last]) { partial, index in
+                mergedToolExecutionMetadata(partial, with: executions[index])
             }
         }
-        let keyPaths = Array(NSOrderedSet(array: toolExecutions.flatMap(\.keyPaths))) as? [String] ?? []
-        let containsRunningWork = toolExecutions.contains { $0.status == .running || $0.status == .pending }
-        let containsFailure = toolExecutions.contains { $0.status == .failed || $0.status == .cancelled }
-        let containsWarning = toolExecutions.contains { $0.status == .warning }
-        let narration = latestNarrationText(from: rows)
-        let shortNarration: String? = narration.flatMap {
-            let sanitized = $0.sanitizedForDisplay
-            guard !sanitized.isEmpty else { return nil }
-            return sanitized.count > 120 ? String(sanitized.prefix(120)) + "…" : sanitized
-        }
-        let allToolNames = toolNameCounts.isEmpty ? Array(toolNames) : Array(toolNameCounts.keys.sorted())
-        let toolGroups = ClusterToolCategory.buildGroups(toolNames: allToolNames, counts: toolNameCounts)
-        let summary = AgentTranscriptClusterSummary(
-            toolCount: toolExecutions.count,
-            toolNames: Array(toolNames.prefix(6)),
-            toolNameCounts: toolNameCounts,
-            toolGroups: toolGroups,
-            keyPaths: Array(keyPaths.prefix(6)),
-            containsRunningWork: containsRunningWork,
-            containsFailure: containsFailure,
-            containsWarning: containsWarning,
-            shortNarration: shortNarration
-        )
-        let renderedSummary = AgentTranscriptClusterSummary(
-            toolCount: summary.toolCount,
-            toolNames: summary.toolNames,
-            toolNameCounts: summary.toolNameCounts,
-            toolGroups: summary.toolGroups,
-            keyPaths: summary.keyPaths,
-            containsRunningWork: summary.containsRunningWork,
-            containsFailure: summary.containsFailure,
-            containsWarning: summary.containsWarning,
-            shortNarration: summary.shortNarration,
-            collapsedDisplay: AgentTranscriptSummaryTextFormatter.collapsedDisplay(
-                for: summary,
-                fallbackCount: summary.toolCount
-            )
+        let renderedSummary = AgentTranscriptSummaryTextFormatter.clusterSummary(
+            executions: toolExecutions,
+            shortNarration: shortNarration,
+            semanticOverride: isComputerUseCompanionRun ? .computerUse : nil,
+            processingContext: context.processingContext
         )
         context.clusterSummaryByRowIDs[cacheKey] = renderedSummary
         return renderedSummary
+    }
+
+    private static func ownedDisplayNarration(_ text: String) -> String? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prefix = String(trimmed.prefix(122))
+        // The sanitizer only removes NUL Characters. Once the sanitized prefix has more than
+        // 120 graphemes, its first 120 boundaries are closed regardless of later input. Otherwise
+        // NUL removal may join graphemes or leave too few, so preserve the full-input formatter.
+        let input = prefix.sanitizedForDisplay.count > 120 ? prefix : trimmed
+        guard let narration = AgentTranscriptSummaryTextFormatter.displayNarration(input) else { return nil }
+        // A new bounded UTF-8 buffer, never a Substring/full-body storage reference. Character
+        // truncation is the existing policy; UTF-8 byte size is measured, not assumed to be 120.
+        return String(decoding: Array(narration.utf8), as: UTF8.self)
     }
 
     private static func latestNarrationText(from rows: [AgentChatItem]) -> String? {
@@ -7837,41 +9322,40 @@ enum AgentTranscriptProjectionBuilder {
         return nil
     }
 
-    private static func groupedSummaryTitle(from summary: AgentTranscriptClusterSummary?) -> String {
-        guard let summary else { return "Earlier activity" }
-        switch ClusterToolCategory.summaryTitleSemantic(
-            toolNames: summary.toolNames,
-            toolNameCounts: summary.toolNameCounts,
-            containsRunningWork: summary.containsRunningWork
-        ) {
-        case .running:
-            return "Running"
-        case .exploredAndEdited:
-            return "Explored & edited"
-        case .madeChanges:
-            return "Made changes"
-        case .ranCommands:
-            return "Ran commands"
-        case .agentActivity:
-            return "Agent activity"
-        case .exploredCodebase:
-            return "Explored codebase"
-        case .toolActivity:
-            return "Tool activity"
-        case .none:
-            return "Earlier activity"
-        }
-    }
-
-    private static func middleSummaryRow(for turn: AgentTranscriptTurn) -> AgentChatItem? {
+    private static func middleSummaryRow(for turn: AgentTranscriptTurn, excludingQuiet: Bool = false) -> AgentChatItem? {
         guard let summary = turn.summary,
               let text = summary.middleSummaryText?.trimmingCharacters(in: .whitespacesAndNewlines),
               !text.isEmpty
         else {
             return nil
         }
-        let requestSequence = turn.request?.sequenceIndex ?? (turn.allActivities.first?.sequenceIndex ?? 0)
-        let conclusionSequence = conclusionRow(for: turn)?.sequenceIndex ?? (turn.allActivities.last?.sequenceIndex ?? requestSequence + 1)
+        let requestSequence: Int
+        let conclusionSequence: Int
+        if excludingQuiet, turn.quietLocal != nil {
+            // Local summary ordering uses the same retained ordinary source coordinates as
+            // exact member removal. The conclusion row itself may still synthesize its
+            // documented canonical-tail identity. Fold stamp checks into this existing
+            // coordinate-selection pass, without flattened source copies or sizing changes.
+            var firstSequence: Int?
+            var lastSequence: Int?
+            var retainedConclusionSequence: Int?
+            for span in turn.responseSpans {
+                for activity in span.activities where activity.quietCheckInWakeID == nil {
+                    if firstSequence == nil {
+                        firstSequence = activity.sequenceIndex
+                    }
+                    lastSequence = activity.sequenceIndex
+                    if activity.id == turn.conclusionActivityID {
+                        retainedConclusionSequence = activity.sequenceIndex
+                    }
+                }
+            }
+            requestSequence = turn.request?.sequenceIndex ?? firstSequence ?? 0
+            conclusionSequence = retainedConclusionSequence ?? max(turn.request?.sequenceIndex ?? 0, (lastSequence ?? 0) + 1)
+        } else {
+            requestSequence = turn.request?.sequenceIndex ?? (turn.allActivities.first?.sequenceIndex ?? 0)
+            conclusionSequence = conclusionRow(for: turn)?.sequenceIndex ?? (turn.allActivities.last?.sequenceIndex ?? requestSequence + 1)
+        }
         let sequenceIndex = min(conclusionSequence - 1, requestSequence + 1)
         return AgentChatItem(
             id: summary.middleSummaryItemID,
@@ -7883,7 +9367,7 @@ enum AgentTranscriptProjectionBuilder {
         )
     }
 
-    private static func conclusionRow(for turn: AgentTranscriptTurn) -> AgentChatItem? {
+    private static func conclusionRow(for turn: AgentTranscriptTurn, preserveFullCondensedText: Bool = false) -> AgentChatItem? {
         if let conclusionActivityID = turn.conclusionActivityID,
            let activity = turn.allActivities.first(where: { $0.id == conclusionActivityID })
         {
@@ -7900,7 +9384,11 @@ enum AgentTranscriptProjectionBuilder {
             }
         }
         guard let summary = turn.summary,
-              let text = displayableAssistantText(summary.compactConclusionText) ?? displayableAssistantText(summary.conclusionText)
+              let text = (
+                  turn.retentionTier == .condensed && preserveFullCondensedText
+                      ? displayableAssistantText(summary.conclusionText) ?? displayableAssistantText(summary.compactConclusionText)
+                      : displayableAssistantText(summary.compactConclusionText) ?? displayableAssistantText(summary.conclusionText)
+              )
         else {
             return nil
         }
@@ -7942,6 +9430,16 @@ enum AgentTranscriptProjectionBuilder {
                 }
             }
         }
+        // A compacted conclusion can be a synthetic row with the original source anchor even
+        // after its activity leaves the canonical suffix. Retention/reload proof uses this same
+        // existing index; neither the synthetic row nor its represented source is a pending wake.
+        for block in blocks where block.kind == .conclusion {
+            guard let anchor = block.primaryAnchor, case let .conclusion(_, sourceID) = anchor else { continue }
+            index[sourceID] = anchor
+            for row in block.rows {
+                index[row.id] = anchor
+            }
+        }
         if let summary = turn.summary,
            blocks.contains(where: { $0.rows.contains(where: { $0.id == summary.middleSummaryItemID }) })
         {
@@ -7952,6 +9450,7 @@ enum AgentTranscriptProjectionBuilder {
     private static func registerBlockAnchors(
         for turn: AgentTranscriptTurn,
         blocks: [AgentTranscriptRenderBlock],
+        replyPresentation: Bool,
         into index: inout [AgentTranscriptAnchor: String]
     ) {
         for block in blocks {
@@ -7960,7 +9459,10 @@ enum AgentTranscriptProjectionBuilder {
             }
             guard let spanID = block.spanID else { continue }
             if block.kind == .groupedHistory {
-                index[groupedHistoryAnchor(for: turn.id, spanID: spanID)] = block.id
+                let anchor = groupedHistoryAnchor(for: turn.id, spanID: spanID)
+                if index[anchor] == nil {
+                    index[anchor] = block.id
+                }
             }
             for activityID in block.activityIDs {
                 index[semanticAnchor(for: activityID, in: turn, spanID: spanID)] = block.id
@@ -7972,10 +9474,10 @@ enum AgentTranscriptProjectionBuilder {
             return
         case .condensed, .summary:
             let groupedHistoryBlockIDBySpan: [UUID: String] = Dictionary(
-                uniqueKeysWithValues: blocks.compactMap { block -> (UUID, String)? in
+                blocks.compactMap { block -> (UUID, String)? in
                     guard block.kind == .groupedHistory, let spanID = block.spanID else { return nil }
                     return (spanID, block.id)
-                }
+                }, uniquingKeysWith: { first, _ in first }
             )
             let firstGroupedHistoryBlockID = blocks.first(where: { $0.kind == .groupedHistory })?.id
             let conclusionBlockID = blocks.first(where: { $0.kind == .conclusion })?.id
@@ -7995,7 +9497,8 @@ enum AgentTranscriptProjectionBuilder {
                     if activity.id == turn.conclusionActivityID {
                         index[conclusionAnchor(for: activity.id, turnID: turn.id)] = conclusionBlockID ?? spanBlockID
                     } else {
-                        index[semanticAnchor(for: activity.id, in: turn, spanID: span.id)] = spanBlockID
+                        let anchor = semanticAnchor(for: activity.id, in: turn, spanID: span.id)
+                        if !replyPresentation || index[anchor] == nil { index[anchor] = spanBlockID }
                     }
                 }
             }
@@ -8012,7 +9515,8 @@ enum AgentTranscriptProjectionBuilder {
                     if activity.id == turn.conclusionActivityID {
                         index[conclusionAnchor(for: activity.id, turnID: turn.id)] = conclusionBlockID ?? fallbackBlockID
                     } else {
-                        index[semanticAnchor(for: activity.id, in: turn, spanID: span.id)] = summaryBlockID ?? fallbackBlockID
+                        let anchor = semanticAnchor(for: activity.id, in: turn, spanID: span.id)
+                        if !replyPresentation || index[anchor] == nil { index[anchor] = summaryBlockID ?? fallbackBlockID }
                     }
                 }
             }
@@ -8021,7 +9525,7 @@ enum AgentTranscriptProjectionBuilder {
 }
 
 enum AgentTranscriptAnalyticsBuilder {
-    static func build(from transcript: AgentTranscript, selectedAgent: AgentProviderKind?) -> AgentTranscriptAnalyticsSnapshot {
+    static func build(from transcript: AgentTranscript, selectedAgent: AgentProviderKind?, visitRequest: ((AgentChatItem) -> Void)? = nil) -> AgentTranscriptAnalyticsSnapshot {
         var observedReadFiles = Set<String>()
         var latestWorkspaceContextItem: AgentChatItem?
         var latestManageSelectionItem: AgentChatItem?
@@ -8030,6 +9534,9 @@ enum AgentTranscriptAnalyticsBuilder {
 
         for turn in transcript.turns {
             totalCharacters += turn.request?.text.count ?? 0
+            if let request = turn.request {
+                visitRequest?(request.toItem())
+            }
         }
 
         for activity in transcript.allActivities {

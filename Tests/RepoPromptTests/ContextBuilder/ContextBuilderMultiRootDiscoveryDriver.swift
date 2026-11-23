@@ -1,8 +1,13 @@
 import Darwin
 import Foundation
 import MCP
+import RepoPromptAgentProviderContracts
+import RepoPromptAIContracts
 @testable import RepoPromptApp
+import RepoPromptCodexProvider
+@testable import RepoPromptMCPServer
 import RepoPromptSecureStorage
+@testable import RepoPromptWorkspaceContext
 import XCTest
 
 #if DEBUG
@@ -61,10 +66,13 @@ import XCTest
         }
 
         static func withDriver(
-            rootNames: [String] = ["A", "B"], routedRuntime: Bool = false,
+            rootNames: [String] = ["A", "B"], routedRuntime: Bool = false, readmeContent: String = "fixture",
+            configuration: @escaping ([String]) -> [String] = { Array($0.prefix(2)) },
             _ body: @escaping (ContextBuilderMultiRootDiscoveryDriver) async throws -> Void
         ) async throws {
-            try await WorkspaceAuthorityRootTestFixture.withFixture(rootNames: rootNames, configuration: { Array($0.prefix(2)) }) { fixture in
+            try await WorkspaceAuthorityRootTestFixture.withFixture(
+                rootNames: rootNames, configuration: configuration, readmeContent: readmeContent
+            ) { fixture in
                 let driver = ContextBuilderMultiRootDiscoveryDriver(fixture: fixture)
                 let operation = {
                     do {
@@ -204,23 +212,31 @@ import XCTest
                 reason: "isolated invoking Agent Mode run", ttl: 30, purpose: .agentModeRun,
                 requiresExpectedAgentPID: agent.requiresExpectedPIDOwnedAgentModeMCPRouting
             ))
+            // These in-process parents share the XCTest PID, unlike distinct provider processes.
+            // Once routed, their connection/run bindings are authoritative; keeping the old
+            // bootstrap PID would make the next parent correctly fail as ambiguous_run_policy.
+            for prior in parentRuns where connections.contains(where: {
+                window.mcpServer.connectionBindingSnapshot(route: window.mcpServer.routeResources, forConnection: $0.connectionID).runID == prior.runID
+            }) {
+                await ServerNetworkManager.shared.clearExpectedAgentPID(getpid(), for: prior.clientName, runID: prior.runID)
+            }
             parentRuns.append((lease, runID, name))
             let acquired = await lease.acquire()
             XCTAssertTrue(acquired)
-            window.mcpServer.installFrozenTabContext(clientID: nil, clientName: name, context: context.frozenTabContext)
+            window.mcpServer.installFrozenTabContext(route: window.mcpServer.routeResources, clientID: nil, clientName: name, context: context.frozenTabContext)
             await ServerNetworkManager.shared.registerExpectedAgentPID(getpid(), for: name, runID: runID)
             let connection = try await connect(name: name, purpose: .agentModeRun)
             let routed = await lease.releaseWhenRouted(timeoutMs: 5000)
             XCTAssertTrue(routed)
-            XCTAssertEqual(window.mcpServer.connectionBindingSnapshot(forConnection: connection.connectionID).runID, runID)
+            XCTAssertEqual(window.mcpServer.connectionBindingSnapshot(route: window.mcpServer.routeResources, forConnection: connection.connectionID).runID, runID)
             XCTAssertEqual(try promotedSnapshot(for: connection).activeAgentSessionID, context.frozenTabContext.activeAgentSessionID)
             return connection
         }
 
-        func invoke(using connection: RoutedConnection) async throws -> (content: [MCP.Tool.Content], isError: Bool?) {
+        func invoke(using connection: RoutedConnection, responseType: String = "clarify") async throws -> (content: [MCP.Tool.Content], isError: Bool?) {
             defer { runSettlementCount += 1 }
             return try await connection.client.callTool(name: "context_builder", arguments: [
-                "instructions": .string("SENSITIVE_DISCOVERY_PROMPT"), "response_type": .string("clarify"), "_rawJSON": .bool(true)
+                "instructions": .string("SENSITIVE_DISCOVERY_PROMPT"), "response_type": .string(responseType), "_rawJSON": .bool(true)
             ])
         }
 
@@ -336,8 +352,10 @@ import XCTest
 
         func promotedSnapshot(for connection: RoutedConnection) throws -> MCPServerViewModel.TabContextSnapshot {
             try window.mcpServer.resolveTabContextSnapshot(
+                route: window.mcpServer.routeResources,
                 from: .init(connectionID: connection.connectionID, clientName: nil, windowID: window.windowID),
-                toolName: "read_file", startMirroring: false
+                toolName: "read_file",
+                startMirroring: false
             ).snapshot
         }
 
@@ -457,6 +475,11 @@ import XCTest
         }
 
         private func shutdown() async {
+            // Detach the one-shot post-root-capture hook before opening gates or joining owned
+            // work, so no late file request can enter it. `window` is absent on setup failure.
+            if let window {
+                window.workspaceManager.setWorkspaceRootCatalogDidCaptureRootsHandlerForTesting(nil)
+            }
             fixture.releaseAllGates()
             if let window {
                 if let active = vm.activeRunIDForTesting(tabID: tabID) { notePendingTeardown(runID: active) }
@@ -480,7 +503,7 @@ import XCTest
                 }
                 for parent in parentRuns {
                     await parent.lease.cancelAndCleanup()
-                    window.mcpServer.removeTabContext(forConnectionID: nil, clientName: parent.clientName, windowID: window.windowID, runID: parent.runID)
+                    window.mcpServer.removeTabContext(route: window.mcpServer.routeResources, forConnectionID: nil, clientName: parent.clientName, windowID: window.windowID, runID: parent.runID)
                 }
                 for connection in connections {
                     await connection.cleanup()

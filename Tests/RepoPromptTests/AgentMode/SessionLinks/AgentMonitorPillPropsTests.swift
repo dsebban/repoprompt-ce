@@ -1,11 +1,28 @@
 import Foundation
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
+import RepoPromptSettingsCore
 import XCTest
 
 /// Monitor pill rendering contract: directional row labels, accessibility text, status mapping, and
 /// endpoint-relative revocation notices.
 final class AgentMonitorPillPropsTests: XCTestCase {
+    func testPeriodicWakeOptionsPreserveMinuteChoicesAndLabelHours() {
+        let seconds = [600, 1800, 3600, 7200, 10800, 21600, 43200, 86400]
+        XCTAssertEqual(AgentSessionLinkPeriodicWakeInterval.optionsSeconds, seconds)
+        XCTAssertEqual(AgentSessionLinkPeriodicWakeInterval.defaultSeconds, 1800)
+        XCTAssertEqual(AgentSessionLinkPeriodicWakeInterval.maximumSeconds, 86400)
+        XCTAssertEqual(seconds.map { AgentSessionLinkPeriodicWakeInterval.normalized($0) }, seconds)
+        XCTAssertEqual(
+            seconds.map { AgentMonitorPeriodicWakeCopy.optionLabel(seconds: $0) },
+            ["10 min", "30 min", "1h", "2h", "3h", "6h", "12h", "24h"]
+        )
+        XCTAssertEqual(
+            [3600, 7200, 21600].map { AgentMonitorPeriodicWakeCopy.optionLabel(seconds: $0) },
+            ["1h", "2h", "6h"]
+        )
+    }
+
     private let targetID = UUID(uuidString: "8B910000-0000-0000-0000-00000000E572")!
     private let observerID = UUID(uuidString: "04CF0000-0000-0000-0000-000000771A00")!
 
@@ -35,6 +52,68 @@ final class AgentMonitorPillPropsTests: XCTestCase {
             autoWakeSnooze: autoWakeSnooze,
             isAutoWakeEffectivelySelected: isAutoWakeEffectivelySelected
         )
+    }
+
+    func testOverseerEnableRebindRetiresOldFailureAndBusyState() throws {
+        let original = AgentSessionLinkIdentityTestSupport.endpoint(sessionID: observerID)
+        let rebound = AgentSessionLinkIdentityTestSupport.endpoint(sessionID: observerID, transitionGeneration: 2)
+        XCTAssertNotEqual(original, rebound, "same session ID can have a new exact incarnation")
+        var state = AgentMonitorOverseerEnableState()
+        let request = try XCTUnwrap(state.begin(for: original))
+        XCTAssertTrue(state.isBusy(for: original))
+        XCTAssertNil(state.begin(for: original), "duplicate requests remain disabled")
+        XCTAssertFalse(state.isBusy(for: rebound), "rendering hides retired state even before onChange")
+
+        state.rebind(to: rebound)
+        XCTAssertNil(state.request)
+        state.complete(request, enabled: false)
+        XCTAssertEqual(state.endpoint, rebound)
+        XCTAssertNil(state.request)
+        XCTAssertFalse(state.isBusy(for: rebound))
+        XCTAssertNil(state.failure(for: rebound))
+        XCTAssertNil(state.failureMessage, "old failure cannot stamp the rebound presentation owner")
+    }
+
+    func testOverseerEnableOldCompletionCannotClearNewerRequest() throws {
+        let original = AgentSessionLinkIdentityTestSupport.endpoint(sessionID: observerID)
+        let other = AgentSessionLinkIdentityTestSupport.endpoint(sessionID: targetID)
+        for oldEnabled in [false, true] {
+            var state = AgentMonitorOverseerEnableState()
+            let retired = try XCTUnwrap(state.begin(for: original))
+            state.rebind(to: other)
+            state.rebind(to: original)
+            let current = try XCTUnwrap(state.begin(for: original))
+            XCTAssertNotEqual(retired.token, current.token)
+            let busy = state
+            state.complete(retired, enabled: oldEnabled)
+            XCTAssertEqual(state, busy, "endpoint equality alone cannot retire an older request")
+            XCTAssertTrue(state.isBusy(for: original))
+            state.complete(current, enabled: false)
+            XCTAssertFalse(state.isBusy(for: original))
+            XCTAssertTrue(try XCTUnwrap(state.failure(for: original)).contains("agent_session_link"))
+            let failed = state
+            state.complete(retired, enabled: true)
+            XCTAssertEqual(state, failed, "old success cannot clear newer feedback")
+        }
+    }
+
+    func testOverseerEnableCurrentCompletionAndRebindResetFeedback() throws {
+        let endpoint = AgentSessionLinkIdentityTestSupport.endpoint(sessionID: observerID)
+        var state = AgentMonitorOverseerEnableState()
+        let failed = try XCTUnwrap(state.begin(for: endpoint))
+        state.complete(failed, enabled: false)
+        XCTAssertNotNil(state.failure(for: endpoint))
+        let retry = try XCTUnwrap(state.begin(for: endpoint))
+        XCTAssertNil(state.failure(for: endpoint))
+        state.complete(retry, enabled: true)
+        XCTAssertFalse(state.isBusy(for: endpoint))
+        XCTAssertNil(state.failure(for: endpoint))
+        let next = try XCTUnwrap(state.begin(for: endpoint))
+        state.complete(next, enabled: false)
+        state.rebind(to: nil)
+        XCTAssertNil(state.endpoint)
+        XCTAssertNil(state.request)
+        XCTAssertNil(state.failureMessage)
     }
 
     // MARK: - Fixed reference clock
@@ -98,7 +177,6 @@ final class AgentMonitorPillPropsTests: XCTestCase {
     }
 
     private func makeProps(
-        sidebarOversightMenu: AgentSidebarOversightMenuProps? = nil,
         outbound: [AgentMonitorPillProps.Outbound] = [],
         inbound: [AgentMonitorPillProps.Inbound] = [],
         notices: [AgentMonitorPillProps.Notice] = [],
@@ -108,7 +186,6 @@ final class AgentMonitorPillPropsTests: XCTestCase {
     ) -> AgentMonitorPillProps {
         AgentMonitorPillProps(
             sessionID: observerID,
-            sidebarOversightMenu: sidebarOversightMenu,
             outbound: outbound,
             inbound: inbound,
             recentNotices: notices,
@@ -480,14 +557,7 @@ final class AgentMonitorPillPropsTests: XCTestCase {
         // Only eligibility is recomputed; link membership, unread, and notices stay authority-owned.
         // A copy helper that dropped unread would silently clear a signal the user has not acknowledged.
         let notice = AgentMonitorPillProps.Notice(linkID: UUID(), generation: 3, message: "ended")
-        let menu = AgentSidebarOversightMenuProps(
-            targetEndpoint: AgentSessionLinkIdentityTestSupport.endpoint(sessionID: observerID),
-            targetSessionID: observerID,
-            targetDisplayName: "Planning",
-            observerOptions: []
-        )
         let published = makeProps(
-            sidebarOversightMenu: menu,
             outbound: [outbound(status: .running, hasUnreadActivity: true)],
             inbound: [inbound()],
             notices: [notice],
@@ -506,7 +576,6 @@ final class AgentMonitorPillPropsTests: XCTestCase {
         XCTAssertTrue(overlaid.outbound.allSatisfy(\.hasUnreadActivity))
         XCTAssertEqual(overlaid.inbound, published.inbound)
         XCTAssertEqual(overlaid.recentNotices, published.recentNotices)
-        XCTAssertEqual(overlaid.sidebarOversightMenu, menu)
         XCTAssertNil(overlaid.canAddReason)
         XCTAssertTrue(
             overlaid.autoWakeOnUpdatesEnabled,
@@ -521,75 +590,27 @@ final class AgentMonitorPillPropsTests: XCTestCase {
         XCTAssertEqual(withPersistence.outbound, published.outbound)
         XCTAssertEqual(withPersistence.inbound, published.inbound)
         XCTAssertEqual(withPersistence.recentNotices, published.recentNotices)
-        XCTAssertEqual(withPersistence.sidebarOversightMenu, menu)
         XCTAssertTrue(withPersistence.autoWakeOnUpdatesEnabled)
         XCTAssertEqual(withPersistence.autoWakeTargetSessionIDs, [targetID])
         XCTAssertTrue(published.withCanAddReason("changed").autoWakeOnUpdatesEnabled)
         XCTAssertEqual(published.withCanAddReason("changed").autoWakeTargetSessionIDs, [targetID])
-        XCTAssertEqual(published.withCanAddReason("changed").sidebarOversightMenu, menu)
     }
 
-    /// The switch is the only place the user learns what Auto-wake does, so its copy has to carry the
-    /// whole contract — and in particular the halves that are easy to assume wrongly: updates arrive
-    /// either way, a busy agent is never interrupted, follow-up turns *can* continue, and exact
-    /// purposeful attention bypasses routine selection and its lane's snooze without mutating them.
-    ///
-    /// That last one used to read "automatic turns never chain", which was a transport guarantee that
-    /// no longer exists. A follow-up turn may act on the user's standing instruction and produce
-    /// activity that is itself an update, and two sessions the user explicitly pointed at each other
-    /// can keep waking one another. A bounded-sounding promise beside unbounded behaviour is worse
-    /// than no promise, so the copy states the outcome and names each path's actual controls.
     func testAutoWakeCopyStatesDeliveryAndPurposefulAttentionException() {
-        let tooltip = AgentMonitorAutoWakeCopy.tooltip
-        XCTAssertTrue(
-            tooltip.contains("always attached"),
-            "the user must learn that turning this off does not turn updates off"
+        XCTAssertEqual(
+            AgentMonitorAutoWakeCopy.tooltip,
+            "When on, updates from every lane can start a turn for this agent, no more often than the limit "
+                + "below. When off, only lanes you select individually can; other updates wait for its next turn. "
+                + "A lane that asks for attention or waits for your input wakes it either way."
         )
-        XCTAssertTrue(tooltip.contains("one follow-up turn"))
-        XCTAssertTrue(tooltip.contains("already-accepted work first"))
-        XCTAssertFalse(
-            tooltip.contains("never chain"),
-            "the anti-chain guarantee was deleted from the transport; the copy must not still promise it"
+        XCTAssertEqual(
+            AgentMonitorAutoWakeCopy.accessibilityHint,
+            "Lets updates from every lane start turns for this agent; when off, only individually selected lanes "
+                + "can. Attention requests and lanes waiting for your input wake it either way."
         )
-        XCTAssertTrue(
-            tooltip.contains("follow-ups can continue"),
-            "a chain is now a real outcome of turning this on, so the control has to say so"
-        )
-        XCTAssertTrue(
-            tooltip.contains("oversee each other can keep waking"),
-            "reciprocal grants are the case a user is most likely to create by accident"
-        )
-        XCTAssertTrue(tooltip.contains("one oversight link can sustain a feedback loop"))
-        XCTAssertTrue(tooltip.contains("explicit attention request"))
-        XCTAssertTrue(tooltip.contains("can bypass this master switch"))
-        XCTAssertTrue(tooltip.contains("its own lane toggle"))
-        XCTAssertTrue(tooltip.contains("status Auto-wake snooze without changing any of them"))
-        XCTAssertTrue(tooltip.contains("Admission for routine status and overflow remains governed by selection and snooze"))
-        XCTAssertTrue(tooltip.contains("To stop those routine wakes"))
-        XCTAssertTrue(tooltip.contains("To prevent purposeful attention from that link"))
-        XCTAssertTrue(tooltip.contains("unlink it"))
-        XCTAssertTrue(tooltip.contains("revocation and all other safety and admission gates still apply"))
-        XCTAssertFalse(tooltip.contains("can bypass only that snooze"))
-        XCTAssertFalse(tooltip.contains("selected, either by this master switch or by its own lane toggle"))
-        XCTAssertTrue(
-            tooltip.contains("this session"),
-            "the scope is the observer session, not a link and not a global preference"
-        )
-        XCTAssertTrue(
-            tooltip.contains("Off by default"),
-            "the default has to be visible where the control is"
-        )
-        let accessibilityHint = AgentMonitorAutoWakeCopy.accessibilityHint
-        XCTAssertTrue(
-            accessibilityHint.contains("either way"),
-            "VoiceOver users must get the same contract, not just the label"
-        )
-        XCTAssertTrue(accessibilityHint.contains("Explicit attention requests"))
-        XCTAssertTrue(accessibilityHint.contains("can bypass this master switch"))
-        XCTAssertTrue(accessibilityHint.contains("their lane toggle"))
-        XCTAssertTrue(accessibilityHint.contains("their exact lane’s snooze without changing them"))
-        XCTAssertTrue(accessibilityHint.contains("Unlink revokes attention"))
-        XCTAssertTrue(accessibilityHint.contains("all other safety and admission gates still apply"))
+        XCTAssertEqual(AgentMonitorAutoWakeCopy.label, "Auto-wake on overseen lane updates")
+        XCTAssertEqual(AgentMonitorRoutineWakeCopy.noDelayLabel, "No delay")
+        XCTAssertEqual(AgentMonitorPeriodicWakeCopy.label, "Wake after being idle for:")
     }
 
     func testOverlayStillDisablesAddWhenLiveStateSaysSo() {
@@ -634,8 +655,74 @@ final class AgentMonitorPillPropsTests: XCTestCase {
             roleAllowsOutboundMonitoring: true
         )
         XCTAssertEqual(fresh.sessionID, observerID)
+        XCTAssertNil(fresh.endpoint)
         XCTAssertTrue(fresh.outbound.isEmpty)
         XCTAssertEqual(fresh.canAddReason, "Load this thread before adding sessions to oversee.")
+    }
+
+    func testReadyLinklessFallbackPreservesCurrentEndpointWithoutGrantingOversight() {
+        let endpoint = AgentSessionLinkIdentityTestSupport.endpoint(sessionID: observerID)
+        let props = AgentModeViewModel.monitorPillProps(
+            sessionID: observerID,
+            published: nil,
+            currentEndpoint: endpoint,
+            eligibility: eligibility(),
+            roleAllowsOutboundMonitoring: true
+        )
+        XCTAssertEqual(props.endpoint, endpoint)
+        XCTAssertTrue(props.canAdd)
+        XCTAssertTrue(props.outbound.isEmpty)
+        XCTAssertTrue(props.inbound.isEmpty)
+        XCTAssertTrue(props.recentNotices.isEmpty)
+        XCTAssertFalse(props.isOverseer)
+    }
+
+    @MainActor
+    func testCurrentLinklessPropsRetainEndpointAndRejectCapturedEndpointAfterRebind() throws {
+        GlobalSettingsStore.installApplicationModelIdentityPolicy()
+        let viewModel = AgentModeViewModel(
+            testWindowID: 27199,
+            testWorkspacePath: FileManager.default.temporaryDirectory.path,
+            shouldManageCodexTooling: false,
+            codexControllerFactory: { _, _, _, _, _, _ in fatalError("No provider dispatch expected") }
+        )
+        let tabID = UUID()
+        let workspace = AgentSessionLinkEndpointTestSupport.installWorkspace(
+            on: viewModel, tabID: tabID, name: "First oversight link"
+        )
+        defer { withExtendedLifetime(workspace) {} }
+        let session = viewModel.session(for: tabID)
+        session.selectedAgent = .codexExec
+        session.hasLoadedPersistedState = true
+        // This presentation test starts with restored content, not an unfinished first-save claim.
+        _ = try XCTUnwrap(viewModel.test_installPersistentSessionBinding(
+            sessionID: UUID(), on: session, updateWorkspaceMetadata: true
+        ))
+        session.recordRestorationAuthoritative(.persistedPayloadApplied)
+        XCTAssertTrue(session.permitsBoundOperationAndSave)
+        let endpoint = try AgentSessionLinkEndpointTestSupport.endpoint(viewModel, tabID: tabID)
+        // Capture the props an open popover would retain, before any link publication exists.
+        let captured = viewModel.currentMonitorPillProps()
+        XCTAssertEqual(captured.endpoint, endpoint)
+        XCTAssertTrue(captured.canAdd)
+        XCTAssertTrue(captured.outbound.isEmpty)
+        XCTAssertTrue(captured.inbound.isEmpty)
+        XCTAssertFalse(captured.isOverseer)
+
+        let generation = session.beginPersistentBindingTransition()
+        XCTAssertNil(viewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: tabID))
+        session.finishPersistentBindingTransition(generation: generation)
+        let rebound = try AgentSessionLinkEndpointTestSupport.endpoint(viewModel, tabID: tabID)
+        XCTAssertNotEqual(endpoint, rebound)
+        XCTAssertEqual(viewModel.currentMonitorPillProps().endpoint, rebound)
+        let originalAutoWake = session.oversight.autoWakeOnUpdates
+        XCTAssertFalse(try viewModel.agentSessionLinkSetAutoWakeOnUpdatesEnabled(
+            !originalAutoWake, for: XCTUnwrap(captured.endpoint)
+        ))
+        XCTAssertEqual(session.oversight.autoWakeOnUpdates, originalAutoWake)
+        // The current incarnation is still addressable: stale rejection is not a blanket refusal.
+        XCTAssertTrue(viewModel.agentSessionLinkSetAutoWakeOnUpdatesEnabled(originalAutoWake, for: rebound))
+        XCTAssertEqual(session.oversight.autoWakeOnUpdates, originalAutoWake)
     }
 
     func testWithCanAddReasonIsIdentityPreservingWhenUnchanged() {
@@ -1138,39 +1225,16 @@ final class AgentMonitorPillPropsTests: XCTestCase {
         XCTAssertFalse(tomorrow.contains("today"))
     }
 
-    /// The visible label and both assistive/help surfaces must scope Snooze to routine admission. The
-    /// exact attention exception and unchanged-selection rule are repeated in both places because
-    /// hover help is unavailable to a VoiceOver-only user.
-    func testSnoozeCopyScopesRoutineAdmissionAndNamesPurposefulAttentionException() {
+    func testSnoozeCopyNamesAttentionAndWaiting() {
         XCTAssertEqual(AgentMonitorAutoWakeSnoozeCopy.menuLabel, "Snooze status Auto-wake…")
-
-        for copy in [
+        XCTAssertEqual(
             AgentMonitorAutoWakeSnoozeCopy.menuTooltip,
-            AgentMonitorAutoWakeSnoozeCopy.accessibilityHint
-        ] {
-            XCTAssertTrue(copy.contains("routine status and overflow"))
-            XCTAssertTrue(copy.contains("explicit attention request"))
-            XCTAssertTrue(copy.contains("can bypass this snooze"))
-            XCTAssertTrue(copy.contains("master switch"))
-            XCTAssertTrue(copy.contains("lane’s toggle"))
-            XCTAssertTrue(copy.contains("without changing"))
-            XCTAssertTrue(copy.contains("selection and snooze"))
-            XCTAssertTrue(copy.lowercased().contains("unlink"))
-            XCTAssertFalse(copy.contains("can bypass only this snooze"))
-            XCTAssertFalse(copy.contains("selected by the master switch or its own lane toggle"))
-        }
-        XCTAssertTrue(
-            AgentMonitorAutoWakeSnoozeCopy.accessibilityHint
-                .contains("Unlink prevents further attention from this link")
+            "Stops this lane’s updates from starting turns for a while. They still join this agent’s next turn, "
+                + "and an attention request still wakes it."
         )
-        XCTAssertTrue(
-            AgentMonitorAutoWakeSnoozeCopy.accessibilityHint
-                .contains("all other safety and admission gates still apply")
-        )
-
-        XCTAssertFalse(
-            AgentMonitorAutoWakeSnoozeCopy.menuTooltip
-                .contains("Stops this session’s updates from starting")
+        XCTAssertEqual(
+            AgentMonitorAutoWakeSnoozeCopy.accessibilityHint,
+            "Pauses turns started by this lane’s updates. An attention request still wakes this agent."
         )
     }
 
@@ -1185,7 +1249,7 @@ final class AgentMonitorPillPropsTests: XCTestCase {
             fresh.snoozeActionLabel(seconds: 600, now: now),
             "Snooze status Auto-wake for Build API for 10 minutes"
         )
-        XCTAssertEqual(fresh.snoozeOptionLabel(seconds: 1200, now: now), "Snooze for 20 minutes")
+        XCTAssertEqual(fresh.snoozeOptionLabel(seconds: 3600, now: now), "Snooze for 1h")
 
         let active = outbound(
             autoWakeSnooze: snooze(minutesFromNow: 9, now: now),
@@ -1194,12 +1258,16 @@ final class AgentMonitorPillPropsTests: XCTestCase {
         // `at least`, because the server keeps the later of the two deadlines rather than replacing
         // the current one.
         XCTAssertEqual(
-            active.snoozeOptionLabel(seconds: 1200, now: now),
-            "Extend to at least 20 minutes from now"
+            active.snoozeOptionLabel(seconds: 3600, now: now),
+            "Extend to at least 1h from now"
         )
         XCTAssertEqual(
-            active.snoozeActionLabel(seconds: 1200, now: now),
-            "Extend status Auto-wake snooze for Build API to at least 20 minutes from now"
+            active.snoozeActionLabel(seconds: 3600, now: now),
+            "Extend status Auto-wake snooze for Build API to at least 1 hour from now"
+        )
+        XCTAssertEqual(
+            active.snoozeActionLabel(seconds: 86400, now: now),
+            "Extend status Auto-wake snooze for Build API to at least 24 hours from now"
         )
     }
 
@@ -1209,20 +1277,20 @@ final class AgentMonitorPillPropsTests: XCTestCase {
         let now = moment(hour: 16, minute: 11)
         XCTAssertEqual(
             outbound(isAutoWakeEffectivelySelected: true).availableSnoozeDurationSeconds(now: now),
-            [600, 1200, 2400, 3600]
+            [600, 1200, 1800, 2400, 3600, 7200, 10800, 21600, 43200, 86400]
         )
-        // 25 minutes left: ten and twenty would not move it, forty and sixty would.
+        // At 25 minutes, the ten- and twenty-minute choices cannot extend the deadline.
         XCTAssertEqual(
             outbound(
                 autoWakeSnooze: snooze(minutesFromNow: 25, now: now),
                 isAutoWakeEffectivelySelected: true
             ).availableSnoozeDurationSeconds(now: now),
-            [2400, 3600]
+            [1800, 2400, 3600, 7200, 10800, 21600, 43200, 86400]
         )
         // At the cap nothing can move it further, so the menu offers nothing at all.
         XCTAssertTrue(
             outbound(
-                autoWakeSnooze: snooze(minutesFromNow: 60, now: now),
+                autoWakeSnooze: snooze(minutesFromNow: 1440, now: now),
                 isAutoWakeEffectivelySelected: true
             ).availableSnoozeDurationSeconds(now: now).isEmpty
         )
@@ -1240,9 +1308,7 @@ final class AgentMonitorPillPropsTests: XCTestCase {
     func testRowFeedbackSeparatesTheTooLateNoticeFromRealFailures() {
         XCTAssertEqual(
             AgentMonitorAutoWakeSnoozeCopy.currentDispatchAlreadyStarted,
-            "Current Auto-wake already started. This snooze applies only to later routine status "
-                + "and overflow wakes; explicit attention requests can bypass this snooze and "
-                + "routine selection without changing either."
+            "A turn has already started, so the snooze applies to later updates. An attention request still wakes this agent."
         )
         let notice = AgentMonitorRowFeedback.notice(
             AgentMonitorAutoWakeSnoozeCopy.currentDispatchAlreadyStarted
@@ -1538,12 +1604,13 @@ final class AgentMonitorPillPropsTests: XCTestCase {
     func testRoutineWakeIntervalNormalizesToApprovedOptions() {
         XCTAssertEqual(
             AgentSessionLinkRoutineWakeInterval.optionsSeconds,
-            [60, 300, 600, 900, 1800, 3600, 10800]
+            [60, 180, 300, 600, 900, 1800, 3600, 10800]
         )
         XCTAssertEqual(AgentSessionLinkRoutineWakeInterval.defaultSeconds, 300)
         XCTAssertEqual(AgentSessionLinkRoutineWakeInterval.normalized(0), 60)
         XCTAssertEqual(AgentSessionLinkRoutineWakeInterval.normalized(-90), 60)
-        XCTAssertEqual(AgentSessionLinkRoutineWakeInterval.normalized(61), 300)
+        XCTAssertEqual(AgentSessionLinkRoutineWakeInterval.normalized(61), 180)
+        XCTAssertEqual(AgentSessionLinkRoutineWakeInterval.normalized(180), 180)
         XCTAssertEqual(AgentSessionLinkRoutineWakeInterval.normalized(300), 300)
         XCTAssertEqual(AgentSessionLinkRoutineWakeInterval.normalized(700), 900)
         XCTAssertEqual(AgentSessionLinkRoutineWakeInterval.normalized(1801), 3600)
@@ -1552,6 +1619,7 @@ final class AgentMonitorPillPropsTests: XCTestCase {
         XCTAssertEqual(AgentSessionLinkRoutineWakeInterval.normalized(10800), 10800)
         XCTAssertEqual(AgentSessionLinkRoutineWakeInterval.normalized(Int.max), 10800)
         XCTAssertEqual(AgentMonitorRoutineWakeCopy.optionLabel(seconds: 60), "1 min")
+        XCTAssertEqual(AgentMonitorRoutineWakeCopy.optionLabel(seconds: 180), "3 min")
         XCTAssertEqual(AgentMonitorRoutineWakeCopy.optionLabel(seconds: 1800), "30 min")
         XCTAssertEqual(AgentMonitorRoutineWakeCopy.optionLabel(seconds: 3600), "60 min")
         XCTAssertEqual(AgentMonitorRoutineWakeCopy.optionLabel(seconds: 10800), "180 min")
@@ -1562,7 +1630,6 @@ final class AgentMonitorPillPropsTests: XCTestCase {
     func testObserverPreferencesSurvivePropsCopies() {
         let props = AgentMonitorPillProps(
             sessionID: observerID,
-            sidebarOversightMenu: nil,
             outbound: [],
             inbound: [],
             recentNotices: [],
