@@ -1,5 +1,6 @@
 import MCP
 import RepoPromptACPProviders
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
@@ -87,6 +88,7 @@ final class ACPToolObservationCorrelationTests: XCTestCase {
             OracleLaneResult(laneIndex: 0, chatID: "primary", providerID: nil, modelID: "primary-model", status: .completed, response: "87"),
             OracleLaneResult(laneIndex: 1, chatID: "sibling", providerID: nil, modelID: "sibling-model", status: .cancelled, error: .init(code: "cancelled", message: "Owner cancelled"))
         ])
+        XCTAssertNil(session.runID, "Settlement must use the captured writer and terminal run attempt")
         let failedPayload = session.items.first?.toolResultJSON
         try callbacks.settled(OracleGroupResult(groupID: OracleGroupID(rawValue: UUID()), status: result.status, oracleResults: result.oracleResults), turn, nil)
         XCTAssertEqual(session.items.first?.toolResultJSON, failedPayload, "Wrong group has no row authority")
@@ -314,10 +316,22 @@ final class ACPToolObservationCorrelationTests: XCTestCase {
         XCTAssertTrue(session.items.allSatisfy { AgentTranscriptToolNormalizer.toolExecution(for: $0)?.status == .success })
     }
 
-    private func fixture(toolTrackingHooks: AgentToolTrackingHooks = .noOp) -> (AgentSessionLinkRunnerHarness, AgentTabSession, ACPIntegratedAgentModeRunner) {
+    func testOnlyAntigravityQualifiesNativeMCPCallsAndUpdates() throws {
+        let name = "mcp_RepoPromptCE_read_file"
+        for update in ["tool_call", "tool_call_update"] {
+            let payload = ["sessionUpdate": update, "toolCallId": "native", "toolName": name, "status": "completed"]
+            for provider in [ACPProviderID.antigravity, .devin] {
+                let events = ACPDefaultSessionUpdateNormalizer.normalize(payload, providerID: provider)
+                guard case let .stream(result) = try XCTUnwrap(events.first) else { return XCTFail("Expected a tool event") }
+                XCTAssertEqual(result.toolName, provider == .antigravity ? "mcp__RepoPromptCE__read_file" : name)
+            }
+        }
+    }
+
+    private func fixture(toolTrackingHooks: AgentToolTrackingHooks = .noOp, agent: AgentProviderKind = .devin) -> (AgentSessionLinkRunnerHarness, AgentTabSession, ACPIntegratedAgentModeRunner) {
         let harness = AgentSessionLinkRunnerHarness(headlessProviderFactory: { _, _ in AgentSessionLinkCapturingHeadlessProvider() })
         let runner = ACPIntegratedAgentModeRunner(hooks: harness.hooks, terminalCommitBarrier: AgentRunTerminalCommitBarrier(), toolTrackingHooks: toolTrackingHooks)
-        return (harness, harness.makeSession(agent: .devin), runner)
+        return (harness, harness.makeSession(agent: agent), runner)
     }
 
     private func deliver(_ id: String, status: String, input: [String: Any]? = nil, output: Any? = nil, title: String? = nil, runner: ACPIntegratedAgentModeRunner, session: AgentTabSession) throws {
@@ -547,7 +561,7 @@ final class ACPIntegratedAgentModeRunnerExecutionTests: XCTestCase {
             await barrier.awaitTerminalTeardown(for: finishedOwner, lifecycle: session.runLifecycle)
             let refused = cancelDuringProof || refuseRelease
             XCTAssertEqual(releases, refuseRelease ? 1 : 0)
-            XCTAssertEqual(harness.physicalNotAttemptedCount, cancelDuringProof ? 1 : 0)
+            XCTAssertEqual(harness.physicalNotAttemptedCount, refused ? 1 : 0)
             XCTAssertEqual(consumers, refused ? 0 : 1)
             XCTAssertEqual(session.runState, refused ? .cancelled : .completed)
             if refused {
@@ -792,6 +806,17 @@ final class ACPIntegratedAgentModeRunnerExecutionTests: XCTestCase {
             let session = try harness.makeBoundSession(agent: .antigravity)
             let origin = try harness.startCommand(for: session)
             let scope = origin.writer.scope
+            // A save requested before bootstrap can fire while this test replaces the
+            // writer. Hold only that timer. New save requests still advance the generation.
+            let autosave = TestReleaseFence(name: "ordinary save during ACP bootstrap")
+            scope.persistence.debounce = {
+                await autosave.enterAndWait()
+                try Task.checkCancellation()
+            }
+            defer {
+                session.saveDebounceTask?.cancel()
+                autosave.release()
+            }
             harness.pendingHandoffSendOutcome = { session, sent in scope.handoff.recordSendOutcome(for: session, didSend: sent) }
             session.pendingHandoff.payload = "unsent handoff"
             session.pendingHandoff.isStagedForSend = true
@@ -917,7 +942,7 @@ final class ACPIntegratedAgentModeRunnerExecutionTests: XCTestCase {
                     XCTAssertEqual(session.activeRunOwnership, owner)
                     XCTAssertEqual(session.providerSessionID, identity)
                     XCTAssertEqual(session.isDirty, dirty)
-                    XCTAssertEqual(session.saveRequestGeneration, saves)
+                    XCTAssertEqual(session.saveRequestGeneration, saves, "boundary=\(boundary), drift=\(drift)")
                     XCTAssertNil(session.lastTerminalCommitRevision)
                     XCTAssertEqual(session.acpController === controller, drift != .detached)
                     XCTAssertEqual(counters.cleared, 0)
@@ -941,7 +966,6 @@ final class ACPIntegratedAgentModeRunnerExecutionTests: XCTestCase {
             }
             if let lease { await lease.cancelAndCleanup() }
             await controller.shutdown()
-            session.saveDebounceTask?.cancel()
         }
     }
 
@@ -1176,6 +1200,131 @@ final class ACPIntegratedAgentModeRunnerExecutionTests: XCTestCase {
         XCTAssertEqual(session.selfCompactState.active?.phase, .parked)
         await controller.shutdown()
         session.saveDebounceTask?.cancel()
+    }
+
+    func testAntigravityAcknowledgedSuccessorSettlesReservedWakeMarkerWhenEarlierResponseIsMissing() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let script = try AgentSessionLinkACPServerScript.write(to: directory)
+        let promptLog = directory.appendingPathComponent("prompts.jsonl")
+        let provider = AgentSessionLinkCapturingACPProvider(
+            providerID: .antigravity, commandPath: script.path,
+            environment: ["ACP_OVERLAP_FIRST_PROMPT": "hold", "ACP_PROMPT_LOG": promptLog.path]
+        )
+        let harness = AgentSessionLinkRunnerHarness(
+            headlessProviderFactory: { _, _ in AgentSessionLinkCapturingHeadlessProvider() },
+            acpProviderFactory: { _, _ in provider }, workspacePath: directory.path
+        )
+        let session = try harness.makeBoundSession(agent: .antigravity)
+        let input = try await AgentSessionLinkTransportLocalInputFixture.install(on: harness.host, session: session)
+        harness.localInputFixture = input
+        addTeardownBlock { @MainActor in await input.cleanup() }
+        await input.correction("Wake update")
+        let snapshot = try XCTUnwrap(input.host.publishedPassiveNoticesByEndpoint[input.observer])
+        let wakeID = UUID()
+        session.oversight.pendingAutoWake = .init(
+            wakeID: wakeID, observerEndpoint: input.observer, queueEpoch: snapshot.queueEpoch,
+            queueRevision: snapshot.queueRevision, wakeFingerprint: snapshot.wakeEligibilityFingerprint,
+            admissionBasis: .routineStatusOrOverflow, attemptedFingerprint: nil,
+            physicalOutcome: .notAttempted, phase: .dispatching, task: nil
+        )
+        let command = try harness.startCommand(for: session)
+        await harness.composition.startRun(
+            tabID: session.tabID, session: session, origin: command,
+            initialUserMessage: "Wake", initialMessageForRun: "Wake", attachments: []
+        )
+        let controller = try XCTUnwrap(session.acpController)
+        addTeardownBlock { await controller.shutdown() }
+        let runTask = try XCTUnwrap(session.agentTask)
+        try await AsyncTestWait.waitUntil("First wake prompt reaches provider", timeout: 15) {
+            FileManager.default.fileExists(atPath: promptLog.path)
+        }
+        let key = try XCTUnwrap(session.oversight.pendingAutoWake?.acpMarkerPlacement?.placement.sequenceIndex)
+        XCTAssertFalse(session.liveItemIDs.contains(wakeID))
+        // Retire the pending slot so the user steer is ordinary, not another producer for the wake.
+        session.oversight.pendingAutoWake = nil
+        let sent = await harness.service.submitActiveACPPromptIfSupported(
+            session: session, messageForRun: "Acknowledge the steer", attachments: [], targetRunID: session.runID,
+            targetRunAttemptID: session.activeRunAttemptID, targetController: controller
+        )
+        await runTask.value
+        XCTAssertTrue(sent)
+        XCTAssertEqual(session.runState, .completed)
+        let accepted = harness.acceptedClaims.filter { $0.dispatchID.autoWakeID == wakeID }
+        XCTAssertEqual(accepted.count, 1)
+        XCTAssertNotNil(accepted.first?.passive)
+        let markers = session.items.filter { $0.id == wakeID }
+        XCTAssertEqual(markers.count, 1)
+        XCTAssertEqual(markers.first?.sequenceIndex, key)
+        try input.assertConsumed()
+        await controller.shutdown()
+        session.saveDebounceTask?.cancel()
+    }
+
+    func testAntigravitySteeringSettlesOriginalPromptInputFromItsDeliveryEvidence() async throws {
+        let scenarios: [(firstResponse: String, steerRejects: Bool, delivery: AgentSelfCompactSettlement.NoteDelivery, acceptances: Int)] = [
+            ("hold", false, .prepended, 2),
+            ("reject", false, .deliveryUnknown, 1),
+            ("hold", true, .deliveryUnknown, 0)
+        ]
+        for scenario in scenarios {
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let script = try AgentSessionLinkACPServerScript.write(to: directory)
+            let promptLog = directory.appendingPathComponent("prompts.jsonl")
+            let steer = "Acknowledge the steer"
+            let note = "Resume the previous work"
+            var environment = ["ACP_OVERLAP_FIRST_PROMPT": scenario.firstResponse, "ACP_PROMPT_LOG": promptLog.path]
+            if scenario.steerRejects { environment["ACP_FAIL_PROMPTS_CONTAINING"] = steer }
+            let provider = AgentSessionLinkCapturingACPProvider(providerID: .antigravity, commandPath: script.path, environment: environment)
+            let harness = AgentSessionLinkRunnerHarness(
+                headlessProviderFactory: { _, _ in AgentSessionLinkCapturingHeadlessProvider() },
+                acpProviderFactory: { _, _ in provider },
+                workspacePath: directory.path
+            )
+            let session = try harness.makeBoundSession(agent: .antigravity)
+            harness.publishInventory(revision: 1, targetCount: 1)
+            var state = AgentSelfCompactState()
+            _ = state.reserve(note: note, idempotencyKey: "overlapping-steer", maximumNoteUTF8Bytes: AgentSessionSelfCompactNotePolicy.fallbackMaximumUTF8Bytes)
+            state.active?.phase = .parked
+            state.active?.compactTurnSucceeded = true
+            session.selfCompactState = state
+
+            let command = try harness.startCommand(for: session)
+            await harness.composition.startRun(
+                tabID: session.tabID, session: session, origin: command,
+                initialUserMessage: "Start the work", initialMessageForRun: "Start the work", attachments: []
+            )
+            let controller = try XCTUnwrap(session.acpController)
+            addTeardownBlock { await controller.shutdown() }
+            let runTask = try XCTUnwrap(session.agentTask)
+            try await AsyncTestWait.waitUntil("first Antigravity prompt to reach the provider", timeout: 15) {
+                FileManager.default.fileExists(atPath: promptLog.path)
+            }
+            let steering = Task {
+                await harness.service.submitActiveACPPromptIfSupported(
+                    session: session, messageForRun: steer, attachments: [], targetRunID: session.runID,
+                    targetRunAttemptID: session.activeRunAttemptID, targetController: controller
+                )
+            }
+            try await AsyncTestWait.waitUntil("Antigravity steering to settle the run", timeout: 15) { !session.runState.isActive }
+            let sent = await steering.value
+            await runTask.value
+
+            let label = "first response=\(scenario.firstResponse), steer rejected=\(scenario.steerRejects)"
+            XCTAssertEqual(sent, !scenario.steerRejects, label)
+            XCTAssertEqual(session.runState, scenario.steerRejects ? .failed : .completed, label)
+            XCTAssertEqual(session.selfCompactState.latest?.noteDelivery, scenario.delivery, label)
+            XCTAssertEqual(harness.acceptedDispatchCount, scenario.acceptances, label)
+            XCTAssertEqual(provider.promptedMessages.count, 2, label)
+            XCTAssertTrue(provider.promptedMessages.first?.userMessage.contains(note) == true, label)
+            XCTAssertTrue(provider.promptedMessages.last?.userMessage.contains(steer) == true, label)
+            XCTAssertFalse(provider.promptedMessages.last?.userMessage.contains(note) == true, label)
+            await controller.shutdown()
+            session.saveDebounceTask?.cancel()
+        }
     }
 
     func testACPControllerShutdownConsumesOnlyItsOriginalRoutingRegistration() async throws {

@@ -210,7 +210,7 @@ final class AgentRepromptOperation {
         expectedDraftGeneration = generation
         presentation?.startsWithProviderCommand = Self.startsWithProviderCommand(text)
         publicationRevision &+= 1
-        store.draftUpdate = .init(operationID: id, tabID: sourceTabID, revision: publicationRevision, text: text)
+        store.draftPublications[sourceTabID] = .init(operationID: id, revision: publicationRevision)
     }
 
     /// Native editing takes ownership before a keystroke or marked text can race another chunk.
@@ -253,11 +253,6 @@ final class AgentRepromptOperation {
     func updateDraft(questionID: String, draft: AgentAskUserDraft) {
         guard validate(), phase == .clarifying else { return }
         pendingQuestions?.draftsByQuestionID[questionID] = draft
-    }
-
-    func setQuestionIndex(_ index: Int) {
-        guard validate(), let pending = pendingQuestions, pending.interaction.questions.indices.contains(index) else { return }
-        pendingQuestions?.currentQuestionIndex = index
     }
 
     func completeQuestions(skipAll: Bool = false) {

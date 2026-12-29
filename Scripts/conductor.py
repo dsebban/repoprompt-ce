@@ -100,6 +100,7 @@ BUILD_CACHE_MAX_BEHIND_COMMITS = 100
 BUILD_CACHE_HISTORY_SCAN_SECONDS = 3
 BUILD_CACHE_RETENTION_SECONDS = 14 * 24 * 60 * 60
 BUILD_CACHE_PUBLISH_THROTTLE_SECONDS = 60 * 60.0
+BUILD_CACHE_OVERSIZE_BACKOFF_SECONDS = 60 * 60.0
 BUILD_CACHE_CLONE_MIN_SECONDS = 60.0
 BUILD_CACHE_CLONE_MAX_SECONDS = 10 * 60.0
 BUILD_CACHE_CLONE_SECONDS_PER_ENTRY = 0.005
@@ -169,6 +170,9 @@ BUILD_CACHE_ENV_KEYS = (
     "ONLY_ACTIVE_ARCH",
     "OTHER_SWIFT_FLAGS",
     "REPOPROMPT_ENABLE_SENTRY",
+    "REPOPROMPT_REMOTE_NETWORKING_PATH",
+    "REPOPROMPT_IROH_LOCAL_ARTIFACT",
+    "REPOPROMPT_IROH_USE_LOCAL_ARTIFACT",
     "SDKROOT",
     "SWIFT_EXEC",
     "SWIFTFLAGS",
@@ -411,7 +415,10 @@ JOB_TIMING_MARKS = (
     "cachePublicationFinished",
     "finished",
 )
-TIMING_BUILD_COMPLETE_RE = re.compile(r"Build complete!\s*\((\d+(?:\.\d+)?)s\)")
+TIMING_BUILD_COMPLETE_RE = re.compile(
+    r"^Build(?: of product '[^']+')? complete!"
+    r"(?:\s*\(((?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?)(?:s| sec)\))?$"
+)
 TIMING_FIRST_TEST_RE = re.compile(r"^(?:Test Suite '.+' started\b|.{0,4}Test run started\b)")
 TIMING_COLD_RETRY_TEXT = "seeded build failed; removing the proven seeded .build and retrying cold once"
 # Optional per-job peak RSS (build-modularization P0.5, input to admission v2). Heavy-slot jobs
@@ -1445,6 +1452,7 @@ class BuildCacheManager:
         if (
             not self.eligible(operation, args)
             or self.env.get("REPOPROMPT_DEV_BUILD_CACHE_DISABLE") == "1"
+            or any(job_env.get(key) for key in OperationRegistry.REMOTE_NETWORKING_ENV_KEYS)
             or not (self.repo_root / "Package.swift").is_file()
         ):
             return None
@@ -1607,6 +1615,24 @@ class BuildCacheManager:
         except (IndexError, ValueError) as exc:
             raise ConductorError("invalid immutable build-cache disk-usage result") from exc
 
+    def _active_oversize_record(self, path: Path) -> Optional[Dict[str, Any]]:
+        # Call only under the key lock. The advisory is not seed metadata.
+        try:
+            record = read_storage_record(path)
+            timestamp = record.get("observedAt")
+            if not (
+                type(record.get("schemaVersion")) is int and record["schemaVersion"] == 1
+                and type(record.get("generation")) is int and record["generation"] >= 0
+                and type(record.get("limitBytes")) is int and record["limitBytes"] >= 0
+                and type(record.get("sizeBytes")) is int and record["sizeBytes"] > record["limitBytes"]
+                and type(timestamp) in (int, float)
+                and 0 <= self._clock() - timestamp < BUILD_CACHE_OVERSIZE_BACKOFF_SECONDS
+            ):
+                return None
+            return record
+        except (OSError, ValueError, OverflowError, RecursionError):
+            return None
+
     def publish(self, context: BuildCacheContext) -> Dict[str, Any]:
         if not context.snapshot.payload:
             return {"state": "publicationSkipped", "reason": "compatibility key unavailable"}
@@ -1634,6 +1660,12 @@ class BuildCacheManager:
                 and self._clock() - float(existing["publishedAt"]) < BUILD_CACHE_PUBLISH_THROTTLE_SECONDS
             ):
                 return {"state": "publicationSkipped", "reason": "publication throttled", "generation": generation}
+            limit = self._retention_limit_bytes()
+            advisory = key_dir / "oversize.json"
+            backoff = self._active_oversize_record(advisory)
+            if backoff is not None and backoff["generation"] == generation and backoff["limitBytes"] == limit:
+                return {"state": "publicationSkipped", "reason": "repeat oversized seed backoff",
+                        "generation": generation, "sizeBytes": backoff["sizeBytes"], "limitBytes": limit}
             next_generation = generation + 1
             temporary = key_dir / f"seed.tmp-{uuid.uuid4().hex}"
             previous = key_dir / f"seed.previous-{uuid.uuid4().hex}"
@@ -1648,8 +1680,15 @@ class BuildCacheManager:
                 self._sanitize_seed(temporary / ".build")
                 _atomic_write_json(temporary / ".generation.json", {"key": key, "generation": next_generation})
                 size = self._disk_usage_bytes(temporary / ".build")
-                if size > self._retention_limit_bytes():
-                    return {"state": "publicationSkipped", "reason": "seed exceeds cache budget", "sizeBytes": size}
+                if size > limit:
+                    with contextlib.suppress(OSError, ValueError):
+                        if _path_identity(advisory) is None or owned_storage_file(advisory) is not None:
+                            _atomic_write_json(advisory, {
+                                "schemaVersion": 1, "generation": generation, "limitBytes": limit,
+                                "sizeBytes": size, "observedAt": self._clock(),
+                            })
+                    return {"state": "publicationSkipped", "reason": "seed exceeds cache budget",
+                            "generation": generation, "sizeBytes": size, "limitBytes": limit}
                 source_head = self._source_head(self.repo_root)
                 meta = {
                     "schemaVersion": BUILD_CACHE_SCHEMA_VERSION,
@@ -1669,6 +1708,9 @@ class BuildCacheManager:
                 swapped = True
                 _atomic_write_json(key_dir / "meta.json", meta)
                 publication_committed = True
+                if owned_storage_file(advisory) is not None:
+                    with contextlib.suppress(OSError):
+                        advisory.unlink()
             except Exception:
                 if swapped:
                     if previous.exists():
@@ -1795,7 +1837,7 @@ class BuildCacheManager:
         result: Dict[str, Any] = {
             "storePath": str(self.cache_root), "limitBytes": limit, "remainingBytes": 0,
             "reclaimableBytes": 0, "reclaimedBytes": 0, "evictedKeys": [], "skippedKeys": 0,
-            "strandedTemporariesRemoved": 0,
+            "strandedTemporariesRemoved": 0, "oversizeRecordsReclaimable": 0, "oversizeRecordsRemoved": 0,
         }
         rows = []
         newest: Dict[str, Tuple[float, Path]] = {}
@@ -1804,6 +1846,12 @@ class BuildCacheManager:
         for child in (item for root in roots for item in root.iterdir()):
             if not HASHED_STORAGE_NAME.fullmatch(child.name) or not private_retention_directory(child):
                 continue
+            # No key lock is held by this loop; temp expiry and seed eviction
+            # acquire their own locks in separate scopes.
+            if child.parent == self.store_root and self._reclaim_oversize_record(child, dry_run=dry_run):
+                result["oversizeRecordsReclaimable"] += 1
+                if not dry_run:
+                    result["oversizeRecordsRemoved"] += 1
             seed = child / "seed"
             meta = read_storage_record(child / "meta.json")
             if meta.get("key") == child.name and meta.get("schemaVersion") == BUILD_CACHE_SCHEMA_VERSION:
@@ -1876,6 +1924,30 @@ class BuildCacheManager:
                 result["skippedKeys"] += 1
         result["remainingBytes"] = total
         return result
+
+    def _reclaim_oversize_record(self, key_dir: Path, *, dry_run: bool) -> bool:
+        path = key_dir / "oversize.json"
+        if owned_storage_file(path) is None:
+            return False
+        try:
+            with existing_storage_lock(key_dir.parent / "locks" / f"{key_dir.name}.lock"):
+                if not private_retention_directory(key_dir) or owned_storage_file(path) is None:
+                    return False
+                # Other daemons may have different budgets. Only publication
+                # compares the advisory's budget to its own limit.
+                backoff = self._active_oversize_record(path)
+                if backoff is not None:
+                    # A bounded sweep may not be able to read large compatibility
+                    # metadata. Only an absent file establishes generation zero.
+                    meta = key_dir / "meta.json"
+                    generation = 0 if _path_identity(meta) is None else read_storage_record(meta).get("generation")
+                    if type(generation) is not int or generation < 0 or generation == backoff["generation"]:
+                        return False
+                if not dry_run:
+                    path.unlink()
+                return True
+        except (OSError, ValueError, RecursionError):
+            return False
 
     def _expire_cache_temporaries(self, key_dir: Path) -> int:
         cutoff = self._clock() - STORAGE_SWEEP_INTERVAL
@@ -3751,15 +3823,16 @@ class Job:
         """
         if "firstTestStarted" in self.phase_marks:
             return
-        if "Build complete!" not in text and "started" not in text and "retrying cold" not in text:
+        if "complete!" not in text and "started" not in text and "retrying cold" not in text:
             return
         observed_at = now() if at is None else at
         for raw_line in text.splitlines():
-            line = XCTEST_ANSI_SGR_RE.sub("", raw_line).strip()
+            line = ANSI_RE.sub("", raw_line).strip()
             build = TIMING_BUILD_COMPLETE_RE.search(line)
             if build is not None:
                 self.phase_marks["buildCompleted"] = observed_at
-                self.build_reported_seconds = float(build.group(1))
+                duration = build.group(1)
+                self.build_reported_seconds = float(duration.replace(",", "")) if duration is not None else None
                 self.build_complete_count += 1
             elif TIMING_FIRST_TEST_RE.match(line):
                 self.mark_phase("firstTestStarted", observed_at)
@@ -3801,6 +3874,8 @@ class Job:
         publication = self.build_cache.get("publication")
         if isinstance(publication, dict) and "state" in publication:
             build_cache["publicationState"] = publication["state"]
+            if isinstance(publication.get("reason"), str):
+                build_cache["publicationReason"] = publication["reason"]
         return {
             "schemaVersion": JOB_TIMING_SCHEMA_VERSION,
             "ticket": self.ticket,
@@ -3982,6 +4057,11 @@ class OperationRegistry:
         "REPOPROMPT_SENTRY_UPLOAD_WAIT",
         "SENTRY_URL",
     ]
+    REMOTE_NETWORKING_ENV_KEYS = [
+        "REPOPROMPT_REMOTE_NETWORKING_PATH",
+        "REPOPROMPT_IROH_LOCAL_ARTIFACT",
+        "REPOPROMPT_IROH_USE_LOCAL_ARTIFACT",
+    ]
     PASSTHROUGH_ENV_KEYS = sorted(
         set(
             SIGNING_ENV_KEYS
@@ -3991,6 +4071,7 @@ class OperationRegistry:
             + TEST_ENV_KEYS
             + CONDUCTOR_ENV_KEYS
             + TELEMETRY_ENV_KEYS
+            + REMOTE_NETWORKING_ENV_KEYS
         )
     )
 
@@ -4083,8 +4164,12 @@ class OperationRegistry:
         if operation == "ci-build-tests":
             return [sys.executable, script("modularization_ci_build.py")], ["build"], cwd, env, effective_timeout
         if operation == "ci-shard":
-            return [sys.executable, script("ci_app_test_runner.py"), "--skip-build",
-                    "--shard-count", str(args["shardCount"]), "--shard-index", str(args["shardIndex"])], ["build"], cwd, env, effective_timeout
+            argv = [sys.executable, script("ci_app_test_runner.py"), "--skip-build",
+                    "--shard-count", str(args["shardCount"]), "--shard-index", str(args["shardIndex"])]
+            jobs = int(args.get("jobs", 1))
+            if jobs > 1:
+                argv.extend(["--jobs", str(jobs)])
+            return argv, ["build"], cwd, env, effective_timeout
         if operation == "test":
             argv = [sys.executable, script("ci_app_test_runner.py"), "--local"]
             measurement = measurement_build_args(self.repo_root, args)
@@ -9315,11 +9400,16 @@ def handle_real_operation(paths: Paths, operation: str, argv: List[str]) -> int:
         parser = argparse.ArgumentParser(prog="conductor ci-shard")
         parser.add_argument("--shard-count", type=int, required=True)
         parser.add_argument("--shard-index", type=int, required=True)
+        parser.add_argument("--jobs", type=int, default=1)
         ns = parser.parse_args(rest)
         if ns.shard_count < 1 or not 1 <= ns.shard_index <= ns.shard_count:
             raise ConductorError("ci-shard requires 1 <= --shard-index <= --shard-count")
+        if ns.jobs < 1:
+            raise ConductorError("ci-shard requires --jobs >= 1")
         args["shardCount"] = ns.shard_count
         args["shardIndex"] = ns.shard_index
+        if ns.jobs > 1:
+            args["jobs"] = ns.jobs
     elif operation == "swift-build":
         parser = argparse.ArgumentParser(prog="conductor swift-build")
         parser.add_argument("--product", required=True, choices=["RepoPrompt", "repoprompt-mcp", "all"])

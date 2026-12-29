@@ -18,7 +18,7 @@ REPOPROMPT_RUN_INTERACTIVE_MENU_TESTS=1 make dev-test FILTER=RepoPromptTests.Age
 This opt-in intentionally displays windows/menus and may steal focus. Do not set it
 in routine suite or CI environments. No production menu behavior is disabled.
 
-Use this guide for contributor-facing XCTest changes. Follow `AGENTS.md` for coordinated daemon use, style checks, and lifecycle approvals. Use `$rpce-test-quality` when deciding whether coverage is worth adding, retaining, consolidating, or removing.
+Use this guide for contributor-facing XCTest changes. Follow `AGENTS.md` for coordinated daemon use, style checks, and narrowest-first validation. Use `$rpce-test-quality` when deciding whether coverage is worth adding, retaining, consolidating, or removing.
 
 ## Agent session fixture retirement (M9.4 phase 0)
 
@@ -90,11 +90,10 @@ the configured Swift toolchain is still required. It does not resolve Swift pack
 the app, install tools, or claim complete validation. Untracked-file whitespace and
 secret scans are not covered; mandatory commit/push preflight still applies.
 
-Then choose the narrowest relevant coordinated check (`make dev-test FILTER=<Suite>`,
+Then choose the narrowest relevant coordinated check (`make dev-test MODULE=<Target>Tests`, `make dev-test FILTER=<Suite>`,
 `make dev-provider-test FILTER=<Suite>`, `make dev-lint`). Check nonzero executed test
-counts. Use the contribution skill's `pr-ready` lane for the outgoing-range-selected
-broader pass. Use `make dev-release-preflight` and an explicitly requested manual
-`Release Candidate` workflow for packaging changes. Live app lifecycle requires approval.
+counts. Routine changes do not require full `make dev-test` or `preflight.sh pr-ready` locally — hosted CI runs the full sharded suite. Use `make dev-release-preflight` and an explicitly requested manual
+`Release Candidate` workflow for packaging changes.
 
 **Style means integration passed, not release-ready.** It still requires all root,
 provider, module, static, secret and Sentry/privacy obligations. Tip/stable qualify
@@ -138,11 +137,48 @@ python3 Tests/Diagnostics/test_claude_statusline_probe.py
 make dev-test FILTER=ClaudeStatusLineCompatibilityProbeTests
 ```
 
-After separately authorizing and building/launching the debug app, pass `--claude-statusline-probe /tmp/rpce-statusline-probe-UNIQUE/settings.json` as an app launch argument. Only the first new first-party Claude native process claims it; existing processes and compatible backends are not instrumented. Start one ordinary user-requested Claude turn, then inspect `invocations.ndjson` in that private directory. Do not launch synthetic turns just to collect usage. There is no installation into user/project settings: `--settings` supplies only the session's status-line override. The probe deliberately does not run the user's original status-line script.
+After building/launching the debug app, pass `--claude-statusline-probe /tmp/rpce-statusline-probe-UNIQUE/settings.json` as an app launch argument. Only the first new first-party Claude native process claims it; existing processes and compatible backends are not instrumented. Start one ordinary user-requested Claude turn, then inspect `invocations.ndjson` in that private directory. Do not launch synthetic turns just to collect usage. There is no installation into user/project settings: `--settings` supplies only the session's status-line override. The probe deliberately does not run the user's original status-line script.
 
 Records contain receipt time, byte count, sanitized CLI version, and only five-hour/seven-day percentages and reset timestamps. Percentages remain 0–100; omitted values remain unknown. Receipt time and repeated identical values do not establish measurement freshness or account identity. No records feed the usage UI or router. The collector has a two-second timeout, 64 KiB input limit and 256 KiB log cap. Its fixed `RPCE_STATUSLINE_PROBE` stdout sentinel is deliberate: check whether it leaks into the native event stream or affects the turn. Do not ship that sentinel as a production status line.
 
 Managed settings can override the probe. Zero invocations are inconclusive without a known-working authorized interactive control, and results apply only to the tested CLI version/configuration. Keep the output private; remove the temporary directory manually after inspection. The `claimed` marker is intentionally not automatically reset, including after a failed launch.
+
+## MCP tool-call timing
+
+Each production `tools/call` that takes at least one second emits one `event=mcpToolCall.timing`
+line through the `MCPToolCallTiming` OSLog category, in release builds too. To log every
+call, enable execution tracing:
+`defaults write <bundle-id> enableMCPToolExecutionTrace -bool YES`. Read the lines with:
+
+```bash
+log show --last 30m --predicate 'category == "MCPToolCallTiming"' --style compact
+```
+
+`invocation=` matches the ID in execution traces. `totalMS` runs from handler entry until the
+result is ready, and is the sum of these exclusive stages:
+
+| Stage | Covers |
+| --- | --- |
+| `pre_lane` | Handler entry, argument normalization, routing context and tool policy |
+| `lane_wait` | Waiting for the per-connection lane |
+| `routing` | Window and run resolution once the lane is held |
+| `resource_wait` | Waiting for the window or app resource lease |
+| `prepare` | Observers, ownership and tool lookup before dispatch |
+| `provider` | The tool itself, including the execution supervisor's own checks |
+| `publish` | Formatting, completion observers and other work after the tool or a rejection |
+
+A call that ends early leaves the stages it skipped at zero. `file_search.*` and `agent_run.*`
+fields, and most phases other tools report to the watchdog, are sections of `provider`; export
+formatting and publication belong to `publish`. Provider time that no section covers is
+unattributed, not free. `agent_run.started_wait` is time spent waiting for the child after it
+started; exclude it when judging start latency. `unfinished=` names a section that started and
+never completed. Each `get_code_structure` interval ends at the next checkpoint or a successful
+return. Timing these checkpoints leaves the watchdog reports unchanged.
+
+Durations are elapsed time, not CPU time, and executor contention can inflate any stage.
+Response encoding and the socket write happen after the handler returns and are not covered;
+debug builds trace those with `MCPResponseDeliveryTracer`. Lines hold only catalog tool and
+operation names, random IDs, fixed section names and durations.
 
 ## Agent admission slow-phase diagnostics
 
@@ -187,7 +223,7 @@ It exercises fresh/existing-tab persistence scopes, the real canonical refresh's
 own-save wait, threshold/outcome/correlation accounting, and emission after lease
 release without wall-clock timing assertions.
 No live launch is required for these tests; capturing a real slow admission still
-requires a separately authorized running-app investigation.
+requires a running-app investigation.
 
 ## Quality gate before adding a test
 
@@ -222,8 +258,9 @@ controlled measurement with a declared workload, threshold and sample protocol.
 
 ## Add and run root or provider XCTest coverage
 
-- **Root target:** place app-integrated and root-package tests under `Tests/RepoPromptTests` and validate with `make dev-test`.
-- **Provider target:** place provider protocol, codec, translation, launch-argument, or model-mapping tests under `Packages/RepoPromptAgentProviders/Tests/RepoPromptClaudeCompatibleProviderTests` and validate with `make dev-provider-test`.
+- **App-free module target:** place deterministic non-UI tests in the owning `Tests/<Target>Tests` target and validate with `make dev-test MODULE=<Target>Tests` (builds only that slice).
+- **Root app target:** place app-integrated tests under `Tests/RepoPromptTests` and validate with `make dev-test FILTER=<Suite>`.
+- **Provider target:** place provider protocol, codec, translation, launch-argument, or model-mapping tests under `Packages/RepoPromptAgentProviders/Tests/RepoPromptClaudeCompatibleProviderTests` and validate with `make dev-provider-test FILTER=<Suite>`.
 - Keep one coherent contract per method. Labeled tables are appropriate when cases differ only by input, boundary, or expected outcome.
 - Control time, randomness, locale, environment, resources, ordering, and concurrency. Prefer gates, clocks, or continuations over sleeps, and verify meaningful cleanup or ownership.
 
@@ -324,7 +361,7 @@ not PASS.
 
 ## Cursor model controls: live verification map
 
-Use conductor for build/health checks (`make dev-build`, `make dev-smoke`); launch/relaunch requires approval. Drive the UI with Cua Driver in background delivery.
+Use conductor for build/health checks (`make dev-build`, `make dev-run`, `make dev-smoke`). Drive the UI with Cua Driver in background delivery.
 
 | Feature | User / agent path | Observable proof | Prerequisites / traps |
 | --- | --- | --- | --- |
@@ -979,8 +1016,7 @@ evidence.
 `codemap-gate` is the packaged-app release authority for live codemap demand.
 It uses the already-running current DEBUG app, `rpce-cli-debug`, the exact
 dedicated workspace plan above, and real `agent_run` sessions. It never builds,
-launches, stops, or relaunches the app. Prepare lifecycle state separately with
-the approval required by `AGENTS.md`. The planned root must be an owned,
+launches, stops, or relaunches the app; prepare lifecycle state separately with `make dev-run`. The planned root must be an owned,
 synthetic or explicitly source-allowlisted Git workspace with at least 5,000
 supported code files; the existing `plan` command's 100,000-file minimum is a
 valid stronger fixture. Each measured directory fixture must remain within the
@@ -1232,3 +1268,4 @@ python3 Scripts/worktree_startup_live_benchmark.py cleanup --help
 - Style, guardrail, build, smoke, or packaging evidence when applicable.
 - For performance work: measurement protocol, retained evidence, sample validity, and timing comparison.
 - Any coverage deliberately omitted, removed, moved to diagnostics, or replaced by a guardrail, with justification.
+- [Modularization PR review checks](../CONTRIBUTING.md#modularization-pr-review-checklist) for module ownership, test placement, and dependency boundaries.

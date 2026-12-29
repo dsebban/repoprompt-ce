@@ -1,17 +1,7 @@
 import Combine
 import Foundation
+import RepoPromptAgentRuntime
 import RepoPromptSettingsCore
-
-extension AgentRepromptHistory {
-    private static let maximumTitleBytes = 256
-
-    /// A real title gives the rewriter a topic; a placeholder ("New Chat", "T3") would only add noise.
-    static func sessionTitle(_ name: String?) -> String? {
-        guard let name = ChatSession.displayableName(name), name != "Agent Session",
-              name.range(of: "^[Tt][0-9]+$", options: .regularExpression) == nil else { return nil }
-        return trimmed(name, bytes: maximumTitleBytes)
-    }
-}
 
 extension AgentModeViewModel {
     static func automationJudgingText(original: String, reprompted: String?) -> String {
@@ -201,15 +191,24 @@ extension AgentModeViewModel {
             }
             ui.statusPills.update(makeStatusPillsSnapshot())
         }
-        let check: () -> Void = { [weak operation] in operation?.scheduleValidation() }
-        session.objectWillChange.sink { _ in check() }.store(in: &operation.observations)
-        objectWillChange.sink { _ in check() }.store(in: &operation.observations)
-        modelRouterSettingsStore.objectWillChange.sink { _ in check() }.store(in: &operation.observations)
-        workspaceManager?.objectWillChange.sink { _ in check() }.store(in: &operation.observations)
-        promptManager?.objectWillChange.sink { _ in check() }.store(in: &operation.observations)
+        let check: AgentTabSession.SessionAction = { [weak operation] in operation?.scheduleValidation() }
+        let sessionObservation = session.observeStateChanges(check)
+        AnyCancellable { sessionObservation.cancel() }.store(in: &operation.observations)
+        events.stateChanges.sink { _ in check() }.store(in: &operation.observations)
+        let settingsObservation = modelRouterSettingsStore.observeChanges { [weak operation] _ in operation?.scheduleValidation() }
+        AnyCancellable { settingsObservation.cancel() }.store(in: &operation.observations)
+        workspaceManager?.events.workspaceSelectionOrSwitchChanges.sink { _ in check() }.store(in: &operation.observations)
+        promptManager?.activeComposeTabIDChanges.dropFirst().sink { _ in check() }.store(in: &operation.observations)
         operation.start()
         ui.statusPills.update(makeStatusPillsSnapshot())
         return true
+    }
+
+    func dispatchPendingBackgroundRepromptAutoSends(excluding activeTabID: UUID) {
+        for operation in Array(repromptOperations.values) where operation.sourceTabID != activeTabID {
+            guard repromptUIStore.autoSendRequests[operation.sourceTabID] != nil else { continue }
+            sendBackgroundRepromptIfReady(operation)
+        }
     }
 
     /// The visible editor retains its native-edit/IME fence. An offscreen operation has no
@@ -221,6 +220,9 @@ extension AgentModeViewModel {
               let session = sessions[tabID], !Self.repromptBlockingInteractions(session).contains(true),
               let request = repromptUIStore.autoSendRequests[tabID],
               let target = makeComposerSubmitTarget(tabID: tabID, session: session),
+              // An unlinked ordinary tab needs visible tab creation. Keep that request
+              // available for its editor instead of stealing focus from the new tab.
+              target.route == .existingAgentSession || foregroundDraftCarrier(for: target, session: session) != nil,
               !ui.composer.hasPendingSubmission(tabID: tabID),
               operation.consumeAutoSend(request) else { return }
         let attempt = AgentComposerSubmitAttempt(
@@ -230,8 +232,8 @@ extension AgentModeViewModel {
             operation.invalidate(reason: "The prepared turn could not be admitted. Review the draft before sending.")
             return
         }
-        Task { @MainActor [self] in
-            _ = await executePresentedComposerSubmitAttempt(text: request.text, claim: claim)
+        _ = claim.scope.retainMessageEffect(for: claim.sourceSession) { [self] in
+            await executePresentedComposerSubmitAttempt(text: request.text, claim: claim)
         }
     }
 

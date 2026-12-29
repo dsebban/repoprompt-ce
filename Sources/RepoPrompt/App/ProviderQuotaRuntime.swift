@@ -1,8 +1,10 @@
 import AppKit
 import Combine
 import Foundation
+import RepoPromptCodexProvider
 import RepoPromptProviderQuota
 import RepoPromptSettingsCore
+import RepoPromptSettingsUI
 
 /// One app-owned composition root. Construction performs no provider IO. Sources retain the
 /// sole account caches; Settings, the small status pill, and future advisory consumers share them.
@@ -24,7 +26,7 @@ final class ProviderQuotaRuntime {
     private let settingsStore: GlobalSettingsStore
     private var claudeConnectionGeneration: UInt64 = 0
     private var foregroundObservation: AnyCancellable?
-    private var consentObservation: AnyCancellable?
+    private var consentObservation: SettingsSubscription?
     private var consentTask: Task<Void, Never>?
     private var managedAuthTransitionTask: Task<Void, Never>?
     private var telemetryDisplayBridge: ClaudeRunTelemetryDisplayBridge?
@@ -43,6 +45,7 @@ final class ProviderQuotaRuntime {
             await CodexManagedAuthRecoveryService.shared.authTransitions()
         },
         settingsStore: GlobalSettingsStore = .shared,
+        activationCoordinator: AppActivationCoordinator? = nil,
         claudeSourceFactory: (
             @escaping @Sendable () async -> String?,
             @escaping @Sendable () async -> String?
@@ -97,7 +100,9 @@ final class ProviderQuotaRuntime {
             showsDetailsOnlyIndicator: true
         )
         antigravityIndicator = ProviderQuotaIndicatorStore(store: antigravityUI)
-        consentObservation = settingsStore.objectWillChange.receive(on: RunLoop.main).sink { [weak self] _ in self?.applyAcquisitionConsent() }
+        consentObservation = settingsStore.observeChanges { [weak self] _ in
+            RunLoop.main.perform { MainActor.assumeIsolated { self?.applyAcquisitionConsent() } }
+        }
         applyAcquisitionConsent()
         routingObservation = ProviderUsageRoutingObservation(settings: settingsStore, codex: codex, claude: claude, advisor: usageAdvisor, accountID: accountIDProvider)
         // The managed-auth authority, not each sign-in surface, reports credential transitions
@@ -114,14 +119,12 @@ final class ProviderQuotaRuntime {
                 }
             }
         }
-        // One app-level foreground hook, not one listener per pill/window. Hidden stores
-        // immediately return without creating acquisition work.
-        foregroundObservation = NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)
-            .receive(on: RunLoop.main)
-            .sink { [weak self] _ in
-                self?.codexUI.refreshOnForeground()
-                self?.claudeUI.refreshOnForeground()
-            }
+        // One app-level post-presentation foreground hook, not one listener per pill/window.
+        // Hidden stores immediately return without creating acquisition work.
+        foregroundObservation = activationCoordinator?.registerPostPresentationHandler { [weak self] in
+            self?.codexUI.refreshOnForeground()
+            self?.claudeUI.refreshOnForeground()
+        }
         // One app-level subscription. Passive SDK `rate_limit_event` telemetry refreshes the
         // *displayed* Claude snapshot during runs without another CLI launch. It is recorded and
         // shown by default once Claude usage display is connected (no diagnostics toggle
@@ -223,22 +226,5 @@ final class ProviderQuotaRuntime {
             guard let self, claudeConnectionGeneration == generation else { return }
             await claudeSource.clearCache()
         }
-    }
-}
-
-@MainActor
-enum CodexUsageQuotaRuntimeBridge {
-    static var applyEnabled: (Bool) -> Void = { enabled in
-        WindowStatesManager.shared.providerQuotaRuntime.applyCodexUsageEnabled(enabled)
-    }
-}
-
-@MainActor
-enum ClaudeUsageQuotaRuntimeBridge {
-    /// The diagnostics toggle was already persisted; recording is the combined policy
-    /// (diagnostics OR connected usage display), so turning diagnostics off never stops the
-    /// display's own telemetry.
-    static var applyEnabled: (Bool) -> Void = { _ in
-        WindowStatesManager.shared.providerQuotaRuntime.applyAcquisitionConsent()
     }
 }
