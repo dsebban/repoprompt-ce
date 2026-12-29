@@ -10,6 +10,25 @@ actor BloodSearchEngine {
     private nonisolated let executablePath = OSAllocatedUnfairLock<String?>(initialState: nil)
     private var running: (path: String, launch: Task<AppSearchEngineClient, Error>)?
 
+    /// The engine shipped inside this app, when there is one that runs on this Mac.
+    static var bundledPath: String? {
+        #if arch(arm64)
+            if #available(macOS 15, *),
+               let path = Bundle.main.url(forAuxiliaryExecutable: "rpce-blood")?.path,
+               FileManager.default.isExecutableFile(atPath: path)
+            {
+                return path
+            }
+        #endif
+        return nil
+    }
+
+    /// The engine a persisted setting selects: absent means the bundled one, empty means built-in search.
+    static func resolvedPath(setting: String?) -> String? {
+        guard let setting else { return bundledPath }
+        return setting.isEmpty ? nil : setting
+    }
+
     nonisolated func configure(executablePath path: String?) {
         executablePath.withLock { $0 = path }
         Task { await retireIfReplaced() }

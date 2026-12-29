@@ -626,13 +626,17 @@ struct MCPSettingsView: View {
 
     // MARK: - Search Engine
 
+    private var activeSearchEnginePath: String? {
+        BloodSearchEngine.resolvedPath(setting: globalSettings.mcpBloodSearchEnginePath())
+    }
+
     private var searchEngineSection: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("Content Search Engine")
                 .font(fontPreset.subHeadlineBoldFont)
 
             HStack {
-                Text(globalSettings.mcpBloodSearchEnginePath().map { "Blood: \($0)" } ?? "Built-in")
+                Text(activeSearchEnginePath.map { "Blood: \($0)" } ?? "Built-in")
                     .font(fontPreset.captionFont)
                     .lineLimit(1)
                     .truncationMode(.middle)
@@ -641,8 +645,12 @@ struct MCPSettingsView: View {
                 if isVerifyingSearchEngine {
                     ProgressView().controlSize(.small)
                 }
-                if globalSettings.mcpBloodSearchEnginePath() != nil {
-                    Button("Use Built-in") { applySearchEngine(path: nil) }
+                if activeSearchEnginePath != nil {
+                    Button("Use Built-in") { applySearchEngine(path: "") }
+                        .buttonStyle(CustomButtonStyle())
+                }
+                if let bundled = BloodSearchEngine.bundledPath, activeSearchEnginePath != bundled {
+                    Button("Use Bundled Blood") { applySearchEngine(path: nil) }
                         .buttonStyle(CustomButtonStyle())
                 }
                 Button("Choose rpce-blood…") { chooseSearchEngine() }
@@ -689,7 +697,7 @@ struct MCPSettingsView: View {
     private func applySearchEngine(path: String?) {
         searchEngineError = nil
         globalSettings.setMCPBloodSearchEnginePath(path)
-        AppDomainRuntimeComposition.shared.bloodSearchEngine.configure(executablePath: path)
+        AppDomainRuntimeComposition.shared.bloodSearchEngine.configure(executablePath: BloodSearchEngine.resolvedPath(setting: path))
     }
 
     // MARK: - CLI Section

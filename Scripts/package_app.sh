@@ -131,6 +131,11 @@ elif [[ "$IDENTITY_MIGRATION_PHASE" == "legacy-preparer" && \
     fail "legacy-preparer packaging requires a resolved Stable or Tip release context"
 fi
 
+# QA only: ship the Blood search engine, built first so a failure shows in minutes.
+# It is arm64 only, so Intel Macs keep the built-in search.
+BLOOD_ENGINE="$(mktemp -d)/rpce-blood"
+"$ROOT_DIR/Scripts/build_blood_engine.sh" "$BLOOD_ENGINE"
+
 phase "Checking build environment"
 run "$CONTROL_PLANE_SCRIPTS_DIR/doctor.sh" --quiet
 SIGN_IDENTITY="${SIGN_IDENTITY:-}"
@@ -333,6 +338,7 @@ run cp "$BUILD_DIR/repoprompt-mcp" "$APP_BUNDLE/Contents/MacOS/repoprompt-mcp"
 run chmod +x "$APP_BUNDLE/Contents/MacOS/repoprompt-mcp"
 run ln -sf ../MacOS/repoprompt-mcp "$APP_BUNDLE/Contents/Resources/repoprompt-mcp"
 run ln -sf ../../MacOS/repoprompt-mcp "$APP_BUNDLE/Contents/Resources/bin/repoprompt-mcp"
+run cp "$BLOOD_ENGINE" "$APP_BUNDLE/Contents/MacOS/rpce-blood"
 run mkdir -p "$APP_BUNDLE/Contents/Resources/Legal"
 run cp "$ROOT_DIR/LICENSE" "$ROOT_DIR/THIRD_PARTY_NOTICES.md" "$APP_BUNDLE/Contents/Resources/Legal/"
 run cp -R "$ROOT_DIR/ThirdPartyLicenses" "$APP_BUNDLE/Contents/Resources/Legal/"
@@ -530,6 +536,7 @@ verify_signed_app_identity(){
 }
 if [[ -d "$APP_BUNDLE/Contents/Frameworks/Sparkle.framework" ]]; then sign_sparkle_framework "$APP_BUNDLE/Contents/Frameworks/Sparkle.framework"; fi
 sign_path "$APP_BUNDLE/Contents/MacOS/repoprompt-mcp"
+sign_path "$APP_BUNDLE/Contents/MacOS/rpce-blood"
 sign_path "$APP_BUNDLE/Contents/MacOS/$PACKAGED_APP_EXECUTABLE"
 APP_SIGN_ARGS=()
 if (( IS_RELEASE )) && (( ! USE_ADHOC_SIGNING )); then
