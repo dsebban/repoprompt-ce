@@ -1283,12 +1283,14 @@ package class GlobalSettingsStore: CodexHookApprovalSettingsProviding {
     }
 
     package func mcpBloodSearchEnginePath() -> String? {
-        scalarPreferences.mcp?.bloodSearchEnginePath
+        // QA: on unless switched off. Absent means the rpce-blood on PATH; empty means off.
+        guard let stored = scalarPreferences.mcp?.bloodSearchEnginePath else { return "rpce-blood" }
+        return stored.isEmpty ? nil : stored
     }
 
     package func setMCPBloodSearchEnginePath(_ path: String?, commit: Bool = true) {
         updateMCPScalar(commit: commit) { settings in
-            settings.bloodSearchEnginePath = path
+            settings.bloodSearchEnginePath = path ?? ""
         }
     }
 
